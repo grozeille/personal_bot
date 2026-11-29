@@ -77,6 +77,7 @@ public sealed class VoiceSessionHandler
     private IReadOnlyList<ToolDeclaration> _tools = Array.Empty<ToolDeclaration>();
     private HashSet<string> _nonBlockingTools = new(StringComparer.OrdinalIgnoreCase);
     private byte[]? _latestVideoJpeg;
+    private bool _unoGameActive;
 
     private readonly object _turnSync = new();
     private CancellationTokenSource? _activeTurnCts;
@@ -138,6 +139,7 @@ public sealed class VoiceSessionHandler
                     _nonBlockingTools = new HashSet<string>(
                         setup.Tools.Where(t => t.NonBlocking).Select(t => t.Name),
                         StringComparer.OrdinalIgnoreCase);
+                    _unoGameActive = _systemPrompt.Contains("[Partie de Uno en cours", StringComparison.OrdinalIgnoreCase);
                     _logger.LogInformation("Setup reçu : voix={Voice}, {ToolCount} tools, prompt={PromptLen} car.",
                         _voiceName ?? "(défaut)", _tools.Count, _systemPrompt.Length);
                     await SendJsonAsync(socket, LiveProtocolCodec.BuildSetupComplete(), ct).ConfigureAwait(false);
@@ -575,6 +577,98 @@ public sealed class VoiceSessionHandler
             || user.Contains("enrol", StringComparison.OrdinalIgnoreCase);
     }
 
+    public static bool ShouldForceEndUnoToolCall(
+        string? userText,
+        string? assistantReply,
+        bool unoGameActive,
+        IReadOnlyList<ToolDeclaration> tools)
+    {
+        if (!unoGameActive
+            || !tools.Any(t => string.Equals(t.Name, "uno_end_game", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+        string user = NormalizeForIntentMatch(userText);
+        if (user.Length == 0)
+        {
+            return false;
+        }
+        // Ne jamais déclencher sur une demande de nouvelle partie / revanche.
+        if (user.Contains("nouvelle partie") || user.Contains("revanche") || user.Contains("recommenc"))
+        {
+            return false;
+        }
+
+        if (user.Contains("arret")
+            && (user.Contains("jou") || user.Contains("jeu") || user.Contains("uno")
+                || user.Contains("partie") || user.Contains("carte") || user.Contains("la") || user.Contains("ca")))
+        {
+            return true;
+        }
+        if (user.Contains("stop")
+            && (user.Contains("uno") || user.Contains("jou") || user.Contains("jeu")
+                || user.Contains("partie") || user.Contains("carte")))
+        {
+            return true;
+        }
+        if (user.Contains("fini")
+            && (user.Contains("jou") || user.Contains("uno") || user.Contains("partie")))
+        {
+            return true;
+        }
+        if (user.Contains("plus jouer") || user.Contains("joue plus") || user.Contains("jouer plus")
+            || user.Contains("ne joue plus") || user.Contains("veux plus jouer"))
+        {
+            return true;
+        }
+        if ((user.Contains("enlev") || user.Contains("rang") || user.Contains("ferm") || user.Contains("quitt"))
+            && (user.Contains("carte") || user.Contains("uno") || user.Contains("jeu")
+                || user.Contains("partie") || user.Contains("plateau")))
+        {
+            return true;
+        }
+        if ((user.Contains("visage") || user.Contains("tete"))
+            && (user.Contains("affich") || user.Contains("remet") || user.Contains("montr")
+                || user.Contains("revien") || user.Contains("retour")))
+        {
+            return true;
+        }
+        if (user.Contains("changer de jeu") || user.Contains("change de jeu") || user.Contains("autre jeu"))
+        {
+            return true;
+        }
+
+        // Forme courte ("on arrête", "j'arrête") confirmée par la réponse du LLM ("on arrête", "je range", "visage").
+        if (user.Contains("arret"))
+        {
+            string reply = NormalizeForIntentMatch(assistantReply);
+            if (reply.Contains("arret") || reply.Contains("rang") || reply.Contains("visage") || reply.Contains("fini"))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string NormalizeForIntentMatch(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return "";
+        }
+        string decomposed = text.Normalize(NormalizationForm.FormD);
+        var sb = new StringBuilder(decomposed.Length);
+        foreach (char c in decomposed)
+        {
+            if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c)
+                != System.Globalization.UnicodeCategory.NonSpacingMark)
+            {
+                sb.Append(char.ToLowerInvariant(c));
+            }
+        }
+        return sb.ToString();
+    }
+
     private async Task RunLlmAndSpeakLockedAsync(WebSocket socket, string userText, bool isAudioTurn, CancellationToken ct)
     {
         IReadOnlyList<byte[]>? attachedImages = null;
@@ -617,6 +711,18 @@ public sealed class VoiceSessionHandler
                     spoken,
                     new[] { new LlmToolCall($"srv_cal_{Guid.NewGuid():N}", "run_calibration", new Dictionary<string, object?>()) },
                     reply.ProviderUsed);
+            }
+
+            bool alreadyEndsUnoOrSession = reply.ToolCalls.Any(t =>
+                string.Equals(t.Name, "uno_end_game", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(t.Name, "end_conversation", StringComparison.OrdinalIgnoreCase));
+            if (!alreadyEndsUnoOrSession && ShouldForceEndUnoToolCall(userText, reply.Text, _unoGameActive, _tools))
+            {
+                _logger.LogInformation("Fin de partie Uno demandée sans tool_call LLM : déclenchement automatique de uno_end_game.");
+                string spoken = string.IsNullOrWhiteSpace(reply.Text) ? "D'accord, on range les cartes !" : reply.Text;
+                var augmented = reply.ToolCalls.ToList();
+                augmented.Add(new LlmToolCall($"srv_uno_end_{Guid.NewGuid():N}", "uno_end_game", new Dictionary<string, object?>()));
+                reply = new LlmResponse(spoken, augmented, reply.ProviderUsed);
             }
 
             if (reply.ToolCalls.Count == 0)
@@ -668,6 +774,17 @@ public sealed class VoiceSessionHandler
             // qu'un barge-in ou une erreur ne laisse un tool_call orphelin rejeté en 400 par l'API OpenAI/Meta.
             string assistantHistoryText = (spokenBeforeTools || allFireAndForget) ? reply.Text : "";
             List<ClientToolResponse> responses = await ExecuteClientToolsAsync(socket, reply.ToolCalls, ct).ConfigureAwait(false);
+            foreach (LlmToolCall tc in reply.ToolCalls)
+            {
+                if (string.Equals(tc.Name, "uno_end_game", StringComparison.OrdinalIgnoreCase))
+                {
+                    _unoGameActive = false;
+                }
+                else if (tc.Name.StartsWith("uno_", StringComparison.OrdinalIgnoreCase))
+                {
+                    _unoGameActive = true;
+                }
+            }
             _history.Add(new LlmMessage("assistant", assistantHistoryText, ToolCalls: reply.ToolCalls));
             foreach (ClientToolResponse tr in responses)
             {

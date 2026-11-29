@@ -1,0 +1,61 @@
+# Patate (personal_bot) — LLM Architecture & Codebase Index
+
+> Expressive companion robot ("Patate"): Windows x86 tablet app (`TabletApp`), local/hybrid .NET 8 voice server (`LocalVoiceServer`) compatible with Google Gemini Live (`BidiGenerateContent`), 3-DOF neck servo server (`PiServoServer`), and Godot 4 3D digital twin (`Simulator3D`).
+
+## Wiki Pages (read these first before grepping code)
+- `docs/wiki/00-architecture-globale.md`: System topology, 4 subprojects, network contracts (WS 8765, HTTP 5051, Ollama 11434, TCP 9080), core architectural decisions.
+- `docs/wiki/01-ecoute-et-stt.md`: Ears pipeline — VoxLock (`SpeechEnhancer.cs`), Silero VAD + exact 350ms ring-buffer pre-roll (`SherpaSileroVad.cs`), Pipecat Smart Turn v3.2 ONNX (`SmartTurnDetector.cs`), CAM++ SpeakerLock + relative proximity + `"patate"` handoff (`SpeakerLock.cs`), Parakeet TDT 0.6B v3 int8 (`SherpaParakeetSttEngine.cs`), `SessionRecorder.cs`, `--replay` CLI.
+- `docs/wiki/02-cerveau-llm-et-tools.md`: Brain & Tool Calling — `VoiceSessionHandler.cs`, `LiveProtocolCodec.cs`, `VisionRoutingLlmClient` (Meta `muse-spark-1.3-contributor` for text/tools + local Ollama `gemma4:12b` for `take_photo` vision), `OpenAiCompatibleLlmClient.SanitizeMessagesForOpenAi`, `[IGNORE]` silent turn, `DIRECT_SPEAK:` shortcut, catalog of all 16 tools.
+- `docs/wiki/03-voix-et-tts.md`: Mouth pipeline — `QwenRustTtsEngine.cs` (binary `/tts-stream` protocol to Rust CUDA `tts-server.exe` on `:5051`, voice `aiden`), `FallbackTtsEngine` (120s cooldown) -> `PiperTtsEngine.cs` (concurrent stderr drain, 22050->24000 Hz resample), `POST /api/tts`, half-duplex (`AllowBargeIn: false`), tablet `RobotVoiceFilter` (+1 semitone).
+- `docs/wiki/04-tablet-app.md`: TabletApp (`win-x86` WinForms + SkiaSharp) — 14 expressions, blink/gaze/idle/sleep state machines, local `sherpa-onnx` wake word ("Hey Patate") + calibration enrollment, `CameraCapture` (MediaCapture MT9M114 auto-exposure + gamma), `MemoryStore`, `SkillLibrary`, Velopack NAS auto-updater (`P:\RobotMaj`).
+- `docs/wiki/05-jeu-uno.md`: Deterministic C# Uno Express engine (`UnoEngine.cs`, 104 cards, tolerant French parser with STT homophones, `UnoTable.cs`, sprite atlas `docs/uno-atlas/`, `DIRECT_SPEAK:` turn orchestration).
+- `docs/wiki/06-mouvements-et-simulateur.md`: 3-DOF neck control — unified newline-delimited TCP JSON protocol on port 9080 (`yaw ±90`, `pitch -30/+45`, `roll ±30`, keyframe tracks `moves`), `HeadTcpClient.cs`, `GestureLibrary.cs`, Godot 4 `RobotArm3DOF.gd`, Go `PiServoServer`.
+- `docs/wiki/07-config-tests-debug.md`: Complete `appsettings.json` reference, secret resolution order (Env -> appsettings -> shared UserSecrets), 46 `LocalVoiceServer.Tests` xUnit + `TabletApp.Tests` Reqnroll BDD, `/health`, `--replay`, logs.
+
+## Fast Symbol -> File Map
+
+### LocalVoiceServer (`src/LocalVoiceServer/`)
+- Entrypoint, DI, `/health`, `POST /api/tts`, `--replay`: `src/LocalVoiceServer/Program.cs`
+- All config POCOs & secret resolvers (`GeminiApiKeyResolver`, `MetaApiKeyResolver`): `src/LocalVoiceServer/ServerOptions.cs`
+- Active server configuration: `src/LocalVoiceServer/appsettings.json`
+- WebSocket session orchestrator, tool loop, half-duplex, `[IGNORE]`, `CleanForTts`: `src/LocalVoiceServer/Session/VoiceSessionHandler.cs`
+- Gemini Live JSON codec (`setup`, `realtimeInput`, `clientContent`, `toolCall`, `toolResponse`, `serverContent`): `src/LocalVoiceServer/Protocol/LiveProtocolCodec.cs`
+- VoxLock / GTCRN / DPDFNet streaming enhancer (silence skip `peak <= 25`, 3.2s enroll tiling): `src/LocalVoiceServer/Audio/SpeechEnhancer.cs`
+- Silero VAD + exact 350ms ring-buffer pre-roll + `VadFactory`: `src/LocalVoiceServer/Audio/SherpaSileroVad.cs`
+- Pipecat Smart Turn v3.2 ONNX + pure C# Whisper 80x800 Slaney log-Mel + `SmartTurnVad`: `src/LocalVoiceServer/Audio/SmartTurnDetector.cs`
+- CAM++ speaker embedding extractor + `SessionSpeakerGuard` (relative proximity + `"patate"` handoff): `src/LocalVoiceServer/Audio/SpeakerLock.cs`
+- PCM resampling, RMS, `NormalizeSpeech`, WAV wrap/extract (handles unfinalized dataSize==0): `src/LocalVoiceServer/Audio/PcmAudio.cs`
+- Session audio & event recorder (`raw-mic.wav`, `utt-*.wav`, `events.jsonl`, auto-prune 20): `src/LocalVoiceServer/Audio/SessionRecorder.cs`
+- Parakeet TDT 0.6B v3 int8 STT (`BlankPenalty=-2`, 1.5s pad, -3 dBFS norm, laughter/filler filter): `src/LocalVoiceServer/Stt/SherpaParakeetSttEngine.cs`
+- Whisper Small ONNX STT (`lang="fr"`, hallucination guard): `src/LocalVoiceServer/Stt/SherpaWhisperSttEngine.cs`
+- OpenAI/Meta LLM client + `SanitizeMessagesForOpenAi`: `src/LocalVoiceServer/Llm/OpenAiCompatibleLlmClient.cs`
+- Ollama local LLM + vision client (`think: false`, `HasPendingImages`): `src/LocalVoiceServer/Llm/OllamaLlmClient.cs`
+- Hybrid fallback + `VisionRoutingLlmClient` + `LlmFactory`: `src/LocalVoiceServer/Llm/HybridLlmClient.cs`
+- Qwen3-TTS Rust CUDA binary streaming client + auto-start + warmup: `src/LocalVoiceServer/Tts/QwenRustTtsEngine.cs`
+- Piper CPU CLI TTS (concurrent stdout/stderr drain): `src/LocalVoiceServer/Tts/PiperTtsEngine.cs`
+- `FallbackTtsEngine` (120s cooldown) + `TtsFactory`: `src/LocalVoiceServer/Tts/TtsFactory.cs`
+
+### TabletApp (`src/TabletApp/`)
+- Main form, keyboard/touch routing, enrollment TTS via `/api/tts`: `src/TabletApp/MainForm.cs`
+- Gemini Live client protocol & 16 tool declarations: `src/TabletApp/AI/LiveProtocol.cs`
+- Live WebSocket session & tool dispatch switch: `src/TabletApp/AI/LiveSession.cs`
+- NAudio capture/playback & robot pitch filter: `src/TabletApp/AI/NAudioVoice.cs`, `src/TabletApp/AI/RobotVoice.cs`
+- Wake word ("Hey Patate") & calibration: `src/TabletApp/AI/WakeWordListener.cs`, `src/TabletApp/AI/WakeEnrollment.cs`
+- Face expressions & animation controllers: `src/TabletApp/UI/RobotExpression.cs`, `FacePainter.cs`, `RobotFaceRenderer.cs`, `BlinkController.cs`, `GazeController.cs`, `IdleController.cs`, `SleepController.cs`
+- On-demand camera capture (`take_photo`): `src/TabletApp/Vision/CameraCapture.cs`
+- Deterministic Uno Express engine & board UI: `src/TabletApp/Uno/UnoEngine.cs`, `UnoAtlas.cs`, `src/TabletApp/UI/UnoTable.cs`
+- 3-DOF head TCP client & gestures: `src/TabletApp/Gestures/HeadTcpClient.cs`, `GestureLibrary.cs`, `gestures.json`
+- Velopack NAS auto-updater: `src/TabletApp/Update/RobotUpdater.cs`, `VelopackUpdateSource.cs`
+
+### Motion & 3D Simulator
+- Unified TCP protocol spec (port 9080): `src/Simulator3D/PROTOCOL.md`
+- Godot 4 3-DOF head digital twin: `src/Simulator3D/RobotArm3DOF.gd`
+- Raspberry Pi Go TCP stub: `src/PiServoServer/README.md`
+
+## Critical Invariants & Gotchas
+1. Never call `SherpaSileroVad._vad.Flush()` without immediately calling `_vad.Reset()` (avoids sherpa-onnx `circular-buffer.cc: Invalid n < 0`).
+2. Never enable `GTCRN` denoiser simultaneously with CAM++/VoxLock (degrades vocal timbre and drops CAM++ scores).
+3. Never call `_denoiser.Reset()` in `SherpaSpeechEnhancer` when resuming after digital silence (hurts CAM++ score on the next utterance).
+4. Always keep `assistant(tool_calls)` paired with its `role="tool"` responses in `_history` (Meta/OpenAI API returns HTTP 400 on orphan tool messages).
+5. `tts-server.exe` v0.1.0 loads two copies of `0.6B-CustomVoice` (`--model-path` + `--custom-voice-model`), requiring ~7 GB VRAM/Windows commit; on tight host commit (>85%), it OOMs and `FallbackTtsEngine` serves Piper CPU cleanly for 120s.
+6. Stop any running `LocalVoiceServer` process before running `dotnet build` or `dotnet test` on `LocalVoiceServer` (Windows locks `LocalVoiceServer.exe`).

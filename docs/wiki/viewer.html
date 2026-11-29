@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Patate — CodeWiki Offline</title>
+<style>
+  :root {
+    --bg: #0f1419;
+    --bg-side: #151c24;
+    --bg-card: #1a232e;
+    --bg-code: #0b0f14;
+    --border: #263241;
+    --text: #e6edf3;
+    --muted: #8b9bb0;
+    --accent: #4ea1ff;
+    --accent-soft: rgba(78, 161, 255, 0.14);
+    --quote-bg: rgba(78, 161, 255, 0.08);
+    --hit-bg: #5c4813;
+  }
+  [data-theme="light"] {
+    --bg: #ffffff;
+    --bg-side: #f6f8fa;
+    --bg-card: #f0f4f8;
+    --bg-code: #f3f6fa;
+    --border: #d0d7de;
+    --text: #1f2328;
+    --muted: #59636e;
+    --accent: #0969da;
+    --accent-soft: rgba(9, 105, 218, 0.10);
+    --quote-bg: rgba(9, 105, 218, 0.06);
+    --hit-bg: #fff2a8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    min-height: 100vh;
+    line-height: 1.62;
+  }
+  aside {
+    width: 290px;
+    flex-shrink: 0;
+    background: var(--bg-side);
+    border-right: 1px solid var(--border);
+    padding: 18px 14px;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 6px;
+  }
+  .brand h1 {
+    font-size: 16px;
+    margin: 0;
+    letter-spacing: 0.2px;
+  }
+  .brand span {
+    font-size: 11px;
+    color: var(--muted);
+    display: block;
+    font-weight: 400;
+  }
+  #themeBtn {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 4px 8px;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  #searchInput {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    outline: none;
+  }
+  #searchInput:focus { border-color: var(--accent); }
+  .nav-group {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    color: var(--muted);
+    margin: 10px 8px 4px;
+    font-weight: 600;
+  }
+  .nav-item {
+    display: block;
+    padding: 7px 10px;
+    border-radius: 6px;
+    color: var(--text);
+    text-decoration: none;
+    font-size: 13.5px;
+    cursor: pointer;
+    border: none;
+    background: transparent;
+    width: 100%;
+    text-align: left;
+  }
+  .nav-item:hover { background: var(--accent-soft); }
+  .nav-item.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .search-hit {
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    margin-bottom: 8px;
+    cursor: pointer;
+  }
+  .search-hit:hover { border-color: var(--accent); }
+  .search-hit-title { font-size: 13px; font-weight: 600; color: var(--accent); }
+  .search-hit-snip { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  mark { background: var(--hit-bg); color: var(--text); border-radius: 2px; padding: 0 2px; }
+  main {
+    flex: 1;
+    padding: 32px 48px 64px;
+    max-width: 1040px;
+    min-width: 0;
+  }
+  article h1 { font-size: 28px; margin-top: 0; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+  article h2 { font-size: 20px; margin-top: 32px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+  article h3 { font-size: 16px; margin-top: 22px; }
+  article a { color: var(--accent); text-decoration: none; }
+  article a:hover { text-decoration: underline; }
+  article blockquote {
+    margin: 16px 0;
+    padding: 12px 16px;
+    border-left: 4px solid var(--accent);
+    background: var(--quote-bg);
+    border-radius: 0 8px 8px 0;
+  }
+  article blockquote p { margin: 0; }
+  article code {
+    font-family: Consolas, "Cascadia Code", monospace;
+    background: var(--bg-card);
+    padding: 2px 5px;
+    border-radius: 4px;
+    font-size: 0.9em;
+  }
+  article pre {
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 16px;
+    overflow-x: auto;
+  }
+  article pre code { background: transparent; padding: 0; font-size: 13px; }
+  article table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 16px 0;
+    font-size: 14px;
+  }
+  article th, article td {
+    border: 1px solid var(--border);
+    padding: 8px 11px;
+    text-align: left;
+    vertical-align: top;
+  }
+  article th { background: var(--bg-card); font-weight: 600; }
+  article hr { border: none; border-top: 1px solid var(--border); margin: 24px 0; }
+  .mermaid-wrap {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px;
+    margin: 16px 0;
+    overflow-x: auto;
+  }
+  .mermaid-fallback {
+    font-family: Consolas, monospace;
+    font-size: 12.5px;
+    white-space: pre;
+    color: var(--muted);
+  }
+  .topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 14px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  @media (max-width: 860px) {
+    body { flex-direction: column; }
+    aside { width: 100%; height: auto; position: static; }
+    main { padding: 20px; }
+  }
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand">
+    <h1>Patate CodeWiki<span>Documentation offline</span></h1>
+    <button id="themeBtn" title="Changer de thème">☀️</button>
+  </div>
+  <input id="searchInput" type="search" placeholder="Rechercher (VoxLock, tools, Uno, 8765...)">
+  <div id="searchResults" style="display:none"></div>
+  <nav id="navList"></nav>
+</aside>
+<main>
+  <div class="topbar">
+    <span id="pagePath">INDEX.md</span>
+    <span id="mermaidStatus">Mode offline prêt</span>
+  </div>
+  <article id="content"></article>
+</main>
+
+<script src="wiki-data.js"></script>
+<script>
+(function () {
+  const pages = window.WIKI_PAGES || [];
+  const byId = Object.fromEntries(pages.map(p => [p.id, p]));
+  const navList = document.getElementById('navList');
+  const contentEl = document.getElementById('content');
+  const pagePathEl = document.getElementById('pagePath');
+  const searchInput = document.getElementById('searchInput');
+  const searchResults = document.getElementById('searchResults');
+  const themeBtn = document.getElementById('themeBtn');
+  const mermaidStatus = document.getElementById('mermaidStatus');
+
+  let currentId = (location.hash && byId[location.hash.slice(1)]) ? location.hash.slice(1) : (pages[0]?.id || '');
+
+  function esc(s) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function renderInline(text) {
+    let out = esc(text);
+    // Inline code
+    out = out.replace(/`([^`]+)`/g, (_, c) => '<code>' + c + '</code>');
+    // Links [label](href)
+    out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, href) => {
+      if (byId[href]) {
+        return `<a href="#${href}" data-wiki="${href}">${label}</a>`;
+      }
+      return `<a href="${href}" target="_blank" rel="noopener">${label}</a>`;
+    });
+    // Bold & italic
+    out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+    return out;
+  }
+
+  function renderMarkdown(md) {
+    const lines = md.replace(/\r\n/g, '\n').split('\n');
+    let html = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+
+      // Fenced code blocks
+      const fence = line.match(/^```(\w*)/);
+      if (fence) {
+        const lang = fence[1] || '';
+        const buf = [];
+        i++;
+        while (i < lines.length && !lines[i].startsWith('```')) {
+          buf.push(lines[i]);
+          i++;
+        }
+        i++;
+        const code = buf.join('\n');
+        if (lang === 'mermaid') {
+          html.push(`<div class="mermaid-wrap"><div class="mermaid">${esc(code)}</div></div>`);
+        } else {
+          html.push(`<pre><code class="lang-${esc(lang)}">${esc(code)}</code></pre>`);
+        }
+        continue;
+      }
+
+      if (line.trim() === '') { i++; continue; }
+      if (/^---+$/.test(line.trim())) { html.push('<hr>'); i++; continue; }
+
+      // Headings
+      const h = line.match(/^(#{1,4})\s+(.*)$/);
+      if (h) {
+        const lvl = h[1].length;
+        html.push(`<h${lvl}>${renderInline(h[2])}</h${lvl}>`);
+        i++;
+        continue;
+      }
+
+      // Blockquote
+      if (line.startsWith('>')) {
+        const q = [];
+        while (i < lines.length && lines[i].startsWith('>')) {
+          q.push(lines[i].replace(/^>\s?/, ''));
+          i++;
+        }
+        html.push(`<blockquote><p>${renderInline(q.join(' '))}</p></blockquote>`);
+        continue;
+      }
+
+      // Tables
+      if (line.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+        const parseRow = r => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+        const headers = parseRow(line);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') {
+          rows.push(parseRow(lines[i]));
+          i++;
+        }
+        let t = '<table><thead><tr>' + headers.map(c => `<th>${renderInline(c)}</th>`).join('') + '</tr></thead><tbody>';
+        for (const r of rows) {
+          t += '<tr>' + r.map(c => `<td>${renderInline(c)}</td>`).join('') + '</tr>';
+        }
+        t += '</tbody></table>';
+        html.push(t);
+        continue;
+      }
+
+      // Lists (ul / ol)
+      if (/^\s*[-*]\s+/.test(line) || /^\s*\d+\.\s+/.test(line)) {
+        const ordered = /^\s*\d+\.\s+/.test(line);
+        const tag = ordered ? 'ol' : 'ul';
+        const items = [];
+        while (i < lines.length && (/^\s*[-*]\s+/.test(lines[i]) || /^\s*\d+\.\s+/.test(lines[i]))) {
+          items.push(lines[i].replace(/^\s*(?:[-*]|\d+\.)\s+/, ''));
+          i++;
+        }
+        html.push(`<${tag}>` + items.map(it => `<li>${renderInline(it)}</li>`).join('') + `</${tag}>`);
+        continue;
+      }
+
+      // Paragraph
+      const p = [];
+      while (i < lines.length && lines[i].trim() !== '' && !/^(#{1,4}\s|```|>|---|\s*[-*]\s|\s*\d+\.\s)/.test(lines[i])) {
+        p.push(lines[i]);
+        i++;
+      }
+      html.push(`<p>${renderInline(p.join(' '))}</p>`);
+    }
+    return html.join('\n');
+  }
+
+  function buildNav() {
+    navList.innerHTML = '';
+    const groups = [];
+    for (const p of pages) {
+      if (!groups.includes(p.group)) groups.push(p.group);
+    }
+    for (const g of groups) {
+      const lbl = document.createElement('div');
+      lbl.className = 'nav-group';
+      lbl.textContent = g;
+      navList.appendChild(lbl);
+      for (const p of pages.filter(x => x.group === g)) {
+        const btn = document.createElement('button');
+        btn.className = 'nav-item' + (p.id === currentId ? ' active' : '');
+        btn.textContent = p.title;
+        btn.onclick = () => showPage(p.id);
+        navList.appendChild(btn);
+      }
+    }
+  }
+
+  async function renderMermaidBlocks() {
+    const blocks = contentEl.querySelectorAll('.mermaid');
+    if (blocks.length === 0) return;
+    if (window.mermaid) {
+      try {
+        await window.mermaid.run({ nodes: blocks });
+        mermaidStatus.textContent = 'Mermaid actif';
+      } catch (e) {
+        mermaidStatus.textContent = 'Mermaid brut (syntaxe/offline)';
+      }
+    } else {
+      blocks.forEach(b => b.classList.add('mermaid-fallback'));
+      mermaidStatus.textContent = 'Offline (diagrammes Mermaid en texte)';
+    }
+  }
+
+  function showPage(id) {
+    const page = byId[id] || pages[0];
+    if (!page) return;
+    currentId = page.id;
+    location.hash = page.id;
+    pagePathEl.textContent = 'docs/wiki/' + page.id;
+    contentEl.innerHTML = page.id.endsWith('.txt')
+      ? `<h1>${esc(page.title)}</h1><pre><code>${esc(page.content)}</code></pre>`
+      : renderMarkdown(page.content);
+    contentEl.querySelectorAll('a[data-wiki]').forEach(a => {
+      a.onclick = ev => { ev.preventDefault(); showPage(a.dataset.wiki); };
+    });
+    buildNav();
+    window.scrollTo(0, 0);
+    renderMermaidBlocks();
+  }
+
+  searchInput.addEventListener('input', () => {
+    const q = searchInput.value.trim().toLowerCase();
+    if (!q) {
+      searchResults.style.display = 'none';
+      navList.style.display = 'block';
+      return;
+    }
+    navList.style.display = 'none';
+    searchResults.style.display = 'block';
+    searchResults.innerHTML = '';
+    const hits = [];
+    for (const p of pages) {
+      const idx = p.content.toLowerCase().indexOf(q);
+      if (idx >= 0 || p.title.toLowerCase().includes(q)) {
+        const start = Math.max(0, idx - 45);
+        const end = Math.min(p.content.length, (idx < 0 ? 0 : idx) + 95);
+        const snip = p.content.slice(start, end).replace(/\s+/g, ' ');
+        hits.push({ page: p, snip });
+      }
+    }
+    if (hits.length === 0) {
+      searchResults.innerHTML = '<div style="font-size:13px;color:var(--muted);padding:8px">Aucun résultat.</div>';
+      return;
+    }
+    const re = new RegExp('(' + q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'ig');
+    for (const h of hits) {
+      const div = document.createElement('div');
+      div.className = 'search-hit';
+      div.innerHTML = `<div class="search-hit-title">${esc(h.page.title)}</div>`
+        + `<div class="search-hit-snip">${esc(h.snip).replace(re, '<mark>$1</mark>')}</div>`;
+      div.onclick = () => {
+        searchInput.value = '';
+        searchResults.style.display = 'none';
+        navList.style.display = 'block';
+        showPage(h.page.id);
+      };
+      searchResults.appendChild(div);
+    }
+  });
+
+  themeBtn.onclick = () => {
+    const light = document.documentElement.getAttribute('data-theme') === 'light';
+    document.documentElement.setAttribute('data-theme', light ? 'dark' : 'light');
+    themeBtn.textContent = light ? '☀️' : '🌙';
+  };
+
+  window.addEventListener('hashchange', () => {
+    const id = location.hash.slice(1);
+    if (byId[id] && id !== currentId) showPage(id);
+  });
+
+  showPage(currentId);
+
+  // Charge Mermaid en amélioration progressive si Internet est disponible (100 % optionnel).
+  const s = document.createElement('script');
+  s.src = 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js';
+  s.onload = () => {
+    window.mermaid.initialize({ startOnLoad: false, theme: 'dark' });
+    renderMermaidBlocks();
+  };
+  document.body.appendChild(s);
+})();
+</script>
+</body>
+</html>

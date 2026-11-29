@@ -4,6 +4,7 @@ using System.Text.Json;
 using LocalVoiceServer;
 using LocalVoiceServer.Audio;
 using LocalVoiceServer.Llm;
+using LocalVoiceServer.Session;
 using LocalVoiceServer.Stt;
 using LocalVoiceServer.Tts;
 using Microsoft.AspNetCore.Builder;
@@ -644,6 +645,73 @@ public sealed class WebSocketIntegrationTests
         Assert.Equal(3, audioChunks);
         Assert.True(streamingTts.StreamingUsed);
         Assert.Contains(msgs, m => m.Contains("Salut en streaming !"));
+    }
+
+    [Fact]
+    public void ShouldForceEndUnoToolCall_DetectsStopPlayingAndAvoidsFalsePositives()
+    {
+        var tools = new[]
+        {
+            new ToolDeclaration("uno_end_game", "Termine le Uno", null, NonBlocking: true),
+        };
+
+        Assert.True(VoiceSessionHandler.ShouldForceEndUnoToolCall("On va arrêter de jouer. Ok?", "Ouais ok, on arrête !", true, tools));
+        Assert.True(VoiceSessionHandler.ShouldForceEndUnoToolCall("Range les cartes s'il te plaît", "Ok !", true, tools));
+        Assert.True(VoiceSessionHandler.ShouldForceEndUnoToolCall("Remets ton visage", "Voilà !", true, tools));
+        Assert.True(VoiceSessionHandler.ShouldForceEndUnoToolCall("On joue plus au uno", "D'accord", true, tools));
+
+        // Pas de faux positif hors Uno, sur coup normal ou demande de revanche
+        Assert.False(VoiceSessionHandler.ShouldForceEndUnoToolCall("On va arrêter de jouer. Ok?", "Ok", false, tools));
+        Assert.False(VoiceSessionHandler.ShouldForceEndUnoToolCall("J'ai posé un 6 bleu", "À moi !", true, tools));
+        Assert.False(VoiceSessionHandler.ShouldForceEndUnoToolCall("On fait une nouvelle partie ?", "Oui !", true, tools));
+    }
+
+    [Fact]
+    public async Task ResumedUnoSession_ForcesUnoEndGameWhenLlmForgetsToolCall()
+    {
+        var fakeLlm = new FakeLlm((_, _) =>
+            Task.FromResult(new LlmResponse("Ouais ok, on arrête !", Array.Empty<LlmToolCall>(), "fake")));
+        var fakeTts = new FakeTts(new byte[2400]);
+
+        await using TestVoiceHost host = await TestVoiceHost.StartAsync(new FakeStt("On va arrêter de jouer. Ok?"), fakeLlm, fakeTts);
+        using var ws = new ClientWebSocket();
+        await ws.ConnectAsync(new Uri(host.WsUrl), CancellationToken.None);
+
+        string setup = """
+        {
+          "setup": {
+            "systemInstruction": { "parts": [{ "text": "SYS\n\n[Partie de Uno en cours — REPRISE]\nUne partie de Uno est déjà en cours." }] },
+            "tools": [{ "functionDeclarations": [{ "name": "uno_end_game", "description": "Termine le Uno", "behavior": "NON_BLOCKING" }] }]
+          }
+        }
+        """;
+        await SendTextAsync(ws, setup);
+        _ = await ReceiveTextAsync(ws);
+
+        await SendTextAsync(ws, """{"clientContent":{"turns":[{"role":"user","parts":[{"text":"On va arrêter de jouer. Ok?"}]}],"turnComplete":true}}""");
+
+        // Le serveur doit envoyer un toolCall uno_end_game avant de prononcer la réponse
+        string toolCallMsg = await ReceiveTextAsync(ws);
+        Assert.Contains("\"toolCall\"", toolCallMsg);
+        Assert.Contains("uno_end_game", toolCallMsg);
+
+        using var doc = JsonDocument.Parse(toolCallMsg);
+        string callId = doc.RootElement.GetProperty("toolCall").GetProperty("functionCalls")[0].GetProperty("id").GetString()!;
+        string toolResp = JsonSerializer.Serialize(new
+        {
+            toolResponse = new
+            {
+                functionResponses = new[]
+                {
+                    new { id = callId, name = "uno_end_game", response = new { result = "ok" } },
+                },
+            },
+        });
+        await SendTextAsync(ws, toolResp);
+
+        List<string> rest = await ReceiveUntilTurnCompleteAsync(ws);
+        Assert.Contains(rest, m => m.Contains("Ouais ok, on arr"));
+        Assert.Contains(rest, m => m.Contains("audio/pcm;rate=24000"));
     }
 
     private static string BuildAudioMsg(byte[] pcm16k) => JsonSerializer.Serialize(new
