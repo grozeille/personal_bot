@@ -12,9 +12,9 @@ internal sealed record VoiceClip(byte[] Wav, bool HadSpeech, double PeakRms, Tim
 /// </summary>
 internal static class NAudioVoice
 {
-    // Parole vs bruit de fond (RMS sur échantillons 16 bits) + 1,2 s de
-    // silence après la parole pour couper l'écoute sans attendre le max.
-    internal const double SpeechRmsThreshold = 500.0;
+    // Parole vs bruit de fond (RMS sur échantillons 16 bits : bruit calme ~15-30,
+    // voix calme/éloignée ~250-500) + 1,2 s de silence après la parole.
+    internal const double SpeechRmsThreshold = 250.0;
     private static readonly TimeSpan SilenceHang = TimeSpan.FromMilliseconds(1200);
 
     /// <summary>

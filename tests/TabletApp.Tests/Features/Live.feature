@@ -159,3 +159,8 @@ Fonctionnalité: Session Live
     Soit un serveur live qui demande une photo
     Quand la session live se déroule
     Alors la photo est capturée, envoyée en JPEG et le tool est acquitté
+
+  Scénario: Endpoint live local configurable sans clé API
+    Soit un serveur live silencieux
+    Quand la session live se connecte à l'endpoint local "ws://192.168.1.50:8765"
+    Alors le socket se connecte à "ws://192.168.1.50:8765" sans clé API

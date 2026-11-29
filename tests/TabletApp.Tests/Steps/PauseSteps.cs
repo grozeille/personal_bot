@@ -14,6 +14,8 @@ public sealed class PauseSteps
     private bool _resume;
     private string _greeting = "";
     private bool _pausedByTool;
+    private string? _memDir;
+    private bool _shortMemoryActive;
 
     [Given("une discussion en pause depuis (.*) minutes")]
     public void GivenPauseDepuis(int minutes) => _pause.Pause(DateTime.Now.AddMinutes(-minutes));
@@ -41,6 +43,45 @@ public sealed class PauseSteps
         Assert.Contains("Oui ?", _greeting);
         Assert.DoesNotContain("Bonjour", _greeting);
     }
+
+    [When("on lit la consigne de nouvelle discussion")]
+    public void WhenConsigneFraiche() => _greeting = LiveSession.SelectGreeting(shortMemoryActive: false);
+
+    [Then("elle dit Salut sans bonjour")]
+    public void ThenSalut()
+    {
+        Assert.Contains("Salut !", _greeting);
+        Assert.DoesNotContain("Bonjour", _greeting);
+    }
+
+    [Given("un échange dans le journal il y a (.*) minutes")]
+    public void GivenEchangeIlYa(int minutes)
+    {
+        _memDir = Directory.CreateTempSubdirectory("patate-shortmem-").FullName;
+        var store = new MemoryStore(_memDir);
+        store.AppendHeard("On joue ?", DateTime.Now.AddMinutes(-minutes));
+    }
+
+    [When("on vérifie la mémoire courte")]
+    public void WhenVerifieMemoireCourte()
+    {
+        // Nouveau MemoryStore sur le même dossier : vérifie aussi la relecture depuis disque.
+        var reloaded = new MemoryStore(_memDir!);
+        _shortMemoryActive = reloaded.HasRecentActivity(DateTime.Now, PauseTracker.ResumeWindow);
+        try
+        {
+            Directory.Delete(_memDir!, recursive: true);
+        }
+        catch
+        {
+        }
+    }
+
+    [Then("la mémoire courte est active")]
+    public void ThenMemoireActive() => Assert.True(_shortMemoryActive);
+
+    [Then("la mémoire courte est expirée")]
+    public void ThenMemoireExpiree() => Assert.False(_shortMemoryActive);
 
     [Given("un serveur live qui demande une pause")]
     public void GivenServeurPause()

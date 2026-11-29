@@ -94,15 +94,17 @@ internal sealed class RobotFaceRenderer : UserControl
 
     public void WakeUp() => _sleep.WakeUp(_clock.Elapsed);
 
-    public void SetExpression(RobotExpression expression)
+    public void SetExpression(RobotExpression expression, bool clearUnoTable = false)
     {
-        UnoTable = null; // Un visage demandé chasse la table de Uno.
+        if (clearUnoTable)
+        {
+            UnoTable = null;
+        }
         _expression.SetExpression(expression, _clock.Elapsed);
     }
 
     public void SetEmotion(string emotion)
     {
-        UnoTable = null;
         _expression.SetEmotion(emotion, _clock.Elapsed);
     }
 
@@ -136,7 +138,7 @@ internal sealed class RobotFaceRenderer : UserControl
             _wasSpeaking = Speaking;
         }
         _sleep.Update(now);
-        if (_sleep.IsAwake)
+        if (_sleep.IsAwake && UnoTable is null)
         {
             if (_idle.SleepDue(now))
             {
@@ -228,9 +230,15 @@ internal sealed class RobotFaceRenderer : UserControl
         }
         UpdateFps(now);
 
-        if (UnoTable is not null)
+        if (UnoTable is not null
+            && !BusyDots
+            && _expression.Current is not (RobotExpression.Confirm or RobotExpression.Dead or RobotExpression.Busy))
         {
             UnoTablePainter.DrawTable(e.Surface.Canvas, e.Info.Width, e.Info.Height, UnoTable);
+            if (Glow != VoiceGlow.None)
+            {
+                FacePainter.DrawGlow(e.Surface.Canvas, e.Info.Width, e.Info.Height, Glow, now.TotalSeconds);
+            }
             return;
         }
         FacePainter.DrawFace(

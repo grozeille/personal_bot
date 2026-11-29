@@ -17,26 +17,39 @@ internal sealed class LiveClientWebSocket : ILiveSocket
 
     public async Task ConnectAsync(string url, string apiKey, CancellationToken ct)
     {
-        try
+        if (!string.IsNullOrWhiteSpace(apiKey))
         {
-            _socket.Options.SetRequestHeader("x-goog-api-key", apiKey);
+            try
+            {
+                _socket.Options.SetRequestHeader("x-goog-api-key", apiKey);
+            }
+            catch
+            {
+                // En-tête refusée : le query param suffit.
+            }
         }
-        catch
-        {
-            // En-tête refusée : le query param suffit.
-        }
+        Uri target = BuildConnectUri(url, apiKey);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
         try
         {
-            await _socket.ConnectAsync(
-                new Uri($"{url}?key={apiKey}"), timeout.Token).ConfigureAwait(false);
+            await _socket.ConnectAsync(target, timeout.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             LastError = ex.Message;
             throw;
         }
+    }
+
+    internal static Uri BuildConnectUri(string url, string? apiKey)
+    {
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            return new Uri(url);
+        }
+        string separator = url.Contains('?') ? "&" : "?";
+        return new Uri($"{url}{separator}key={Uri.EscapeDataString(apiKey)}");
     }
 
     public async Task SendAsync(string json, CancellationToken ct)

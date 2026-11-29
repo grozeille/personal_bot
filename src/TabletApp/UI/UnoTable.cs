@@ -12,6 +12,147 @@ internal sealed record UnoTableState(
     int HandCount);
 
 /// <summary>
+/// Suit l'état d'affichage d'une partie de Uno d'une session vocale à l'autre :
+/// conserve la dernière table (pile, cartes jouées, main) pour réafficher les
+/// cartes dès la reprise et prolonger le délai d'inactivité à 15 minutes.
+/// </summary>
+internal sealed class UnoSessionTracker
+{
+    /// <summary>Durée pendant laquelle les cartes restent affichées en attente entre deux tours avant retour au visage.</summary>
+    public static readonly TimeSpan TableDisplayTimeout = TimeSpan.FromMinutes(15);
+
+    /// <summary>Délai d'inactivité (compatibilité).</summary>
+    public static readonly TimeSpan IdleTimeout = TableDisplayTimeout;
+
+    /// <summary>Fenêtre pendant laquelle une partie inachevée est automatiquement restaurée.</summary>
+    public static readonly TimeSpan ResumeWindow = TimeSpan.FromMinutes(30);
+
+    public UnoTableState? LastTable { get; private set; }
+
+    /// <summary>Vraie carte au sommet de la pile après le dernier coup (y compris le dernier coup du robot).</summary>
+    public UnoCard? EffectiveTop { get; private set; }
+
+    /// <summary>Couleur active si EffectiveTop est un joker.</summary>
+    public UnoColor? EffectiveColor { get; private set; }
+
+    public DateTime LastActivityAt { get; private set; } = DateTime.MinValue;
+
+    public bool GameOver { get; private set; }
+
+    /// <summary>Vrai tant que la table Uno doit rester affichée à l'écran entre deux tours (&lt; 15 min).</summary>
+    public bool ShouldKeepTableVisible(UnoGame game, DateTime now) =>
+        !GameOver
+        && game.Started
+        && game.Hand.Count > 0
+        && LastTable is not null
+        && now - LastActivityAt < TableDisplayTimeout;
+
+    public bool CanResume(UnoGame game, DateTime now) =>
+        !GameOver
+        && game.Started
+        && game.Hand.Count > 0
+        && LastTable is not null
+        && now - LastActivityAt < ResumeWindow;
+
+    public UnoTableState RecordNewGame(int handCount, DateTime now)
+    {
+        GameOver = false;
+        LastActivityAt = now;
+        EffectiveTop = null;
+        EffectiveColor = null;
+        LastTable = new UnoTableState(null, null, Array.Empty<UnoCard>(), false, handCount);
+        return LastTable;
+    }
+
+    public UnoTableState RecordSetPile(UnoCard top, UnoColor? color, int handCount, DateTime now)
+    {
+        GameOver = false;
+        LastActivityAt = now;
+        LastTable = new UnoTableState(
+            top, top.IsWild ? color : null,
+            Array.Empty<UnoCard>(), false, handCount);
+        return LastTable;
+    }
+
+    public UnoTableState RecordPlay(
+        IReadOnlyList<UnoCard> cards, UnoCard? top, UnoColor? color, UnoPlayResult result, DateTime now)
+    {
+        UnoTableState? old = LastTable;
+        UnoCard? pile = top ?? old?.Pile;
+        UnoColor? pileColor = top is null ? old?.PileColor : (top.IsWild ? color : null);
+        IReadOnlyList<UnoCard> played = result.Ok
+            ? cards
+            : old?.Played ?? Array.Empty<UnoCard>();
+        LastTable = new UnoTableState(pile, pileColor, played, false, result.Hand.Count);
+        LastActivityAt = now;
+        GameOver = result.Won;
+        return LastTable;
+    }
+
+    public UnoTableState RecordDraw(UnoCard? top, int handCount, DateTime now)
+    {
+        UnoTableState? old = LastTable;
+        LastTable = new UnoTableState(
+            top ?? old?.Pile,
+            top is null ? old?.PileColor : null,
+            Array.Empty<UnoCard>(), true, handCount);
+        LastActivityAt = now;
+        return LastTable;
+    }
+
+    public UnoTableState RecordAutoTurn(UnoAutoTurnResult turn, DateTime now)
+    {
+        UnoTableState? old = LastTable;
+        UnoCard? pile = turn.Pile ?? old?.Pile;
+        UnoColor? pileColor = turn.Pile is null ? old?.PileColor : turn.PileColor;
+        IReadOnlyList<UnoCard> played = turn.NeedsInput
+            ? old?.Played ?? Array.Empty<UnoCard>()
+            : turn.Played;
+        LastTable = new UnoTableState(pile, pileColor, played, turn.Drew, turn.HandCount);
+        if (!turn.NeedsInput && turn.EffectiveTop is not null)
+        {
+            EffectiveTop = turn.EffectiveTop;
+            EffectiveColor = turn.EffectiveTop.IsWild ? turn.EffectiveColor : null;
+        }
+        LastActivityAt = now;
+        GameOver = turn.Won;
+        return LastTable;
+    }
+
+    public void Clear()
+    {
+        LastTable = null;
+        EffectiveTop = null;
+        EffectiveColor = null;
+        LastActivityAt = DateTime.MinValue;
+        GameOver = false;
+    }
+
+    /// <summary>Bloc injecté dans le prompt à la reprise pour rappeler la partie en cours.</summary>
+    public string? BuildResumeContext(UnoGame game, DateTime now)
+    {
+        if (!CanResume(game, now) || LastTable is null)
+        {
+            return null;
+        }
+        UnoCard? activeTop = EffectiveTop ?? LastTable.Pile;
+        UnoColor? activeColor = EffectiveTop is not null ? EffectiveColor : LastTable.PileColor;
+        string pile = activeTop is { } p
+            ? (p.IsWild && activeColor is { } pc
+                ? $"« {p.ToFrench()} » (couleur {UnoCard.ColorToFrench(pc)})"
+                : $"« {p.ToFrench()} »")
+            : "inconnue";
+        return
+            "[Partie de Uno en cours — REPRISE]\n" +
+            $"Une partie de Uno est déjà en cours (il te reste {game.Hand.Count} cartes, déjà affichées à l'écran ; sommet actuel de la pile : {pile}).\n" +
+            "N'appelle PAS uno_new_game sauf si on demande une nouvelle partie.\n" +
+            "Si le joueur annonce une carte posée, appelle uno_play_turn(top=\"...\", color=\"...\", stack=...). " +
+            "Si le joueur dit qu'il a pioché ou passé son tour sans poser de carte, appelle uno_play_turn() SANS paramètre top (le jeu reprendra automatiquement le sommet actuel). " +
+            "Si l'enfant veut arrêter le Uno, enlever les cartes ou changer de sujet, appelle uno_end_game pour ranger les cartes et réafficher ton visage.";
+    }
+}
+
+/// <summary>
 /// Table de Uno sur fond noir : carte du dessus en grand (vraie face
 /// Uno Express) + éventail de dos (le compte, jamais les faces) +
 /// compteur. Mêmes coordonnées vue 800×550 que FacePainter. La couleur
@@ -41,7 +182,7 @@ internal static class UnoTablePainter
         }
         DrawLabel(canvas, "pile", 250f);
         DrawPlayedFan(canvas, table);
-        DrawLabel(canvas, "moi", 550f);
+        DrawLabel(canvas, table.Drew && table.Played.Count == 0 ? "pioche" : "moi", 550f);
         DrawFan(canvas, Math.Clamp(table.HandCount, 0, 24));
         DrawCounter(canvas, table.HandCount);
         canvas.Restore();
@@ -82,6 +223,9 @@ internal static class UnoTablePainter
         canvas.DrawRoundRect(rect, 18, 18, frame);
     }
 
+    private static readonly SKSamplingOptions CardSampling =
+        new(SKFilterMode.Linear, SKMipmapMode.Linear);
+
     /// <summary>Blit une région d'atlas, clippée arrondie (coins blancs sinon).</summary>
     private static void Blit(SKCanvas canvas, SKBitmap atlas, SKRectI src, SKRect dest)
     {
@@ -89,7 +233,7 @@ internal static class UnoTablePainter
         canvas.ClipRoundRect(new SKRoundRect(dest, 18, 18), SKClipOperation.Intersect, true);
         canvas.DrawBitmap(atlas,
             new SKRect(src.Left, src.Top, src.Right, src.Bottom), dest,
-            SKSamplingOptions.Default);
+            CardSampling);
         canvas.Restore();
     }
 
@@ -142,7 +286,7 @@ internal static class UnoTablePainter
             var rect = new SKRect(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2);
             canvas.Save();
             canvas.ClipRoundRect(new SKRoundRect(rect, 12, 12), SKClipOperation.Intersect, true);
-            canvas.DrawBitmap(atlas, srcRect, rect, SKSamplingOptions.Default);
+            canvas.DrawBitmap(atlas, srcRect, rect, CardSampling);
             canvas.Restore();
         }
     }

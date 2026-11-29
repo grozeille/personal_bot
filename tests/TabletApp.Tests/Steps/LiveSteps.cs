@@ -337,8 +337,7 @@ public sealed class LiveSteps
             && json.Contains("fr-FR") && json.Contains("search_wikipedia")
             && json.Contains("load_skill") && json.Contains("search_pokemon")
             && json.Contains("draw_pokemon") && json.Contains("take_photo")
-            && json.Contains("uno_new_game") && json.Contains("uno_play_cards") && json.Contains("uno_draw")
-            && json.Contains("uno_set_pile")
+            && json.Contains("uno_new_game") && json.Contains("uno_play_turn")
             && json.Contains("pause_conversation"));
     }
 
@@ -1030,6 +1029,36 @@ public sealed class LiveSteps
     public void ThenEchoDesarme()
     {
         Assert.DoesNotContain(_sentAfterSilence, IsBareTurnComplete);
+    }
+
+    [When(@"la session live se connecte à l'endpoint local ""(.*)""")]
+    public async Task WhenConnecteEndpointLocal(string endpoint)
+    {
+        using var cts = new CancellationTokenSource();
+        var session = new LiveSession(
+            "cle-secrete-google", "SYS", new[] { "happy" }, new[] { "giggle" }, new[] { "nod_yes" },
+            _socket, _mic, _player,
+            new LiveCallbacks(_ => { }, _ => { }, _ => { }, _ => { }, _ => { }, _ => { }, _ => { }, () => { }, _ => { }),
+            idleTimeout: TimeSpan.FromMilliseconds(200),
+            turnTimeout: TimeSpan.FromMilliseconds(150),
+            endpoint: endpoint);
+        Task run = session.RunAsync(cts.Token);
+        Assert.True(
+            await WaitForAsync(() => _socket.Sent.Any(json => json.Contains("\"turns\"")), TimeSpan.FromSeconds(2)),
+            "La salutation aurait dû partir.");
+        cts.Cancel();
+        await run;
+        _finished = true;
+    }
+
+    [Then(@"le socket se connecte à ""(.*)"" sans clé API")]
+    public void ThenEndpointLocal(string expected)
+    {
+        Assert.True(_finished);
+        Assert.True(_socket.Connected);
+        Assert.Equal(expected, _socket.ConnectedUrl);
+        Assert.Equal("", _socket.ConnectedApiKey);
+        Assert.True(LiveProtocol.IsCustomEndpoint(expected));
     }
 
     [Then("le micro repart après une vraie parole")]

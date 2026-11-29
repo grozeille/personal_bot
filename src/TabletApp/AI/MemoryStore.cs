@@ -16,6 +16,7 @@ internal sealed class MemoryStore
 
     private readonly string _dir;
     private readonly object _sync = new();
+    private DateTime? _lastActivityAt;
 
     public MemoryStore(string? dir = null, int keepDays = 30)
     {
@@ -27,20 +28,69 @@ internal sealed class MemoryStore
 
     public int KeepDays { get; }
 
-    public void AppendHeard(string text) => Append("Enfant", text);
+    public void AppendHeard(string text) => Append("Enfant", text, DateTime.Now);
 
-    public void AppendRobot(string text) => Append("Patate", text);
+    public void AppendRobot(string text) => Append("Patate", text, DateTime.Now);
 
-    private void Append(string who, string text)
+    internal void AppendHeard(string text, DateTime at) => Append("Enfant", text, at);
+
+    internal void AppendRobot(string text, DateTime at) => Append("Patate", text, at);
+
+    /// <summary>Vrai si un échange a eu lieu dans la fenêtre de mémoire courte (ex. 10 min).</summary>
+    public bool HasRecentActivity(DateTime now, TimeSpan window)
+    {
+        DateTime? last = GetLastActivityAt(now.Date);
+        return last.HasValue && now >= last.Value && now - last.Value < window;
+    }
+
+    private DateTime? GetLastActivityAt(DateTime today)
+    {
+        lock (_sync)
+        {
+            if (_lastActivityAt.HasValue)
+            {
+                return _lastActivityAt;
+            }
+            foreach (DateTime day in new[] { today, today.AddDays(-1) })
+            {
+                string path = JournalPath(day);
+                if (!File.Exists(path))
+                {
+                    continue;
+                }
+                try
+                {
+                    string[] lines = File.ReadAllLines(path);
+                    for (int i = lines.Length - 1; i >= 0; i--)
+                    {
+                        string line = lines[i];
+                        if (line.StartsWith("- [", StringComparison.Ordinal) && line.Length >= 12 && line[11] == ']'
+                            && TimeSpan.TryParseExact(line.Substring(3, 8), @"hh\:mm\:ss", CultureInfo.InvariantCulture, out TimeSpan tod))
+                        {
+                            _lastActivityAt = day.Add(tod);
+                            return _lastActivityAt;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return null;
+        }
+    }
+
+    private void Append(string who, string text, DateTime at)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
             return;
         }
-        string line = $"- [{DateTime.Now:HH:mm:ss}] {who} : {OneLine(text)}{Environment.NewLine}";
+        string line = $"- [{at:HH:mm:ss}] {who} : {OneLine(text)}{Environment.NewLine}";
         lock (_sync)
         {
-            File.AppendAllText(JournalPath(DateTime.Today), line);
+            _lastActivityAt = at;
+            File.AppendAllText(JournalPath(at.Date), line);
         }
     }
 

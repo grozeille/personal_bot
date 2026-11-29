@@ -30,9 +30,12 @@ export_credentials.cfg
 .DS_Store
 Thumbs.db
 *.log
+logs/
 .idea/
 *.code-workspace
 
 ## Secrets locaux (ne jamais committer)
 src/TabletApp/appsettings.Development.json
 src/TabletApp/appsettings.Local.json
+src/LocalVoiceServer/appsettings.Development.json
+src/LocalVoiceServer/appsettings.Local.json
