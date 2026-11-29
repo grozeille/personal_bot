@@ -16,8 +16,8 @@ namespace TabletApp.Uno;
 /// </summary>
 internal static class UnoAtlasBuilder
 {
-    internal const int CellW = 128;
-    internal const int CellH = 200;
+    internal const int CellW = 256;
+    internal const int CellH = 400;
     internal const int AtlasCols = 8;
 
     internal static readonly string[] ColorNames = new[] { "red", "yellow", "green", "blue" };
@@ -27,48 +27,56 @@ internal static class UnoAtlasBuilder
         try
         {
             Directory.CreateDirectory(outDir);
-            using var numbers = Decode(Path.Combine(sourceDir, "numbers.png"));
-            using var specials = Decode(Path.Combine(sourceDir, "specials.png"));
-            using var back = Decode(Path.Combine(sourceDir, "back.png"));
             var faces = new Dictionary<string, SKBitmap>();
-            // Planche chiffres : 9 colonnes (1-9) × 4 lignes (vert, bleu, jaune, rouge).
-            string[] rows = new[] { "green", "blue", "yellow", "red" };
-            List<SKRectI> numCells = GridCells(numbers, 9, 4);
-            log($"numbers.png : {numbers.Width}x{numbers.Height}, {numCells.Count} cellules.");
-            for (int r = 0; r < 4; r++)
+            string cardsDir = Path.Combine(sourceDir, "cards");
+            if (Directory.Exists(cardsDir) && Directory.GetFiles(cardsDir, "*.png").Length >= 51)
             {
-                for (int c = 0; c < 9; c++)
+                foreach (string file in Directory.GetFiles(cardsDir, "*.png"))
                 {
-                    faces[$"n{c + 1}_{rows[r]}"] = Normalize(Crop(numbers, numCells[r * 9 + c]));
+                    string key = Path.GetFileNameWithoutExtension(file);
+                    faces[key] = Normalize(Decode(file));
                 }
+                log($"cards/ : {faces.Count} cartes individuelles chargées.");
             }
-            // Planche spéciales : joker, joker+2, +1 rouge / inverser jaune,
-            // passe vert (ligne du bas décalée : zones explicites + bbox
-            // serrée, les marqueurs sont exclus par le prédicat, case
-            // bas-droite vide).
-            log($"specials.png : {specials.Width}x{specials.Height}.");
-            SKRectI Z(double x0, double y0, double x1, double y1) => new(
-                (int)(specials.Width * x0), (int)(specials.Height * y0),
-                (int)(specials.Width * x1), (int)(specials.Height * y1));
-            using var wild = Normalize(Crop(specials, CardBox(specials, Z(0.11, 0.20, 0.35, 0.57), dark: true)));
-            using var wildPlus2 = Normalize(Crop(specials, CardBox(specials, Z(0.35, 0.20, 0.60, 0.57), dark: true)));
-            using var plus1Red = Normalize(Crop(specials, CardBox(specials, Z(0.59, 0.20, 0.83, 0.57), dark: false)));
-            using var reverseYellow = Normalize(Crop(specials, CardBox(specials, Z(0.11, 0.57, 0.35, 0.95), dark: false)));
-            using var skipGreen = Normalize(Crop(specials, CardBox(specials, Z(0.43, 0.57, 0.67, 0.95), dark: false)));
-            faces["wild"] = CopyOf(wild);
-            faces["wildplus2"] = CopyOf(wildPlus2);
-            (double Hue, double Val)[] targets = new (double, double)[4];
-            for (int i = 0; i < 4; i++)
+            else
             {
-                targets[i] = (MedianHue(faces[$"n5_{ColorNames[i]}"]), MedianValue(faces[$"n5_{ColorNames[i]}"]));
+                using var numbers = Decode(Path.Combine(sourceDir, "numbers.png"));
+                using var specials = Decode(Path.Combine(sourceDir, "specials.png"));
+                using var back = Decode(Path.Combine(sourceDir, "back.png"));
+                // Planche chiffres : 9 colonnes (1-9) × 4 lignes (vert, bleu, jaune, rouge).
+                string[] rows = new[] { "green", "blue", "yellow", "red" };
+                List<SKRectI> numCells = GridCells(numbers, 9, 4);
+                log($"numbers.png : {numbers.Width}x{numbers.Height}, {numCells.Count} cellules.");
+                for (int r = 0; r < 4; r++)
+                {
+                    for (int c = 0; c < 9; c++)
+                    {
+                        faces[$"n{c + 1}_{rows[r]}"] = Normalize(Crop(numbers, numCells[r * 9 + c]));
+                    }
+                }
+                log($"specials.png : {specials.Width}x{specials.Height}.");
+                SKRectI Z(double x0, double y0, double x1, double y1) => new(
+                    (int)(specials.Width * x0), (int)(specials.Height * y0),
+                    (int)(specials.Width * x1), (int)(specials.Height * y1));
+                using var wild = Normalize(Crop(specials, CardBox(specials, Z(0.11, 0.20, 0.35, 0.57), dark: true)));
+                using var wildPlus2 = Normalize(Crop(specials, CardBox(specials, Z(0.35, 0.20, 0.60, 0.57), dark: true)));
+                using var plus1Red = Normalize(Crop(specials, CardBox(specials, Z(0.59, 0.20, 0.83, 0.57), dark: false)));
+                using var reverseYellow = Normalize(Crop(specials, CardBox(specials, Z(0.11, 0.57, 0.35, 0.95), dark: false)));
+                using var skipGreen = Normalize(Crop(specials, CardBox(specials, Z(0.43, 0.57, 0.67, 0.95), dark: false)));
+                faces["wild"] = CopyOf(wild);
+                faces["wildplus2"] = CopyOf(wildPlus2);
+                (double Hue, double Val)[] targets = new (double, double)[4];
+                for (int i = 0; i < 4; i++)
+                {
+                    targets[i] = (MedianHue(faces[$"n5_{ColorNames[i]}"]), MedianValue(faces[$"n5_{ColorNames[i]}"]));
+                }
+                log($"Cibles : rouge={targets[0].Hue:F0}/{targets[0].Val:F2} jaune={targets[1].Hue:F0}/{targets[1].Val:F2} " +
+                    $"vert={targets[2].Hue:F0}/{targets[2].Val:F2} bleu={targets[3].Hue:F0}/{targets[3].Val:F2}.");
+                Decline(faces, "plus1", plus1Red, targets, 0);
+                Decline(faces, "reverse", reverseYellow, targets, 1);
+                Decline(faces, "skip", skipGreen, targets, 2);
+                faces["back"] = Normalize(Crop(back, ContentBox(back, dark: true)));
             }
-            log($"Cibles : rouge={targets[0].Hue:F0}/{targets[0].Val:F2} jaune={targets[1].Hue:F0}/{targets[1].Val:F2} " +
-                $"vert={targets[2].Hue:F0}/{targets[2].Val:F2} bleu={targets[3].Hue:F0}/{targets[3].Val:F2}.");
-            Decline(faces, "plus1", plus1Red, targets, 0);
-            Decline(faces, "reverse", reverseYellow, targets, 1);
-            Decline(faces, "skip", skipGreen, targets, 2);
-            // Dos : carte unique centrée.
-            faces["back"] = Normalize(Crop(back, ContentBox(back, dark: true)));
             // Atlas : 51 faces en grille de 8.
             string[] order = faces.Keys.OrderBy(k => k, StringComparer.Ordinal).ToArray();
             int rowCount = (order.Length + AtlasCols - 1) / AtlasCols;

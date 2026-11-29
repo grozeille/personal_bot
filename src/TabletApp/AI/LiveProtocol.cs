@@ -37,6 +37,45 @@ internal static class LiveProtocol
     /// <summary>Langue imposée (transcription + réponses), sinon hallucinations (es/de).</summary>
     internal const string LanguageCode = "fr-FR";
 
+    /// <summary>Endpoint Live effectif : variable LIVE_ENDPOINT, puis appsettings "Live":"Endpoint", sinon Google.</summary>
+    internal static string ResolveEndpoint(string? configPath = null)
+    {
+        if (configPath is null)
+        {
+            string? env = Environment.GetEnvironmentVariable("LIVE_ENDPOINT");
+            if (!string.IsNullOrWhiteSpace(env))
+            {
+                return env.Trim();
+            }
+        }
+        try
+        {
+            string path = configPath ?? System.IO.Path.Combine(AppContext.BaseDirectory, "appsettings.json");
+            if (System.IO.File.Exists(path))
+            {
+                using var doc = JsonDocument.Parse(System.IO.File.ReadAllText(path));
+                if (doc.RootElement.TryGetProperty("Live", out JsonElement live)
+                    && live.TryGetProperty("Endpoint", out JsonElement ep)
+                    && ep.GetString() is { Length: > 0 } configured
+                    && !string.IsNullOrWhiteSpace(configured))
+                {
+                    return configured.Trim();
+                }
+            }
+        }
+        catch
+        {
+        }
+        return Endpoint;
+    }
+
+    /// <summary>Vrai si l'endpoint pointe vers un serveur autre que Google Gemini Live (ex. LocalVoiceServer).</summary>
+    internal static bool IsCustomEndpoint(string? endpoint = null)
+    {
+        string target = string.IsNullOrWhiteSpace(endpoint) ? ResolveEndpoint() : endpoint.Trim();
+        return !target.StartsWith("wss://generativelanguage.googleapis.com", StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>Voix Live (appsettings "Live":"Voice", null = défaut API).</summary>
     internal static string? ResolveVoice(string? configPath = null)
     {
@@ -256,54 +295,28 @@ internal static class LiveProtocol
                             new
                             {
                                 name = "uno_new_game",
-                                description = "Démarre une partie de Uno : mélange et distribue 8 cartes secrètes au robot.",
+                                description = "Démarre une nouvelle partie de Uno : distribue 8 cartes secrètes au robot et affiche le plateau. Appelle-le dès qu'on propose de jouer au Uno.",
                             },
                             new
                             {
-                                name = "uno_play_cards",
-                                description = "Joue 1+ cartes de Uno (combo = même symbole, séparées par des virgules). Le dessus vient de la photo.",
+                                name = "uno_play_turn",
+                                description = "Joue automatiquement le tour du robot au Uno (le jeu choisit tout seul la meilleure carte ou pioche et affiche tout à l'écran). Passe simplement la carte annoncée sur la pile dans top (ex. '6 bleu', '+1 rouge', 'joker', '+2'), ou laisse top vide si le robot commence.",
                                 parameters = new
                                 {
                                     type = "OBJECT",
                                     properties = new
                                     {
-                                        cards = new { type = "STRING", description = "Cartes jouées en français, ex. '1 vert, 1 bleu'.", },
-                                        top = new { type = "STRING", description = "Carte du dessus vue en photo, ex. '1 rouge'. Absente si le robot commence.", },
-                                        stack = new { type = "NUMBER", description = "Total du cumul +1/+2 en cours (0 sinon).", },
-                                        color = new { type = "STRING", description = "Couleur choisie (joker joué) ou annoncée (dessus joker) : rouge, jaune, vert, bleu.", },
+                                        top = new { type = "STRING", description = "Carte que le joueur vient de poser sur la pile (ex. '6 bleu', '+1 rouge', 'passe ton tour vert', 'joker', '+2'). Laisse vide si le robot commence OU si le joueur vient de piocher/passer son tour.", },
+                                        color = new { type = "STRING", description = "Couleur choisie par le joueur si la pile est un joker ou un +2 : rouge, jaune, vert ou bleu.", },
+                                        stack = new { type = "NUMBER", description = "Total du cumul +1/+2 en cours si plusieurs +1/+2 ont été empilés (0 sinon).", },
                                     },
-                                    required = new[] { "cards" },
                                 },
                             },
                             new
                             {
-                                name = "uno_draw",
-                                description = "Pioche des cartes de Uno (quand on ne peut pas jouer, ou pour un cumul).",
-                                parameters = new
-                                {
-                                    type = "OBJECT",
-                                    properties = new
-                                    {
-                                        count = new { type = "NUMBER", description = "Nombre de cartes à piocher.", },
-                                        top = new { type = "STRING", description = "Carte du dessus annoncée (mise à jour de l'affichage).", },
-                                    },
-                                    required = new[] { "count" },
-                                },
-                            },
-                            new
-                            {
-                                name = "uno_set_pile",
-                                description = "Signale la carte annoncée sur la pile pour l'afficher. À appeler dès l'annonce, avant de jouer ou piocher.",
-                                parameters = new
-                                {
-                                    type = "OBJECT",
-                                    properties = new
-                                    {
-                                        top = new { type = "STRING", description = "Carte du dessus annoncée, ex. '5 rouge'.", },
-                                        color = new { type = "STRING", description = "Couleur annoncée si la pile est un joker : rouge, jaune, vert, bleu.", },
-                                    },
-                                    required = new[] { "top" },
-                                },
+                                name = "uno_end_game",
+                                description = "Termine la partie de Uno, range les cartes et réaffiche le visage du robot. Appelle-le dès que l'enfant veut arrêter le Uno, enlever les cartes ou changer de jeu (sans couper la discussion).",
+                                behavior = "NON_BLOCKING",
                             }
                         },
                     },

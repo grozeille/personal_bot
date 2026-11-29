@@ -191,6 +191,38 @@ internal sealed record UnoCard(UnoColor Color, UnoRank Rank)
         return false;
     }
 
+    /// <summary>
+    /// Parseur tolérant pour une pile annoncée à l'oral : accepte aussi
+    /// "joker bleu" ou "+2 rouge" en extrayant la couleur choisie.
+    /// </summary>
+    public static bool TryParseTopWithColor(string? text, out UnoCard card, out UnoColor? implicitColor)
+    {
+        implicitColor = null;
+        if (TryParse(text, out card))
+        {
+            return true;
+        }
+        string norm = Norm(text);
+        if (norm.Length == 0 || !TryParseColor(norm, out UnoColor col))
+        {
+            return false;
+        }
+        bool plus2 = norm.Contains("+2") || norm.Contains("plus 2") || norm.Contains("plus2");
+        if (plus2)
+        {
+            card = new UnoCard(UnoColor.Wild, UnoRank.WildPlus2);
+            implicitColor = col;
+            return true;
+        }
+        if (norm.Contains("joker"))
+        {
+            card = new UnoCard(UnoColor.Wild, UnoRank.Wild);
+            implicitColor = col;
+            return true;
+        }
+        return false;
+    }
+
     /// <summary>Parse "1 vert, 1 bleu" / "1 vert puis 1 bleu" (null si échec).</summary>
     public static IReadOnlyList<UnoCard>? TryParseMany(string? text)
     {
@@ -257,6 +289,20 @@ internal sealed record UnoPlayResult(
     bool Won,
     IReadOnlyList<UnoCard> Hand);
 
+/// <summary>Résultat complet d'un tour joué automatiquement en C# (sans décision LLM).</summary>
+internal sealed record UnoAutoTurnResult(
+    bool NeedsInput,
+    bool Drew,
+    bool Won,
+    bool Uno,
+    UnoCard? Pile,
+    UnoColor? PileColor,
+    IReadOnlyList<UnoCard> Played,
+    int HandCount,
+    string SpokenLine,
+    UnoCard? EffectiveTop = null,
+    UnoColor? EffectiveColor = null);
+
 /// <summary>
 /// Partie de Uno côté robot : donne de 8 depuis un paquet fini mélangé,
 /// pioche illimitée (tirage uniforme), validation des coups (simple,
@@ -318,6 +364,13 @@ internal sealed class UnoGame
         return Hand;
     }
 
+    /// <summary>Termine proprement la partie en cours (vide la main).</summary>
+    public void Reset()
+    {
+        _hand.Clear();
+        Started = false;
+    }
+
     public IReadOnlyList<UnoCard> Draw(int count, Random rng)
     {
         if (!Started)
@@ -366,7 +419,7 @@ internal sealed class UnoGame
         {
             return PlaySingle(cards[0], top, color);
         }
-        return PlayCombo(cards, top);
+        return PlayCombo(cards, top, color);
     }
 
     private UnoPlayResult PlayStack(IReadOnlyList<UnoCard> cards, UnoCard top, int effective, UnoColor? color)
@@ -416,18 +469,18 @@ internal sealed class UnoGame
         return Done($"Tu poses « {card.ToFrench()} »." + note, card, shown, 0, replay);
     }
 
-    private UnoPlayResult PlayCombo(IReadOnlyList<UnoCard> cards, UnoCard? top)
+    private UnoPlayResult PlayCombo(IReadOnlyList<UnoCard> cards, UnoCard? top, UnoColor? color = null)
     {
         UnoRank rank = cards[0].Rank;
         if (cards.Any(c => c.Rank != rank) || !cards[0].Comboable)
         {
             return Fail("Combo refusé : 2+ cartes de même chiffre uniquement " +
-                "(les spéciales se jouent une par une).", top, null, 0);
+                "(les spéciales se jouent une par une).", top, color, 0);
         }
-        string? refusal = RefuseSingle(cards[0], top, null);
+        string? refusal = RefuseSingle(cards[0], top, color);
         if (refusal is not null)
         {
-            return Fail("Combo refusé : " + refusal, top, null, 0);
+            return Fail("Combo refusé : " + refusal, top, color, 0);
         }
         foreach (UnoCard card in cards)
         {
@@ -480,9 +533,370 @@ internal sealed class UnoGame
         return new UnoPlayResult(true, head + tail, top, shown, stack, replay, uno, won, Hand.ToList());
     }
 
-    private UnoPlayResult Fail(string reason, UnoCard? top, UnoColor? color, int stack) =>
-        new(false, "Coup refusé : " + reason + " Rejoue autre chose, ou pioche avec uno_draw.",
+    private UnoPlayResult Fail(string reason, UnoCard? top, UnoColor? color, int stack)
+    {
+        string hint = "";
+        if (Started && top is not null)
+        {
+            IReadOnlyList<UnoCard> playable = PlayableCards(top, color, stack);
+            if (playable.Count > 0)
+            {
+                string list = string.Join(", ", playable.Select(c => $"« {c.ToFrench()} »"));
+                hint = $" Cartes jouables sur « {top.ToFrench()} » : {list}.";
+            }
+            else if (!top.IsWild || color is not null)
+            {
+                hint = $" Aucune carte jouable sur « {top.ToFrench()} » : appelle uno_draw.";
+            }
+        }
+        return new(false, "Coup refusé : " + reason + hint + " Rejoue une carte jouable, ou pioche avec uno_draw.",
             top, color, stack, false, false, false, Hand.ToList());
+    }
+
+    /// <summary>Cartes actuellement jouables en main sur le dessus donné.</summary>
+    public IReadOnlyList<UnoCard> PlayableCards(UnoCard? top, UnoColor? color = null, int stack = 0)
+    {
+        if (!Started || _hand.Count == 0)
+        {
+            return Array.Empty<UnoCard>();
+        }
+        if (top is null)
+        {
+            return _hand.Distinct().ToList();
+        }
+        int effective = stack > 0 ? stack : (top.IsDraw ? top.DrawValue : 0);
+        if (effective > 0)
+        {
+            return top.IsDraw
+                ? _hand.Where(c => c.Rank == top.Rank).Distinct().ToList()
+                : Array.Empty<UnoCard>();
+        }
+        return _hand.Where(c => RefuseSingle(c, top, color) is null).Distinct().ToList();
+    }
+
+    /// <summary>
+    /// Joue automatiquement un tour complet en C# : choisit le meilleur coup
+    /// (cumul +1/+2, combo de chiffres, passe/inverser chaînés, couleur optimale,
+    /// ou pioche) et construit la phrase française exacte à prononcer.
+    /// </summary>
+    public UnoAutoTurnResult PlayAutoTurn(UnoCard? top, UnoColor? color, int stack, Random rng)
+    {
+        if (!Started)
+        {
+            NewGame(rng);
+        }
+        if (top is { IsWild: true } && color is null)
+        {
+            return new UnoAutoTurnResult(
+                NeedsInput: true,
+                Drew: false,
+                Won: false,
+                Uno: false,
+                Pile: top,
+                PileColor: null,
+                Played: Array.Empty<UnoCard>(),
+                HandCount: _hand.Count,
+                SpokenLine: "Tu as posé un joker ! Quelle couleur tu choisis ?");
+        }
+
+        int effectiveStack = stack > 0 ? stack : (top?.IsDraw == true ? top.DrawValue : 0);
+        if (effectiveStack > 0 && top is { IsDraw: true })
+        {
+            UnoCard? stackCard = _hand.FirstOrDefault(c => c.Rank == top.Rank);
+            if (stackCard is not null)
+            {
+                UnoColor? pick = stackCard.IsWild ? BestColorExcluding(stackCard) : null;
+                UnoPlayResult res = Play(new[] { stackCard }, top, effectiveStack, pick);
+                string line = FormatStackPlayLine(stackCard, res.TopColor, res.Stack, res.Uno, res.Won, rng);
+                return new UnoAutoTurnResult(
+                    NeedsInput: false,
+                    Drew: false,
+                    Won: res.Won,
+                    Uno: res.Uno,
+                    Pile: top,
+                    PileColor: top.IsWild ? color : null,
+                    Played: new[] { stackCard },
+                    HandCount: _hand.Count,
+                    SpokenLine: line,
+                    EffectiveTop: res.Top,
+                    EffectiveColor: res.TopColor);
+            }
+            IReadOnlyList<UnoCard> drawnStack = Draw(effectiveStack, rng);
+            string drawLine = drawnStack.Count == 1
+                ? "Aïe, je ne peux pas cumuler, je pioche une carte. À toi !"
+                : $"Aïe, je ne peux pas cumuler, je pioche {drawnStack.Count} cartes ! À toi !";
+            return new UnoAutoTurnResult(
+                NeedsInput: false,
+                Drew: true,
+                Won: false,
+                Uno: false,
+                Pile: top,
+                PileColor: top.IsWild ? color : null,
+                Played: Array.Empty<UnoCard>(),
+                HandCount: _hand.Count,
+                SpokenLine: drawLine,
+                EffectiveTop: top,
+                EffectiveColor: top.IsWild ? color : null);
+        }
+
+        // Tour normal (ou ouverture si top == null) avec chaînage automatique des passe/inverser.
+        var allPlayed = new List<UnoCard>();
+        var segments = new List<string>();
+        UnoCard? currentTop = top;
+        UnoColor? currentColor = color;
+        bool drewAfterReplay = false;
+        UnoPlayResult? lastRes = null;
+
+        for (int chain = 0; chain < 4; chain++)
+        {
+            IReadOnlyList<UnoCard>? chosen = ChooseNormalMove(currentTop, currentColor);
+            if (chosen is null || chosen.Count == 0)
+            {
+                if (allPlayed.Count == 0)
+                {
+                    Draw(1, rng);
+                    string[] drawLines =
+                    {
+                        "Mince, je ne peux pas jouer, je pioche une carte. À toi !",
+                        "Aïe, rien qui va dans ma main, je pioche ! À ton tour !",
+                        "Oups, je dois piocher une carte. À toi !",
+                    };
+                    return new UnoAutoTurnResult(
+                        NeedsInput: false,
+                        Drew: true,
+                        Won: false,
+                        Uno: false,
+                        Pile: top,
+                        PileColor: top?.IsWild == true ? color : null,
+                        Played: Array.Empty<UnoCard>(),
+                        HandCount: _hand.Count,
+                        SpokenLine: drawLines[rng.Next(drawLines.Length)],
+                        EffectiveTop: top,
+                        EffectiveColor: top?.IsWild == true ? color : null);
+                }
+                // Après un passe/inverser, impossible de poser une carte de suite : pioche.
+                Draw(1, rng);
+                drewAfterReplay = true;
+                segments.Add("et je pioche une carte");
+                break;
+            }
+
+            UnoCard first = chosen[0];
+            // Si on joue un joker, color = couleur choisie ; sinon si la pile est un joker, color = couleur active de la pile.
+            UnoColor? playColor = chosen.Count == 1 && first.IsWild
+                ? BestColorExcluding(first)
+                : (currentTop?.IsWild == true ? currentColor : null);
+            UnoPlayResult res = Play(chosen, currentTop, 0, playColor);
+            if (!res.Ok)
+            {
+                break;
+            }
+            allPlayed.AddRange(chosen);
+            lastRes = res;
+            segments.Add(DescribeMoveSegment(chosen, res.TopColor, chain > 0, rng));
+            if (res.Won || !res.Replay)
+            {
+                break;
+            }
+            currentTop = res.Top;
+            currentColor = res.TopColor;
+        }
+
+        if (allPlayed.Count == 0)
+        {
+            // Filet de sécurité : ne jamais renvoyer une phrase vide si un coup n'a pas pu s'exécuter.
+            Draw(1, rng);
+            return new UnoAutoTurnResult(
+                NeedsInput: false,
+                Drew: true,
+                Won: false,
+                Uno: false,
+                Pile: top,
+                PileColor: top?.IsWild == true ? color : null,
+                Played: Array.Empty<UnoCard>(),
+                HandCount: _hand.Count,
+                SpokenLine: "Mince, je dois piocher une carte. À toi !",
+                EffectiveTop: top,
+                EffectiveColor: top?.IsWild == true ? color : null);
+        }
+
+        bool won = _hand.Count == 0;
+        bool uno = _hand.Count == 1;
+        string spoken = AssemblePlayLine(segments, won, uno, drewAfterReplay, rng);
+        return new UnoAutoTurnResult(
+            NeedsInput: false,
+            Drew: false,
+            Won: won,
+            Uno: uno,
+            Pile: top,
+            PileColor: top?.IsWild == true ? color : null,
+            Played: allPlayed,
+            HandCount: _hand.Count,
+            SpokenLine: spoken,
+            EffectiveTop: lastRes?.Top ?? top,
+            EffectiveColor: lastRes?.Top?.IsWild == true ? lastRes.TopColor : null);
+    }
+
+    private IReadOnlyList<UnoCard>? ChooseNormalMove(UnoCard? top, UnoColor? color)
+    {
+        IReadOnlyList<UnoCard> playable = PlayableCards(top, color, 0);
+        if (playable.Count == 0)
+        {
+            return null;
+        }
+
+        // 1. Combo de chiffres (2+ cartes de même chiffre, en commençant par une carte compatible avec le dessus).
+        IReadOnlyList<UnoCard>? bestCombo = null;
+        foreach (IGrouping<UnoRank, UnoCard> grp in _hand.Where(c => c.Comboable).GroupBy(c => c.Rank))
+        {
+            List<UnoCard> sameRank = grp.ToList();
+            if (sameRank.Count < 2)
+            {
+                continue;
+            }
+            int starterIdx = sameRank.FindIndex(c => RefuseSingle(c, top, color) is null);
+            if (starterIdx < 0)
+            {
+                continue;
+            }
+            UnoCard starter = sameRank[starterIdx];
+            sameRank.RemoveAt(starterIdx);
+            // Termine sur la couleur la plus représentée dans le reste de la main.
+            sameRank.Sort((a, b) => ColorCount(a.Color).CompareTo(ColorCount(b.Color)));
+            var ordered = new List<UnoCard>(sameRank.Count + 1) { starter };
+            ordered.AddRange(sameRank);
+            if (bestCombo is null || ordered.Count > bestCombo.Count)
+            {
+                bestCombo = ordered;
+            }
+        }
+        if (bestCombo is not null)
+        {
+            return bestCombo;
+        }
+
+        // 2. Passe ton tour / Inverser (permet de rejouer aussitôt).
+        UnoCard? replayCard = playable
+            .Where(c => c.Rank is UnoRank.Skip or UnoRank.Reverse)
+            .OrderByDescending(c => ColorCount(c.Color))
+            .FirstOrDefault();
+        if (replayCard is not null)
+        {
+            return new[] { replayCard };
+        }
+
+        // 3. +1 couleur.
+        UnoCard? plus1 = playable
+            .Where(c => c.Rank == UnoRank.Plus1)
+            .OrderByDescending(c => ColorCount(c.Color))
+            .FirstOrDefault();
+        if (plus1 is not null)
+        {
+            return new[] { plus1 };
+        }
+
+        // 4. Chiffre couleur (préfère la couleur la plus tenue en main).
+        UnoCard? number = playable
+            .Where(c => c.IsNumber)
+            .OrderByDescending(c => ColorCount(c.Color))
+            .ThenByDescending(c => (int)c.Rank)
+            .FirstOrDefault();
+        if (number is not null)
+        {
+            return new[] { number };
+        }
+
+        // 5. Joker +2 puis Joker simple.
+        UnoCard wild = playable.FirstOrDefault(c => c.Rank == UnoRank.WildPlus2) ?? playable[0];
+        return new[] { wild };
+    }
+
+    private int ColorCount(UnoColor color) => _hand.Count(c => c.Color == color);
+
+    private UnoColor BestColorExcluding(UnoCard played)
+    {
+        UnoColor best = UnoColor.Red;
+        int bestCount = -1;
+        foreach (UnoColor c in new[] { UnoColor.Red, UnoColor.Yellow, UnoColor.Green, UnoColor.Blue })
+        {
+            int count = _hand.Count(card => card.Color == c) - (played.Color == c ? 1 : 0);
+            if (count > bestCount)
+            {
+                best = c;
+                bestCount = count;
+            }
+        }
+        return best;
+    }
+
+    private static string DescribeMoveSegment(IReadOnlyList<UnoCard> cards, UnoColor? wildColor, bool isChained, Random rng)
+    {
+        if (cards.Count > 1)
+        {
+            string joined = string.Join(" puis le ", cards.Select(c => c.ToFrench()));
+            return isChained
+                ? $"je rejoue un combo : le {joined}"
+                : $"Double coup ! Je pose le {joined}";
+        }
+        UnoCard card = cards[0];
+        string prefix = isChained ? "je rejoue et je pose" : PickPlayPrefix(rng);
+        if (card.Rank == UnoRank.Wild)
+        {
+            string cName = UnoCard.ColorToFrench(wildColor ?? UnoColor.Blue);
+            return $"{prefix} un joker et je choisis le {cName}";
+        }
+        if (card.Rank == UnoRank.WildPlus2)
+        {
+            string cName = UnoCard.ColorToFrench(wildColor ?? UnoColor.Blue);
+            return $"{prefix} un +2 et je choisis le {cName} ! Tu pioches 2 cartes ou tu cumules";
+        }
+        if (card.Rank == UnoRank.Plus1)
+        {
+            return $"{prefix} le {card.ToFrench()} ! Tu pioches 1 carte ou tu cumules";
+        }
+        if (card.Rank is UnoRank.Skip or UnoRank.Reverse)
+        {
+            return $"{prefix} {card.ToFrench()}, tu passes ton tour";
+        }
+        return $"{prefix} le {card.ToFrench()}";
+    }
+
+    private static string PickPlayPrefix(Random rng)
+    {
+        string[] prefixes = { "Hop, je pose", "Je pose", "Super, je joue", "À moi ! Je pose" };
+        return prefixes[rng.Next(prefixes.Length)];
+    }
+
+    private static string FormatStackPlayLine(UnoCard card, UnoColor? wildColor, int total, bool uno, bool won, Random rng)
+    {
+        string colorNote = card.IsWild && wildColor is { } c
+            ? $" et je choisis le {UnoCard.ColorToFrench(c)}"
+            : "";
+        string core = $"Cumul ! Je pose {card.ToFrench()}{colorNote}, ça fait {total} cartes à piocher";
+        if (won)
+        {
+            return $"{core}… et j'ai gagné ! Bravo pour la partie, tu veux faire une revanche ?";
+        }
+        return uno
+            ? $"{core} ! UNO, plus qu'une carte ! À toi !"
+            : $"{core} ! À toi !";
+    }
+
+    private static string AssemblePlayLine(List<string> segments, bool won, bool uno, bool drewAfterReplay, Random rng)
+    {
+        string body = string.Join(", alors ", segments);
+        if (won)
+        {
+            return $"{body}… et j'ai gagné ! Bravo pour la partie, tu veux faire une revanche ?";
+        }
+        if (uno)
+        {
+            return $"{body} ! UNO ! Il ne me reste qu'une seule carte ! À toi !";
+        }
+        string[] endings = { "À toi !", "À ton tour !" };
+        string tail = endings[rng.Next(endings.Length)];
+        return drewAfterReplay ? $"{body}. {tail}" : $"{body} ! {tail}";
+    }
 
     private string DescribeHand() =>
         _hand.Count == 0

@@ -36,6 +36,7 @@ internal sealed class MainForm : Form
     private readonly Random _draw = new();
     private readonly TabletApp.Uno.UnoGame _uno = new();
     private readonly TabletApp.Uno.UnoRepeatGuard _unoGuard = new();
+    private readonly UnoSessionTracker _unoSession = new();
     private readonly MemoryStore _memory = new();
     private readonly PauseTracker _pause = new();
     private bool _applying;
@@ -171,9 +172,16 @@ internal sealed class MainForm : Form
 
         _titleTimer = new System.Windows.Forms.Timer { Interval = 1000 };
         _titleTimer.Tick += (_, _) =>
+        {
             Text = $"Robot Companion — {_face.Fps} FPS"
                 + (_updater.UpdateAvailable ? " — MAJ !" : "")
                 + (_iconPreview ? " — APERÇU" : "");
+            if (!_chatRunning && _face.UnoTable is not null && !_unoSession.ShouldKeepTableVisible(_uno, DateTime.Now))
+            {
+                _face.UnoTable = null;
+                VoiceLog.Info("Uno : 15 min sans coup, retour au visage.");
+            }
+        };
         _titleTimer.Start();
 
         _updateTimer = new System.Windows.Forms.Timer
@@ -280,7 +288,7 @@ internal sealed class MainForm : Form
     {
         try
         {
-            if (GeminiKey.Resolve() is not null)
+            if (GeminiKey.Resolve() is not null || LiveProtocol.IsCustomEndpoint())
             {
                 return;
             }
@@ -557,6 +565,10 @@ internal sealed class MainForm : Form
     /// <summary>Consolidation mémoire en fin de discussion (best effort, fond).</summary>
     private async Task ConsolidateMemoryAsync(string key)
     {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return;
+        }
         try
         {
             string? updated = await MemoryStore.ConsolidateAsync(
@@ -579,10 +591,26 @@ internal sealed class MainForm : Form
         await using var socket = new LiveClientWebSocket();
         using var mic = new LiveMic();
         using var player = new LivePlayer();
-        bool resume = _pause.TryResume(DateTime.Now);
-        VoiceLog.Info(resume ? "Reprise de discussion (pause)." : "Nouvelle discussion.");
+        DateTime now = DateTime.Now;
+        bool pausedResume = _pause.TryResume(now);
+        bool recentMemory = _memory.HasRecentActivity(now, PauseTracker.ResumeWindow);
+        bool resumingUno = _unoSession.CanResume(_uno, now);
+        bool resume = pausedResume || recentMemory || resumingUno;
+        VoiceLog.Info(resumingUno
+            ? "Uno : reprise de partie en cours (cartes réaffichées)."
+            : (resume ? "Reprise de discussion (mémoire courte < 10 min)." : "Nouvelle discussion (Salut !)."));
         string livePrompt = GeminiBrain.BuildLivePrompt(
             GeminiBrain.Personality, new TabletApp.Skills.SkillLibrary().List(), _memory.BuildBlock());
+        if (resumingUno)
+        {
+            UnoTableState? restoredTable = _unoSession.LastTable;
+            Ui(() => _face.UnoTable = restoredTable);
+            string? unoContext = _unoSession.BuildResumeContext(_uno, now);
+            if (!string.IsNullOrEmpty(unoContext))
+            {
+                livePrompt += "\n\n" + unoContext;
+            }
+        }
         var session = new LiveSession(
             key, livePrompt, GeminiBrain.EmotionNames, RobotSounds.Names, GeminiBrain.GestureNames,
             socket, mic, player,
@@ -647,6 +675,22 @@ internal sealed class MainForm : Form
                     if (lib.TryGet(slug, out TabletApp.Skills.Skill skill))
                     {
                         VoiceLog.Info($"Skill : {skill.Slug}.");
+                        if (string.Equals(skill.Slug, "uno", StringComparison.OrdinalIgnoreCase))
+                        {
+                            DateTime loadNow = DateTime.Now;
+                            if (_unoSession.CanResume(_uno, loadNow))
+                            {
+                                UnoTableState? restored = _unoSession.LastTable;
+                                Ui(() => _face.UnoTable = restored);
+                                string? ctx = _unoSession.BuildResumeContext(_uno, loadNow);
+                                VoiceLog.Info("Uno : skill chargée sur partie en cours (cartes réaffichées).");
+                                return string.IsNullOrEmpty(ctx) ? skill.Body : skill.Body + "\n\n" + ctx;
+                            }
+                        }
+                        else
+                        {
+                            EndUnoGame($"changement d'activité -> {skill.Slug}");
+                        }
                         return skill.Body;
                     }
                     VoiceLog.Info($"Skill inconnue : {slug}.");
@@ -654,35 +698,114 @@ internal sealed class MainForm : Form
                 },
                 OnSearchPokemon: query =>
                 {
+                    EndUnoGame("jeu Pokémon");
                     string? fiche = _pokedex.Value?.FindSummary(query);
                     VoiceLog.Info($"Pokédex : {query}.");
                     return fiche ?? "Pokédex indisponible.";
                 },
                 OnDrawPokemon: () =>
                 {
+                    EndUnoGame("jeu Pokémon");
                     string? fiche = _pokedex.Value?.RandomSummary(_draw);
                     VoiceLog.Info("Pokédex : tirage.");
                     return fiche ?? "Pokédex indisponible.";
                 },
                 OnUnoNewGame: () =>
                 {
-                    string? replay = _unoGuard.CheckNewGame(DateTime.Now);
+                    DateTime ts = DateTime.Now;
+                    string? replay = _unoGuard.CheckNewGame(ts);
                     if (replay is not null)
                     {
+                        UnoTableState? existing = _unoSession.LastTable;
+                        if (existing is not null)
+                        {
+                            Ui(() => _face.UnoTable = existing);
+                        }
                         VoiceLog.Info("Uno : re-donne ignorée (doublon).");
                         return replay;
                     }
                     var hand = _uno.NewGame(_draw);
-                    Ui(() => _face.UnoTable = new UnoTableState(
-                        null, null, Array.Empty<TabletApp.Uno.UnoCard>(), false, hand.Count));
-                    VoiceLog.Info("Uno : nouvelle partie.");
-                    string message = "Nouvelle partie ! Ta main secrète (8 cartes, ne la montre ni ne la lis jamais) : "
-                        + string.Join(", ", hand.Select(c => $"« {c.ToFrench()} »")) + ".";
-                    _unoGuard.NoteNewGame(DateTime.Now, message);
+                    UnoTableState table = _unoSession.RecordNewGame(hand.Count, ts);
+                    Ui(() =>
+                    {
+                        _face.NotifyActivity();
+                        _face.UnoTable = table;
+                    });
+                    VoiceLog.Info("Uno : nouvelle partie (affichage 15 min).");
+                    string message = "[SPEAK] Super, c'est parti pour le Uno ! J'ai mes 8 cartes secrètes. Tu commences ou je commence ?";
+                    _unoGuard.NoteNewGame(ts, message);
                     return message;
+                },
+                OnUnoTurn: (topText, stack, colorText) =>
+                {
+                    DateTime ts = DateTime.Now;
+                    TabletApp.Uno.UnoCard? top = null;
+                    TabletApp.Uno.UnoColor? color = null;
+                    if (!string.IsNullOrWhiteSpace(topText))
+                    {
+                        if (!TabletApp.Uno.UnoCard.TryParseTopWithColor(
+                            topText, out TabletApp.Uno.UnoCard parsed, out TabletApp.Uno.UnoColor? implicitColor))
+                        {
+                            VoiceLog.Info($"Uno : dessus non compris '{topText}'.");
+                            return "[SPEAK] Pardon, je n'ai pas bien compris quelle carte est sur la pile. Tu peux me la redire ?";
+                        }
+                        top = parsed;
+                        color = implicitColor;
+                    }
+                    if (!string.IsNullOrWhiteSpace(colorText))
+                    {
+                        if (TabletApp.Uno.UnoCard.TryParseColor(colorText, out TabletApp.Uno.UnoColor parsedColor)
+                            && parsedColor != TabletApp.Uno.UnoColor.Wild)
+                        {
+                            color = parsedColor;
+                        }
+                    }
+                    // Si le joueur a pioché/passé son tour (top vide en cours de partie), on joue sur le sommet courant de la pile (ex. notre propre joker rouge).
+                    if (top is null && _unoSession.EffectiveTop is not null)
+                    {
+                        top = _unoSession.EffectiveTop;
+                        color ??= _unoSession.EffectiveColor;
+                    }
+                    string? dupe = _unoGuard.CheckPlay(ts);
+                    if (dupe is not null)
+                    {
+                        VoiceLog.Info("Uno : tour doublon ignoré.");
+                        return dupe;
+                    }
+                    var turn = _uno.PlayAutoTurn(top, color, (int)(stack ?? 0), _draw);
+                    UnoTableState table = _unoSession.RecordAutoTurn(turn, ts);
+                    Ui(() =>
+                    {
+                        _face.NotifyActivity();
+                        _face.UnoTable = table;
+                    });
+                    string response = "[SPEAK] " + turn.SpokenLine;
+                    if (!turn.NeedsInput)
+                    {
+                        string playedDesc = turn.Played.Count > 0
+                            ? string.Join(", ", turn.Played.Select(c => c.ToFrench()))
+                            : "pioche";
+                        _unoGuard.NotePlay(ts, playedDesc, replay: false);
+                        if (turn.Won)
+                        {
+                            _ = PlaySoundAsync("giggle");
+                            Ui(() => _face.SetExpression(RobotExpression.Happy));
+                        }
+                        else
+                        {
+                            _liveSession?.PauseAfterCurrentTurn();
+                        }
+                        VoiceLog.Info($"Uno auto : {playedDesc} sur {top?.ToFrench() ?? "(départ)"} (reste {turn.HandCount}).");
+                    }
+                    else
+                    {
+                        VoiceLog.Info($"Uno auto : attente précision ({turn.SpokenLine}).");
+                    }
+                    return response;
                 },
                 OnUnoPlay: (cardsText, topText, stack, colorText) =>
                 {
+                    DateTime ts = DateTime.Now;
                     var cards = TabletApp.Uno.UnoCard.TryParseMany(cardsText);
                     if (cards is null)
                     {
@@ -708,7 +831,7 @@ internal sealed class MainForm : Form
                         }
                         color = parsedColor;
                     }
-                    string? dupe = _unoGuard.CheckPlay(DateTime.Now);
+                    string? dupe = _unoGuard.CheckPlay(ts);
                     if (dupe is not null)
                     {
                         VoiceLog.Info("Uno : coup doublon ignoré.");
@@ -717,24 +840,29 @@ internal sealed class MainForm : Form
                     var result = _uno.Play(cards, top, (int)(stack ?? 0), color);
                     if (result.Ok && result.Top is not null)
                     {
-                        _unoGuard.NotePlay(DateTime.Now, result.Top.ToFrench(), result.Replay);
+                        _unoGuard.NotePlay(ts, result.Top.ToFrench(), result.Replay);
                     }
-                    var old = _face.UnoTable;
-                    Ui(() => _face.UnoTable = new UnoTableState(
-                        top ?? old?.Pile,
-                        top is null ? old?.PileColor : (top.IsWild ? color : null),
-                        result.Ok ? cards : old?.Played ?? Array.Empty<TabletApp.Uno.UnoCard>(),
-                        false, result.Hand.Count));
+                    UnoTableState table = _unoSession.RecordPlay(cards, top, color, result, ts);
+                    Ui(() =>
+                    {
+                        _face.NotifyActivity();
+                        _face.UnoTable = table;
+                    });
+                    if (result.Ok && !result.Replay && !result.Won)
+                    {
+                        _liveSession?.PauseAfterCurrentTurn();
+                    }
                     VoiceLog.Info($"Uno : {cardsText} sur {topText ?? "(départ)"} -> {(result.Ok ? "ok" : "refusé")}.");
                     return result.Message;
                 },
                 OnUnoDraw: (count, topText) =>
                 {
+                    DateTime ts = DateTime.Now;
                     if (!_uno.Started)
                     {
                         return "Aucune partie en cours : appelle uno_new_game.";
                     }
-                    string? replay = _unoGuard.CheckDraw(DateTime.Now);
+                    string? replay = _unoGuard.CheckDraw(ts);
                     if (replay is not null)
                     {
                         VoiceLog.Info("Uno : pioche doublon ignorée.");
@@ -750,19 +878,24 @@ internal sealed class MainForm : Form
                         top = parsed;
                     }
                     var drawn = _uno.Draw((int)(count ?? 1), _draw);
-                    var old = _face.UnoTable;
-                    Ui(() => _face.UnoTable = new UnoTableState(
-                        top ?? old?.Pile, top is null ? old?.PileColor : null,
-                        Array.Empty<TabletApp.Uno.UnoCard>(), true, _uno.Hand.Count));
+                    UnoTableState table = _unoSession.RecordDraw(top, _uno.Hand.Count, ts);
+                    Ui(() =>
+                    {
+                        _face.NotifyActivity();
+                        _face.UnoTable = table;
+                    });
+                    _liveSession?.PauseAfterCurrentTurn();
                     VoiceLog.Info($"Uno : pioche {drawn.Count}.");
-                    string message = "Tu pioches " + string.Join(", ", drawn.Select(c => $"« {c.ToFrench()} »"))
-                        + $". Ta main ({_uno.Hand.Count}) : "
+                    string message = "Tu as pioché " + string.Join(", ", drawn.Select(c => $"« {c.ToFrench()} »"))
+                        + ". Tu n'as PAS posé de carte ce tour-ci : annonce à voix haute que tu pioches et passe ton tour. "
+                        + $"Ta main ({_uno.Hand.Count}) : "
                         + string.Join(", ", _uno.Hand.Select(c => $"« {c.ToFrench()} »")) + ".";
-                    _unoGuard.NoteDraw(DateTime.Now, message);
+                    _unoGuard.NoteDraw(ts, message);
                     return message;
                 },
                 OnUnoSetPile: (topText, colorText) =>
                 {
+                    DateTime ts = DateTime.Now;
                     if (!_uno.Started)
                     {
                         return "Aucune partie en cours : appelle uno_new_game.";
@@ -781,19 +914,35 @@ internal sealed class MainForm : Form
                         }
                         color = parsedColor;
                     }
-                    Ui(() => _face.UnoTable = new UnoTableState(
-                        top, top.IsWild ? color : null,
-                        Array.Empty<TabletApp.Uno.UnoCard>(), false, _uno.Hand.Count));
+                    UnoTableState table = _unoSession.RecordSetPile(top, color, _uno.Hand.Count, ts);
+                    Ui(() =>
+                    {
+                        _face.NotifyActivity();
+                        _face.UnoTable = table;
+                    });
                     VoiceLog.Info($"Uno : pile {top.ToFrench()}.");
-                    return $"Compris, la pile est « {top.ToFrench()} »."
-                        + (top.IsWild && color is null ? " Demande la couleur choisie avant de jouer." : "");
+                    if (top.IsWild && color is null)
+                    {
+                        return $"Compris, la pile est « {top.ToFrench()} ». Demande la couleur choisie avant de jouer.";
+                    }
+                    var playable = _uno.PlayableCards(top, color);
+                    if (playable.Count > 0)
+                    {
+                        string list = string.Join(", ", playable.Select(c => $"« {c.ToFrench()} »"));
+                        return $"Compris, la pile est « {top.ToFrench()} ». Cartes jouables de ta main ({_uno.Hand.Count}) : {list}. "
+                            + $"Appelle uno_play_cards avec l'une d'elles et top='{top.ToFrench()}'.";
+                    }
+                    return $"Compris, la pile est « {top.ToFrench()} ». Aucune carte jouable dans ta main ({_uno.Hand.Count}) : "
+                        + $"appelle uno_draw(count=1, top='{top.ToFrench()}') et annonce que tu pioches.";
+                },
+                OnUnoEndGame: () =>
+                {
+                    EndUnoGame("demandé par l'enfant");
+                    return "Les cartes de Uno sont rangées et ton visage est de nouveau affiché.";
                 }),
             voiceName: LiveProtocol.ResolveVoice());
         _liveSession = session;
-        if (resume)
-        {
-            session.Greeting = LiveSession.ResumePrompt;
-        }
+        session.Greeting = LiveSession.SelectGreeting(resume, resumingUno);
         using TurnRecorder? debugRecorder =
             Program.RecordDebug || DebugOptions.Load().RecordAudio ? new TurnRecorder() : null;
         if (debugRecorder is not null)
@@ -809,13 +958,24 @@ internal sealed class MainForm : Form
         finally
         {
             _liveSession = null;
+            DateTime endedAt = DateTime.Now;
+            if (session.EndedByTool)
+            {
+                EndUnoGame("fin de discussion");
+            }
             if (session.PausedByTool)
             {
-                _pause.Pause(DateTime.Now);
-                Ui(() => _face.SetExpression(RobotExpression.Tired));
+                _pause.Pause(endedAt);
+                bool keepUnoTable = _unoSession.ShouldKeepTableVisible(_uno, endedAt);
+                if (!keepUnoTable)
+                {
+                    Ui(() => _face.SetExpression(RobotExpression.Tired, clearUnoTable: true));
+                    _ = PlaySoundAsync("pause");
+                }
                 Ui(() => _face.Glow = VoiceGlow.None);
-                _ = PlaySoundAsync("pause");
-                VoiceLog.Info("Discussion en pause (contexte gardé 10 min).");
+                VoiceLog.Info(keepUnoTable
+                    ? "Uno : en attente du prochain tour (cartes affichées 15 min, micro coupé)."
+                    : "Discussion en pause (contexte gardé 10 min).");
             }
             else
             {
@@ -893,6 +1053,19 @@ internal sealed class MainForm : Form
         }
     }
 
+    private void EndUnoGame(string reason)
+    {
+        bool hadUno = _uno.Started || _unoSession.LastTable is not null || _face.UnoTable is not null;
+        _uno.Reset();
+        _unoSession.Clear();
+        _liveSession?.SetIdleTimeout(TimeSpan.FromSeconds(60));
+        Ui(() => _face.UnoTable = null);
+        if (hadUno)
+        {
+            VoiceLog.Info($"Uno : fin de partie ({reason}), retour au visage.");
+        }
+    }
+
     private void Ui(Action action)
     {
         try
@@ -930,20 +1103,44 @@ internal sealed class MainForm : Form
         RobotExpression previous = _face.CurrentExpression;
         try
         {
-            string key = GeminiKey.Resolve()
-                ?? throw new InvalidOperationException("Clé Gemini manquante.");
+            string endpoint = LiveProtocol.ResolveEndpoint();
+            bool customEndpoint = LiveProtocol.IsCustomEndpoint(endpoint);
+            string? resolvedKey = GeminiKey.Resolve();
+            if (!customEndpoint && string.IsNullOrWhiteSpace(resolvedKey))
+            {
+                throw new InvalidOperationException("Clé Gemini manquante.");
+            }
+            string key = resolvedKey ?? "";
+            if (customEndpoint)
+            {
+                VoiceLog.Info($"Live : endpoint local {endpoint}.");
+            }
             try
             {
                 if (await RunLiveAsync(key, _chatCts.Token))
                 {
-                    VoiceLog.Info("Live : envois en échec, repli unaire.");
-                    await RunUnaryAsync(key, previous, _chatCts.Token);
+                    if (!string.IsNullOrWhiteSpace(key))
+                    {
+                        VoiceLog.Info("Live : envois en échec, repli unaire.");
+                        await RunUnaryAsync(key, previous, _chatCts.Token);
+                    }
+                    else
+                    {
+                        VoiceLog.Info("Live : envois en échec (pas de clé Gemini pour repli unaire).");
+                    }
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                VoiceLog.Error($"Live : {ex.Message} - repli unaire.");
-                await RunUnaryAsync(key, previous, _chatCts.Token);
+                if (!string.IsNullOrWhiteSpace(key))
+                {
+                    VoiceLog.Error($"Live : {ex.Message} - repli unaire.");
+                    await RunUnaryAsync(key, previous, _chatCts.Token);
+                }
+                else
+                {
+                    throw;
+                }
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -957,7 +1154,10 @@ internal sealed class MainForm : Form
         finally
         {
             _face.Concentrated = false;
-            _face.UnoTable = null;
+            if (!_unoSession.ShouldKeepTableVisible(_uno, DateTime.Now))
+            {
+                _face.UnoTable = null;
+            }
             _wake?.Start();
             _chatRunning = false;
             _chatCts?.Dispose();
@@ -1000,6 +1200,11 @@ internal sealed class MainForm : Form
         {
             wav = asset;
         }
+        else if (await TrySpeakViaLocalServerAsync(text, ct) is { Length: > 44 } localWav)
+        {
+            wav = localWav;
+            VoiceLog.Info($"Synthèse locale : {watch.Elapsed.TotalSeconds:F1} s.");
+        }
         else
         {
             wav = await speech.SpeakAsync(text, ct);
@@ -1016,6 +1221,37 @@ internal sealed class MainForm : Form
             Ui(() => _face.Speaking = false);
         }
         VoiceLog.Info($"Lecture : {watch.Elapsed.TotalSeconds:F1} s.");
+    }
+
+    private static async Task<byte[]?> TrySpeakViaLocalServerAsync(string text, CancellationToken ct)
+    {
+        string endpoint = LiveProtocol.ResolveEndpoint();
+        if (!LiveProtocol.IsCustomEndpoint(endpoint))
+        {
+            return null;
+        }
+        try
+        {
+            if (!Uri.TryCreate(endpoint, UriKind.Absolute, out Uri? wsUri))
+            {
+                return null;
+            }
+            string scheme = wsUri.Scheme.Equals("wss", StringComparison.OrdinalIgnoreCase) ? "https" : "http";
+            string url = $"{scheme}://{wsUri.Authority}/api/tts";
+            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+            string payload = System.Text.Json.JsonSerializer.Serialize(new { text });
+            using var content = new System.Net.Http.StringContent(payload, System.Text.Encoding.UTF8, "application/json");
+            using var resp = await http.PostAsync(url, content, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                return null;
+            }
+            return await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private async Task<string?> ListenAsync(GeminiSpeech speech, TimeSpan duration, CancellationToken ct)

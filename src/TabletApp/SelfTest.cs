@@ -722,9 +722,7 @@ internal static class SelfTest
             drawGuards = true;
         }
         bool prompt = GeminiBrain.BuildLivePrompt("X").Contains("uno_new_game")
-            && GeminiBrain.BuildLivePrompt("X").Contains("uno_play_cards")
-            && GeminiBrain.BuildLivePrompt("X").Contains("uno_draw")
-            && GeminiBrain.BuildLivePrompt("X").Contains("uno_set_pile");
+            && GeminiBrain.BuildLivePrompt("X").Contains("uno_play_turn");
         bool skill = File.Exists(Path.Combine(AppContext.BaseDirectory, "Skills", "uno.md"));
         bool coups = single && illegal && missing && comboOk && comboRefused && skipComboRefused && stackOk
             && mixedRefused && stackGrows && replay && wildOk && wildTopAsks && wildTopOk;
@@ -1114,9 +1112,17 @@ internal static class SelfTest
             && cut.Interrupted && !cut.TurnComplete
             && away.GoAway
             && !alien.SetupComplete && !alien.TurnComplete && alien.Audio is null;
-        bool ok = setupOk && setupJsonOk && chunkOk && answerOk && parseOk && turnOk && fireOk;
+        string epPath = Path.Combine(Path.GetTempPath(), "patate-live-endpoint.json");
+        File.WriteAllText(epPath, "{\"Live\": {\"Endpoint\": \"ws://192.168.1.42:8765\"}}");
+        bool endpointOk = LiveProtocol.ResolveEndpoint(Path.Combine(Path.GetTempPath(), "patate-live-absent.json")) == LiveProtocol.Endpoint
+            && LiveProtocol.ResolveEndpoint(epPath) == "ws://192.168.1.42:8765"
+            && LiveProtocol.IsCustomEndpoint("ws://192.168.1.42:8765")
+            && !LiveProtocol.IsCustomEndpoint(LiveProtocol.Endpoint)
+            && LiveClientWebSocket.BuildConnectUri("ws://127.0.0.1:8765", "").ToString() == "ws://127.0.0.1:8765/"
+            && LiveClientWebSocket.BuildConnectUri("ws://127.0.0.1:8765/ws", "abc").ToString() == "ws://127.0.0.1:8765/ws?key=abc";
+        bool ok = setupOk && setupJsonOk && chunkOk && answerOk && parseOk && turnOk && fireOk && endpointOk;
         log.Add($"LiveMessages: construction={setupOk && chunkOk && answerOk}, " +
-            $"décodage={parseOk}, tours={turnOk && fireOk} -> {(ok ? "OK" : "KO")}");
+            $"décodage={parseOk}, tours={turnOk && fireOk}, endpoint={endpointOk} -> {(ok ? "OK" : "KO")}");
         return ok;
     }
 
@@ -2052,21 +2058,23 @@ internal static class SelfTest
     public static bool LiveFile(string? path, double delaySec = 20)
     {
         path ??= Path.Combine(Path.GetTempPath(), "live-question.wav");
-        string? key;
+        string? key = null;
+        bool customEndpoint = TabletApp.AI.LiveProtocol.IsCustomEndpoint();
         try
         {
             key = TabletApp.AI.GeminiKey.Resolve();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!customEndpoint)
         {
             Console.WriteLine($"Clé Gemini : {ex.Message} -> KO");
             return false;
         }
-        if (string.IsNullOrWhiteSpace(key))
+        if (!customEndpoint && string.IsNullOrWhiteSpace(key))
         {
             Console.WriteLine("Clé Gemini manquante -> KO");
             return false;
         }
+        key ??= "";
         if (!TryLoadMono16k(path, out float[]? samples) || samples is null)
         {
             return false;

@@ -57,9 +57,11 @@ internal sealed record LiveCallbacks(
     Func<string>? OnDrawPokemon = null,
     Func<string, CancellationToken, Task<byte[]>>? OnTakePhoto = null,
     Func<string>? OnUnoNewGame = null,
+    Func<string?, double?, string?, string>? OnUnoTurn = null,
     Func<string?, string?, double?, string?, string>? OnUnoPlay = null,
     Func<double?, string?, string>? OnUnoDraw = null,
-    Func<string?, string?, string>? OnUnoSetPile = null);
+    Func<string?, string?, string>? OnUnoSetPile = null,
+    Func<string>? OnUnoEndGame = null);
 
 /// <summary>
 /// Session vocale Live : micro streamé, audio modèle joué, tools exécutés,
@@ -68,11 +70,18 @@ internal sealed record LiveCallbacks(
 internal sealed class LiveSession
 {
     internal const string GreetingPrompt =
-        "L'enfant vient d'arriver. Salue-le en un seul mot : Bonjour.";
+        "L'enfant vient d'arriver. Salue-le en un seul mot : Salut !";
 
-    /// <summary>Reprise après pause : pas de re-bonjour, juste "Oui ?".</summary>
+    /// <summary>Reprise (mémoire courte active &lt; 10 min) : pas de re-salutation, juste "Oui ?".</summary>
     internal const string ResumePrompt =
-        "L'enfant revient après une courte pause. Ne le resalue pas : dis juste « Oui ? » ou « Je t'écoute », on reprend la discussion.";
+        "L'enfant revient peu de temps après votre dernier échange. Ne le resalue pas (pas de bonjour ni salut) : dis UNIQUEMENT « Oui ? » ou « Je t'écoute » en deux ou trois mots maximum, sans rien ajouter.";
+
+    /// <summary>Reprise en plein milieu d'une partie de Uno : demande la carte jouée.</summary>
+    internal const string UnoResumePrompt =
+        "On est en train de jouer au Uno et c'est de nouveau ton tour ! Ne dis ni bonjour, ni salut, ni « je t'écoute », et ne propose PAS un autre sujet. Dis simplement en une très courte phrase : « OK à mon tour, tu as joué quoi ? »";
+
+    internal static string SelectGreeting(bool shortMemoryActive, bool resumingUno = false) =>
+        resumingUno ? UnoResumePrompt : (shortMemoryActive ? ResumePrompt : GreetingPrompt);
 
     private readonly string _apiKey;
     private readonly string _systemPrompt;
@@ -83,10 +92,12 @@ internal sealed class LiveSession
     private readonly ILiveMic _mic;
     private readonly ILivePlayer _player;
     private readonly LiveCallbacks _events;
-    private readonly TimeSpan _idleTimeout;
+    private TimeSpan _idleTimeout;
     private readonly TimeSpan _turnTimeout;
     private readonly TimeSpan _maxTurnTimeout;
     private readonly string? _voiceName;
+    private readonly string _endpoint;
+    private readonly bool _isCustomEndpoint;
 
     private readonly object _sync = new();
     private DateTime _lastSpeech = DateTime.UtcNow;
@@ -97,6 +108,7 @@ internal sealed class LiveSession
     private bool _heardSpeech;
     private volatile bool _speaking;
     private DateTime _speakEndedAt = DateTime.MinValue;
+    private bool _awaitingDrainTail;
     private volatile bool _mutedTurn;
     private volatile bool _dropAudio;
     private readonly HashSet<string> _seenToolIds = new();
@@ -109,12 +121,15 @@ internal sealed class LiveSession
     private readonly TimeSpan _watchdogTimeout;
     private int _sendFailures;
     private CancellationTokenSource? _stop;
+    private volatile bool _pauseAfterTurn;
+    private volatile bool _pausing;
 
     public LiveSession(
         string apiKey, string systemPrompt, IReadOnlyList<string> emotions, IReadOnlyList<string> sounds, IReadOnlyList<string> gestures,
         ILiveSocket socket, ILiveMic mic, ILivePlayer player,
         LiveCallbacks events, TimeSpan? idleTimeout = null, TimeSpan? turnTimeout = null,
-        TimeSpan? maxTurnTimeout = null, string? voiceName = null, TimeSpan? watchdogTimeout = null)
+        TimeSpan? maxTurnTimeout = null, string? voiceName = null, TimeSpan? watchdogTimeout = null,
+        string? endpoint = null)
     {
         _apiKey = apiKey;
         _systemPrompt = systemPrompt;
@@ -130,6 +145,8 @@ internal sealed class LiveSession
         _maxTurnTimeout = maxTurnTimeout ?? TimeSpan.FromSeconds(12);
         _voiceName = voiceName;
         _watchdogTimeout = watchdogTimeout ?? TimeSpan.FromSeconds(10);
+        _endpoint = string.IsNullOrWhiteSpace(endpoint) ? LiveProtocol.ResolveEndpoint() : endpoint.Trim();
+        _isCustomEndpoint = LiveProtocol.IsCustomEndpoint(_endpoint);
     }
 
     public async Task RunAsync(CancellationToken ct)
@@ -139,8 +156,9 @@ internal sealed class LiveSession
         var setupWatch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
+            string connectKey = LiveProtocol.IsCustomEndpoint(_endpoint) ? "" : _apiKey;
             await _socket.ConnectAsync(
-                LiveProtocol.Endpoint, _apiKey, stop.Token).ConfigureAwait(false);
+                _endpoint, connectKey, stop.Token).ConfigureAwait(false);
             string setupJson = LiveProtocol.BuildSetup(_systemPrompt, _emotions, _sounds, _gestures, _voiceName);
             await _socket.SendAsync(setupJson, stop.Token).ConfigureAwait(false);
             await WaitForSetupAsync(setupJson, stop.Token, ct).ConfigureAwait(false);
@@ -178,14 +196,42 @@ internal sealed class LiveSession
     /// <summary>Vrai si les envois ont lâché (repli unaire demandé).</summary>
     public bool SendFailed { get; private set; }
 
-    /// <summary>Vrai si la session s'est terminée par pause_conversation (reprise possible).</summary>
+    /// <summary>Vrai si la session s'est terminée par pause_conversation ou fin de tour Uno (reprise possible).</summary>
     public bool PausedByTool { get; private set; }
+
+    /// <summary>Vrai si la session s'est terminée explicitement par end_conversation.</summary>
+    public bool EndedByTool { get; private set; }
+
+    /// <summary>Demande une mise en pause automatique dès la fin du tour de parole courant (ex. après un coup Uno).</summary>
+    public void PauseAfterCurrentTurn() => _pauseAfterTurn = true;
 
     /// <summary>Consigne du premier tour (bonjour ou reprise). Posée avant RunAsync.</summary>
     public string Greeting { get; set; } = GreetingPrompt;
 
     /// <summary>Enregistreur debug (nul en temps normal). Posé avant RunAsync.</summary>
     public ITurnRecorder? Recorder { get; set; }
+
+    /// <summary>Délai d'inactivité courant avant fin de session.</summary>
+    public TimeSpan IdleTimeout
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _idleTimeout;
+            }
+        }
+    }
+
+    /// <summary>Modifie le délai d'inactivité en cours de session (ex. 15 min pendant le Uno).</summary>
+    public void SetIdleTimeout(TimeSpan timeout)
+    {
+        lock (_sync)
+        {
+            _idleTimeout = timeout;
+            _lastSpeech = DateTime.UtcNow;
+        }
+    }
 
     public void RequestStop()
     {
@@ -195,6 +241,22 @@ internal sealed class LiveSession
         }
         catch (ObjectDisposedException)
         {
+        }
+    }
+
+    private async Task WaitForPlayerDrainAsync(CancellationToken ct)
+    {
+        DateTime deadline = DateTime.UtcNow.AddSeconds(12);
+        while (!_player.IsDrained && DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(50, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
         }
     }
 
@@ -210,6 +272,7 @@ internal sealed class LiveSession
         {
             _speaking = false;
             _speakEndedAt = DateTime.MinValue;
+            _awaitingDrainTail = false;
             _dropAudio = true;
             _lastModelActivity = DateTime.UtcNow;
             ResetTurnTracking();
@@ -301,6 +364,10 @@ internal sealed class LiveSession
             }
             if (update.InputTranscript is { } heard)
             {
+                lock (_sync)
+                {
+                    _lastSpeech = DateTime.UtcNow;
+                }
                 _events.OnHeardTranscript(heard);
                 Recorder?.NoteHeard(heard);
             }
@@ -415,6 +482,14 @@ internal sealed class LiveSession
                         stop.Token).ConfigureAwait(false);
                     continue;
                 }
+                if (call.Name == "uno_play_turn")
+                {
+                    string text = _events.OnUnoTurn?.Invoke(call.Top, call.Stack, call.Color) ?? "ok";
+                    await _socket.SendAsync(
+                        LiveProtocol.BuildToolResponse(call.Id, call.Name, text),
+                        stop.Token).ConfigureAwait(false);
+                    continue;
+                }
                 if (call.Name == "uno_play_cards")
                 {
                     string text = _events.OnUnoPlay?.Invoke(call.Cards, call.Top, call.Stack, call.Color) ?? "ok";
@@ -434,6 +509,14 @@ internal sealed class LiveSession
                 if (call.Name == "uno_set_pile")
                 {
                     string text = _events.OnUnoSetPile?.Invoke(call.Top, call.Color) ?? "ok";
+                    await _socket.SendAsync(
+                        LiveProtocol.BuildToolResponse(call.Id, call.Name, text),
+                        stop.Token).ConfigureAwait(false);
+                    continue;
+                }
+                if (call.Name == "uno_end_game")
+                {
+                    string text = _events.OnUnoEndGame?.Invoke() ?? "ok";
                     await _socket.SendAsync(
                         LiveProtocol.BuildToolResponse(call.Id, call.Name, text),
                         stop.Token).ConfigureAwait(false);
@@ -529,6 +612,7 @@ internal sealed class LiveSession
             if (endByTool)
             {
                 // Après l'acquittement : le "Bye !" déjà en file se joue.
+                EndedByTool = true;
                 RequestStop();
             }
             if (pauseByTool)
@@ -552,6 +636,7 @@ internal sealed class LiveSession
                 lock (_sync)
                 {
                     _speakEndedAt = DateTime.UtcNow;
+                    _awaitingDrainTail = false;
                     _mutedTurn = false;
                     _dropAudio = false;
                 }
@@ -566,14 +651,25 @@ internal sealed class LiveSession
                 bool dropped;
                 lock (_sync)
                 {
-                    _speakEndedAt = DateTime.UtcNow;
+                    if (_player.IsDrained)
+                    {
+                        _speakEndedAt = DateTime.UtcNow;
+                        _awaitingDrainTail = false;
+                    }
+                    else
+                    {
+                        // LocalVoiceServer envoie turnComplete avant la fin de lecture du haut-parleur :
+                        // la queue anti-écho démarre dès que le tampon audio est réellement vidé.
+                        _awaitingDrainTail = true;
+                    }
                     _mutedTurn = false;
                     dropped = _dropAudio;
                     _dropAudio = false;
                 }
                 _speaking = false;
                 _events.OnSpeaking(false);
-                _events.OnGlow(TabletApp.UI.VoiceGlow.Listening);
+                bool autoPause = _pauseAfterTurn;
+                _events.OnGlow(autoPause ? TabletApp.UI.VoiceGlow.None : TabletApp.UI.VoiceGlow.Listening);
                 if (dropped)
                 {
                     robotText.Clear();
@@ -583,6 +679,15 @@ internal sealed class LiveSession
                     FlushRobotText(robotText, coupé: false);
                 }
                 LogModelTurnStats("reçu");
+                if (autoPause)
+                {
+                    _pauseAfterTurn = false;
+                    _pausing = true;
+                    await WaitForPlayerDrainAsync(stop.Token).ConfigureAwait(false);
+                    PausedByTool = true;
+                    _events.OnLog("Live : tour Uno terminé, micro coupé jusqu'au prochain appel.");
+                    RequestStop();
+                }
             }
             if (update.GoAway)
             {
@@ -619,10 +724,10 @@ internal sealed class LiveSession
     // plus une queue couvrant la fin du buffer audio (pas d'auto-écoute).
     internal static readonly TimeSpan SpeakMuteTail = TimeSpan.FromMilliseconds(400);
     internal const int MinSpeechChunks = 4;
-    /// <summary>Sous ce RMS, on envoie du silence numérique (pas le souffle, qui boucle le VAD).</summary>
+    /// <summary>Sous ce RMS, on envoie du silence numérique vers Google Live (sur serveur local, Silero VAD gère le bruit sans hacher les consonnes).</summary>
     internal const double SilenceFloorRms = 150.0;
-    /// <summary>ZCR max d'une voix (voyelles ≤ 0,13 mesuré ; claquement = 1,0). Zéro coût Atom.</summary>
-    internal const double VoiceZcrThreshold = 0.25;
+    /// <summary>ZCR max d'une voix (tolère sifflantes/fricatives fr ; claquement = 0,6-1,0). Zéro coût Atom.</summary>
+    internal const double VoiceZcrThreshold = 0.35;
     /// <summary>Silence avant fin de phrase (le VAD serveur, plus rapide, mène ; filet à 2,5 s).</summary>
     internal static readonly TimeSpan DefaultTurnTimeout = TimeSpan.FromMilliseconds(2500);
 
@@ -689,7 +794,13 @@ internal sealed class LiveSession
         lock (_sync)
         {
             DateTime now = DateTime.UtcNow;
-            bool muted = ShouldMuteMic(_speaking, _speakEndedAt, now, SpeakMuteTail) || !_player.IsDrained;
+            bool draining = !_player.IsDrained;
+            if (!draining && _awaitingDrainTail)
+            {
+                _awaitingDrainTail = false;
+                _speakEndedAt = now;
+            }
+            bool muted = _pausing || draining || ShouldMuteMic(_speaking, _speakEndedAt, now, SpeakMuteTail);
             bool speech = !muted && rms >= NAudioVoice.SpeechRmsThreshold
                 && NAudioVoice.ComputeZcr(pcm16k, pcm16k.Length) < VoiceZcrThreshold;
             Recorder?.AppendMic(pcm16k, rms, speech, muted);
@@ -722,7 +833,7 @@ internal sealed class LiveSession
                 {
                     _wasSpeech = false;
                 }
-                byte[] outgoing = rms < SilenceFloorRms ? new byte[pcm16k.Length] : pcm16k;
+                byte[] outgoing = !_isCustomEndpoint && rms < SilenceFloorRms ? new byte[pcm16k.Length] : pcm16k;
                 toSend.Add(outgoing);
                 NoteSent(outgoing, rms);
             }

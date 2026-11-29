@@ -8,6 +8,7 @@ La spécification complète est dans [spec.md](spec.md).
 ## Structure
 
 - `src/TabletApp/` — application C# .NET 8 (`win-x86`) : yeux SkiaSharp, wake word, Gemini Live, suivi visage, cinématique.
+- `src/LocalVoiceServer/` — serveur vocal local .NET 8 (ASP.NET Core WebSockets, VAD + STT + Ollama/hybride + TTS) compatible `BidiGenerateContent` (voir `src/LocalVoiceServer/README.md`).
 - `src/PiServoServer/` — serveur Python du Raspberry Pi 1 (pilotage PCA9685).
 - `src/Simulator3D/` — projet Godot 4, jumeau numérique 3-DOF.
 

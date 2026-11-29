@@ -151,7 +151,7 @@ internal static class FacePainter
         }
     }
 
-    private static void DrawGlow(SKCanvas canvas, int width, int height, VoiceGlow glow, double timeSeconds)
+    internal static void DrawGlow(SKCanvas canvas, int width, int height, VoiceGlow glow, double timeSeconds)
     {
         // Halo seul, sans trait : fixe en écoute, respirant (taille) à 1 Hz en réflexion.
         float margin = Math.Min(width, height) * 0.02f;

@@ -12,6 +12,10 @@ internal sealed class FakeLiveSocket : ILiveSocket
 
     public bool Connected { get; private set; }
 
+    public string? ConnectedUrl { get; private set; }
+
+    public string? ConnectedApiKey { get; private set; }
+
     public bool Closed { get; private set; }
 
     public bool FailConnect { get; set; }
@@ -35,6 +39,8 @@ internal sealed class FakeLiveSocket : ILiveSocket
         {
             throw new InvalidOperationException("Pas de réseau.");
         }
+        ConnectedUrl = url;
+        ConnectedApiKey = apiKey;
         Connected = true;
         return Task.CompletedTask;
     }
