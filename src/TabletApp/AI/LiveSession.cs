@@ -63,7 +63,10 @@ internal sealed record LiveCallbacks(
     Func<string?, string?, double?, string?, string>? OnUnoPlay = null,
     Func<double?, string?, string>? OnUnoDraw = null,
     Func<string?, string?, string>? OnUnoSetPile = null,
-    Func<string>? OnUnoEndGame = null);
+    Func<string>? OnUnoEndGame = null,
+    Func<string>? OnGetDateTime = null,
+    Func<CancellationToken, Task<string>>? OnGetLocation = null,
+    Func<string?, string?, CancellationToken, Task<string>>? OnGetWeather = null);
 
 /// <summary>
 /// Session vocale Live : micro streamé, audio modèle joué, tools exécutés,
@@ -446,6 +449,74 @@ internal sealed class LiveSession
                     else
                     {
                         answer = "Recherche non disponible.";
+                    }
+                    await _socket.SendAsync(
+                        LiveProtocol.BuildToolResponse(call.Id, call.Name, answer),
+                        stop.Token).ConfigureAwait(false);
+                    continue;
+                }
+                if (call.Name == "get_datetime")
+                {
+                    string text = _events.OnGetDateTime?.Invoke() ?? LocalDateTimeTool.FormatNow();
+                    await _socket.SendAsync(
+                        LiveProtocol.BuildToolResponse(call.Id, call.Name, text),
+                        stop.Token).ConfigureAwait(false);
+                    continue;
+                }
+                if (call.Name == "get_location")
+                {
+                    string answer;
+                    if (_events.OnGetLocation is { } locate)
+                    {
+                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+                        try
+                        {
+                            answer = await locate(timeout.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (!stop.IsCancellationRequested)
+                        {
+                            answer = "Localisation expirée, réessaie.";
+                        }
+                        catch (Exception ex)
+                        {
+                            _events.OnLog($"Live : localisation en échec : {ex.Message}.");
+                            answer = "Localisation indisponible pour le moment.";
+                        }
+                    }
+                    else
+                    {
+                        answer = "Localisation non disponible.";
+                    }
+                    await _socket.SendAsync(
+                        LiveProtocol.BuildToolResponse(call.Id, call.Name, answer),
+                        stop.Token).ConfigureAwait(false);
+                    continue;
+                }
+                if (call.Name == "get_weather")
+                {
+                    string answer;
+                    if (_events.OnGetWeather is { } weather)
+                    {
+                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+                        try
+                        {
+                            answer = await weather(call.City, call.Day, timeout.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (!stop.IsCancellationRequested)
+                        {
+                            answer = "Météo expirée, réessaie.";
+                        }
+                        catch (Exception ex)
+                        {
+                            _events.OnLog($"Live : météo en échec : {ex.Message}.");
+                            answer = "Météo indisponible pour le moment.";
+                        }
+                    }
+                    else
+                    {
+                        answer = "Météo non disponible.";
                     }
                     await _socket.SendAsync(
                         LiveProtocol.BuildToolResponse(call.Id, call.Name, answer),

@@ -32,6 +32,8 @@ internal sealed class MainForm : Form
     private readonly RobotUpdater _updater;
     private readonly TapMessageFilter _tapFilter;
     private readonly WikipediaSearch _wiki = new();
+    private readonly DeviceLocationService _location;
+    private readonly WeatherService _weather;
     private readonly Lazy<TabletApp.Data.PokedexReader?> _pokedex = new(() => TabletApp.Data.PokedexReader.LoadDefault());
     private readonly Random _draw = new();
     private readonly TabletApp.Uno.UnoGame _uno = new();
@@ -63,6 +65,8 @@ internal sealed class MainForm : Form
 
     public MainForm()
     {
+        _location = new DeviceLocationService();
+        _weather = new WeatherService(_location);
         Text = "Robot Companion";
         BackColor = Color.Black;
         if (Program.FaceSize is { } faceSize)
@@ -668,6 +672,31 @@ internal sealed class MainForm : Form
                     string? summary = await _wiki.SearchSummaryAsync(query, ct).ConfigureAwait(false);
                     VoiceLog.Info($"Recherche Wikipédia « {query} » en {watch.Elapsed.TotalSeconds:F1} s.");
                     return summary ?? $"Je n'ai rien trouvé sur {query}.";
+                },
+                OnGetDateTime: () =>
+                {
+                    string dt = LocalDateTimeTool.FormatNow();
+                    VoiceLog.Info($"Date/heure : {dt}");
+                    return dt;
+                },
+                OnGetLocation: async ct =>
+                {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    DeviceLocation? loc = await _location.GetLocationAsync(ct).ConfigureAwait(false);
+                    if (loc is null)
+                    {
+                        VoiceLog.Info($"Localisation indisponible ({watch.Elapsed.TotalSeconds:F1} s).");
+                        return "Je n'arrive pas à me localiser pour le moment.";
+                    }
+                    VoiceLog.Info($"Localisation : {loc.PlaceLabel} ({loc.Source}, {watch.Elapsed.TotalSeconds:F1} s).");
+                    return loc.FormatSummary();
+                },
+                OnGetWeather: async (city, day, ct) =>
+                {
+                    var watch = System.Diagnostics.Stopwatch.StartNew();
+                    string summary = await _weather.GetWeatherSummaryAsync(city, ct, day).ConfigureAwait(false);
+                    VoiceLog.Info($"Météo ({city ?? "locale"}, {day ?? "today"}) en {watch.Elapsed.TotalSeconds:F1} s : {summary}");
+                    return summary;
                 },
                 OnLoadSkill: slug =>
                 {

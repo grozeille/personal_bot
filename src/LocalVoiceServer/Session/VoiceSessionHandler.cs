@@ -25,7 +25,7 @@ public sealed class VoiceSessionHandler
 
     private const string ToolCallReminderSuffix =
         "\n\n[RÈGLE OUTILS]\n" +
-        "Quand une demande nécessite un outil (run_calibration, end_conversation, pause_conversation, take_photo, play_fart, uno_new_game, uno_set_players, uno_play_turn, uno_undo_turn, uno_end_game, etc.), tu DOIS émettre l'appel d'outil (tool_calls) dans CETTE MÊME réponse (ne te contente jamais de dire que tu le fais sans appeler l'outil).";
+        "Quand une demande nécessite un outil (run_calibration, end_conversation, pause_conversation, take_photo, play_fart, get_datetime, get_location, get_weather, uno_new_game, uno_set_players, uno_play_turn, uno_undo_turn, uno_end_game, etc.), tu DOIS émettre l'appel d'outil (tool_calls) dans CETTE MÊME réponse (ne te contente jamais de dire que tu le fais sans appeler l'outil).";
 
     private const string IgnoreInstructionSuffix =
         "\n\n[RÈGLE DE FILTRAGE PIÈCE ANIMÉE]\n" +

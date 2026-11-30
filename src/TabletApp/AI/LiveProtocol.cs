@@ -2,11 +2,11 @@ using System.Text.Json;
 
 namespace TabletApp.AI;
 
-/// <summary>Appel d'outil reçu (set_emotion : Emotion renseigné ; move_head : Yaw/Pitch/Roll ; uno_* : Cards/Top/Color/Stack/Count/Players/Retry).</summary>
+/// <summary>Appel d'outil reçu (set_emotion : Emotion renseigné ; move_head : Yaw/Pitch/Roll ; uno_* : Cards/Top/Color/Stack/Count/Players/Retry ; get_weather : City/Day).</summary>
 internal sealed record LiveToolCall(string Id, string Name, string? Emotion, string? Sound, string? Gesture,
     double? Yaw = null, double? Pitch = null, double? Roll = null, string? Query = null, string? Camera = null,
     string? Cards = null, string? Top = null, string? Color = null, double? Stack = null, double? Count = null,
-    double? Players = null, bool? Retry = null);
+    double? Players = null, bool? Retry = null, string? City = null, string? Day = null);
 
 /// <summary>Mise à jour serveur décodée (plusieurs aspects peuvent coexister).</summary>
 internal sealed record LiveServerUpdate(
@@ -225,6 +225,35 @@ internal static class LiveProtocol
                                         query = new { type = "STRING", description = "Le sujet à chercher.", },
                                     },
                                     required = new[] { "query" },
+                                },
+                            },
+                            new
+                            {
+                                name = "get_datetime",
+                                description = "Renvoie la date, le jour de la semaine, l'heure locale et le moment de la journée sur la tablette. Appelle-le dès qu'on demande l'heure, la date ou le jour.",
+                            },
+                            new
+                            {
+                                name = "get_location",
+                                description = "Localise la tablette (ville, région, pays uniquement — jamais d'adresse de rue). Appelle-le dès qu'on demande où on est ou dans quelle ville on se trouve.",
+                            },
+                            new
+                            {
+                                name = "get_weather",
+                                description = "Renvoie la météo (température réelle et ressentie, ciel, vent, pluie/neige) et les prévisions d'aujourd'hui ou demain, ainsi que le guide d'habillement scolaire si on est le matin (aujourd'hui) ou pour demain. Appelle-le dès qu'on demande la météo, le temps qu'il fait ou comment s'habiller.",
+                                parameters = new
+                                {
+                                    type = "OBJECT",
+                                    properties = new
+                                    {
+                                        city = new { type = "STRING", description = "Nom de la ville (optionnel). Laisse vide pour la météo locale autour de la tablette.", },
+                                        day = new
+                                        {
+                                            type = "STRING",
+                                            description = "Jour demandé : 'today' (aujourd'hui, par défaut) ou 'tomorrow' (demain).",
+                                            @enum = new[] { "today", "tomorrow" },
+                                        },
+                                    },
                                 },
                             },
                             new
@@ -494,7 +523,7 @@ internal static class LiveProtocol
                 list.Add(new LiveToolCall(id, name, ReadEmotion(call), ReadSound(call), ReadGesture(call),
                     ReadAxis(call, "yaw"), ReadAxis(call, "pitch"), ReadAxis(call, "roll"), ReadArg(call, "query"), ReadArg(call, "camera"),
                     ReadArg(call, "cards"), ReadArg(call, "top"), ReadArg(call, "color"), ReadAxis(call, "stack"), ReadAxis(call, "count"),
-                    ReadAxis(call, "players"), ReadBool(call, "retry")));
+                    ReadAxis(call, "players"), ReadBool(call, "retry"), ReadArg(call, "city"), ReadArg(call, "day")));
             }
             return LiveServerUpdate.Empty with { ToolCalls = list };
         }
