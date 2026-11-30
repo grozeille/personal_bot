@@ -270,7 +270,7 @@ public sealed class LiveSteps
                     _photoCameras.Add(cam);
                     return Task.FromResult(new byte[] { 0xFF, 0xD8, 0xFF, 0xE0 });
                 },
-                OnUnoNewGame: () => "UNO:main",
+                OnUnoNewGame: _ => "UNO:main",
                 OnUnoPlay: (cards, top, stack, color) =>
                 {
                     _unoPlays.Add((cards, top, stack, color));

@@ -2,10 +2,11 @@ using System.Text.Json;
 
 namespace TabletApp.AI;
 
-/// <summary>Appel d'outil reçu (set_emotion : Emotion renseigné ; move_head : Yaw/Pitch/Roll ; uno_play_cards : Cards/Top/Color/Stack ; uno_draw : Count).</summary>
+/// <summary>Appel d'outil reçu (set_emotion : Emotion renseigné ; move_head : Yaw/Pitch/Roll ; uno_* : Cards/Top/Color/Stack/Count/Players/Retry).</summary>
 internal sealed record LiveToolCall(string Id, string Name, string? Emotion, string? Sound, string? Gesture,
     double? Yaw = null, double? Pitch = null, double? Roll = null, string? Query = null, string? Camera = null,
-    string? Cards = null, string? Top = null, string? Color = null, double? Stack = null, double? Count = null);
+    string? Cards = null, string? Top = null, string? Color = null, double? Stack = null, double? Count = null,
+    double? Players = null, bool? Retry = null);
 
 /// <summary>Mise à jour serveur décodée (plusieurs aspects peuvent coexister).</summary>
 internal sealed record LiveServerUpdate(
@@ -295,20 +296,59 @@ internal static class LiveProtocol
                             new
                             {
                                 name = "uno_new_game",
-                                description = "Démarre une nouvelle partie de Uno : distribue 8 cartes secrètes au robot et affiche le plateau. Appelle-le dès qu'on propose de jouer au Uno.",
-                            },
-                            new
-                            {
-                                name = "uno_play_turn",
-                                description = "Joue automatiquement le tour du robot au Uno (le jeu choisit tout seul la meilleure carte ou pioche et affiche tout à l'écran). Passe simplement la carte annoncée sur la pile dans top (ex. '6 bleu', '+1 rouge', 'joker', '+2'), ou laisse top vide si le robot commence.",
+                                description = "Démarre une nouvelle partie de Uno : distribue 8 cartes secrètes au robot et affiche le plateau. Appelle-le dès qu'on propose de jouer au Uno. Passe players si le nombre de joueurs (robot inclus) est déjà connu.",
                                 parameters = new
                                 {
                                     type = "OBJECT",
                                     properties = new
                                     {
-                                        top = new { type = "STRING", description = "Carte que le joueur vient de poser sur la pile (ex. '6 bleu', '+1 rouge', 'passe ton tour vert', 'joker', '+2'). Laisse vide si le robot commence OU si le joueur vient de piocher/passer son tour.", },
+                                        players = new { type = "NUMBER", description = "Nombre total de joueurs en comptant le robot (ex. 2, 3, 4). Laisse vide si non précisé (le robot demandera).", },
+                                    },
+                                },
+                            },
+                            new
+                            {
+                                name = "uno_set_players",
+                                description = "Définit ou corrige le nombre total de joueurs (robot inclus) pour la partie de Uno en cours. À 2 joueurs, passe ton tour et inverser font rejouer le robot ; à 3 joueurs ou plus, ils ne font plus rejouer le robot.",
+                                parameters = new
+                                {
+                                    type = "OBJECT",
+                                    properties = new
+                                    {
+                                        players = new { type = "NUMBER", description = "Nombre total de joueurs en comptant le robot (ex. 2, 3, 4).", },
+                                    },
+                                    required = new[] { "players" },
+                                },
+                            },
+                            new
+                            {
+                                name = "uno_play_turn",
+                                description = "Joue automatiquement le tour du robot au Uno (le jeu choisit tout seul la meilleure carte ou pioche et affiche tout à l'écran). Passe simplement la carte annoncée sur la pile dans top (ex. '0 bleu', '6 bleu', '+1 rouge', 'joker', '+2'), ou laisse top vide si le robot commence.",
+                                parameters = new
+                                {
+                                    type = "OBJECT",
+                                    properties = new
+                                    {
+                                        top = new { type = "STRING", description = "Carte que le joueur vient de poser sur la pile (ex. '0 bleu', '6 bleu', '+1 rouge', 'passe ton tour vert', 'joker', '+2'). Laisse vide si le robot commence OU si le joueur vient de piocher/passer son tour.", },
                                         color = new { type = "STRING", description = "Couleur choisie par le joueur si la pile est un joker ou un +2 : rouge, jaune, vert ou bleu.", },
                                         stack = new { type = "NUMBER", description = "Total du cumul +1/+2 en cours si plusieurs +1/+2 ont été empilés (0 sinon).", },
+                                        players = new { type = "NUMBER", description = "Nombre total de joueurs (robot inclus) si le joueur le précise en même temps que sa carte (ex. 3).", },
+                                    },
+                                },
+                            },
+                            new
+                            {
+                                name = "uno_undo_turn",
+                                description = "Annule le dernier coup joué par le robot au Uno : remet ses cartes en main et met à jour l'affichage à l'écran. Peut aussi corriger le nombre de joueurs (players) et rejouer immédiatement le coup corrigé (retry=true). Appelle TOUJOURS cet outil si le joueur dit que tu t'es trompé, que tu dois annuler, corriger ou reprendre tes cartes.",
+                                parameters = new
+                                {
+                                    type = "OBJECT",
+                                    properties = new
+                                    {
+                                        players = new { type = "NUMBER", description = "Nouveau nombre total de joueurs (robot inclus) si le coup était faux à cause du nombre de joueurs (ex. 3).", },
+                                        retry = new { type = "BOOLEAN", description = "true pour rejouer immédiatement le dernier tour après annulation (ex. pour ne poser qu'une seule carte à 3 joueurs ou avec la bonne carte top) ; false pour simplement annuler et reprendre les cartes en main.", },
+                                        top = new { type = "STRING", description = "Nouvelle carte sur la pile si la pile précédente avait été mal comprise (utilisé avec retry=true).", },
+                                        color = new { type = "STRING", description = "Couleur choisie si top est un joker (utilisé avec retry=true).", },
                                     },
                                 },
                             },
@@ -453,7 +493,8 @@ internal static class LiveProtocol
                     ? nameEl.GetString() ?? "" : "";
                 list.Add(new LiveToolCall(id, name, ReadEmotion(call), ReadSound(call), ReadGesture(call),
                     ReadAxis(call, "yaw"), ReadAxis(call, "pitch"), ReadAxis(call, "roll"), ReadArg(call, "query"), ReadArg(call, "camera"),
-                    ReadArg(call, "cards"), ReadArg(call, "top"), ReadArg(call, "color"), ReadAxis(call, "stack"), ReadAxis(call, "count")));
+                    ReadArg(call, "cards"), ReadArg(call, "top"), ReadArg(call, "color"), ReadAxis(call, "stack"), ReadAxis(call, "count"),
+                    ReadAxis(call, "players"), ReadBool(call, "retry")));
             }
             return LiveServerUpdate.Empty with { ToolCalls = list };
         }
@@ -648,6 +689,55 @@ internal static class LiveProtocol
             catch (JsonException)
             {
             }
+        }
+        return null;
+    }
+
+    private static bool? ReadBool(JsonElement call, string key)
+    {
+        if (!call.TryGetProperty("args", out JsonElement args))
+        {
+            return null;
+        }
+        if (args.ValueKind == JsonValueKind.Object
+            && args.TryGetProperty(key, out JsonElement direct)
+            && TryReadBoolElement(direct) is { } value)
+        {
+            return value;
+        }
+        if (args.ValueKind == JsonValueKind.String
+            && args.GetString() is { Length: > 0 } encoded)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(encoded);
+                if (doc.RootElement.TryGetProperty(key, out JsonElement nested)
+                    && TryReadBoolElement(nested) is { } nestedValue)
+                {
+                    return nestedValue;
+                }
+            }
+            catch (JsonException)
+            {
+            }
+        }
+        return null;
+    }
+
+    private static bool? TryReadBoolElement(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.True)
+        {
+            return true;
+        }
+        if (element.ValueKind == JsonValueKind.False)
+        {
+            return false;
+        }
+        if (element.ValueKind == JsonValueKind.String
+            && bool.TryParse(element.GetString(), out bool parsed))
+        {
+            return parsed;
         }
         return null;
     }

@@ -351,4 +351,165 @@ public sealed class UnoSessionTests
         cts.Cancel();
         await run;
     }
+
+    [Fact]
+    public void UnoCard_ZeroAndAtlas_SupportedInAllColors()
+    {
+        var deck = UnoGame.FullDeck();
+        Assert.Equal(108, deck.Count);
+        Assert.Equal(4, deck.Count(c => c.Rank == UnoRank.N0));
+        Assert.Equal(76, deck.Count(c => c.IsNumber));
+
+        Assert.True(UnoCard.TryParse("0 bleu", out UnoCard zeroBlue));
+        Assert.Equal(new UnoCard(UnoColor.Blue, UnoRank.N0), zeroBlue);
+        Assert.Equal("0 bleu", zeroBlue.ToFrench());
+
+        Assert.True(UnoCard.TryParse("zéro vert", out UnoCard zeroGreen));
+        Assert.Equal(new UnoCard(UnoColor.Green, UnoRank.N0), zeroGreen);
+
+        Assert.Equal(55, UnoAtlas.Regions.Count);
+        foreach (UnoColor color in new[] { UnoColor.Red, UnoColor.Yellow, UnoColor.Green, UnoColor.Blue })
+        {
+            (var bmp, var rect) = UnoAtlas.Face(new UnoCard(color, UnoRank.N0));
+            Assert.NotNull(bmp);
+            Assert.True(rect.Width > 0 && rect.Height > 0);
+        }
+    }
+
+    [Fact]
+    public void UnoGame_ThreePlayers_DoesNotChainSkipOrReverse_AndUndoRestoresHandAndTable()
+    {
+        var rng = new Random(1);
+        var game = new UnoGame();
+        game.SetHandForTest(new[]
+        {
+            new UnoCard(UnoColor.Green, UnoRank.Reverse),
+            new UnoCard(UnoColor.Green, UnoRank.Skip),
+            new UnoCard(UnoColor.Yellow, UnoRank.Skip),
+            new UnoCard(UnoColor.Yellow, UnoRank.N6),
+            new UnoCard(UnoColor.Red, UnoRank.N2),
+            new UnoCard(UnoColor.Blue, UnoRank.N4),
+            new UnoCard(UnoColor.Red, UnoRank.N7),
+        }, playerCount: 2);
+        var tracker = new UnoSessionTracker();
+        var t0 = new DateTime(2026, 11, 29, 19, 0, 0);
+        tracker.RecordNewGame(game.Hand.Count, t0);
+
+        // À 2 joueurs : inverse + 2 passes + 6 jaune sont chaînés (4 cartes posées -> reste 3).
+        var reverseRed = new UnoCard(UnoColor.Red, UnoRank.Reverse);
+        UnoAutoTurnResult twoPlayers = game.PlayAutoTurn(reverseRed, null, 0, rng);
+        tracker.RecordAutoTurn(twoPlayers, t0.AddSeconds(5));
+        Assert.Equal(4, twoPlayers.Played.Count);
+        Assert.Equal(3, game.Hand.Count);
+
+        // Correction à 3 joueurs + annulation : la main (7) et le plateau sont restaurés.
+        game.SetPlayerCount(3);
+        UnoTurnSnapshot? snap = game.UndoLastTurn();
+        Assert.NotNull(snap);
+        Assert.Equal(7, game.Hand.Count);
+        Assert.Equal(reverseRed, snap!.InputTop);
+
+        UnoTableState restored = tracker.RestorePreviousTurn(game.Hand.Count, t0.AddSeconds(10));
+        Assert.Equal(7, restored.HandCount);
+        Assert.Empty(restored.Played);
+        Assert.Null(tracker.EffectiveTop);
+
+        // Rejouer le coup à 3 joueurs : pose UNIQUEMENT inverser vert (pas de chaînage !).
+        UnoAutoTurnResult threePlayers = game.PlayAutoTurn(snap.InputTop, snap.InputColor, snap.InputStack, rng);
+        UnoTableState corrected = tracker.RecordAutoTurn(threePlayers, t0.AddSeconds(11));
+        Assert.Single(threePlayers.Played);
+        Assert.Equal(new UnoCard(UnoColor.Green, UnoRank.Reverse), threePlayers.Played[0]);
+        Assert.Equal(6, game.Hand.Count);
+        Assert.Equal(6, corrected.HandCount);
+        Assert.Contains("on change de sens", threePlayers.SpokenLine);
+        Assert.DoesNotContain("je rejoue", threePlayers.SpokenLine);
+    }
+
+    [Fact]
+    public async Task LiveSession_UnoSetPlayersAndUndoTools_ParsedAndDispatched()
+    {
+        string setup = LiveProtocol.BuildSetup("SYS", new[] { "happy" }, new[] { "giggle" }, new[] { "nod_yes" });
+        Assert.Contains("\"uno_set_players\"", setup);
+        Assert.Contains("\"uno_undo_turn\"", setup);
+
+        var socket = new FakeLiveSocket();
+        socket.Script(
+            """{"setupComplete":{}}""",
+            """{"toolCall":{"functionCalls":[{"id":"p1","name":"uno_set_players","args":{"players":3}},{"id":"u2","name":"uno_undo_turn","args":{"players":3,"retry":true,"top":"0 bleu"}}]}}""",
+            """{"serverContent":{"outputTranscription":{"text":"Corrigé !"},"turnComplete":true}}""");
+        var mic = new FakeLiveMic();
+        var player = new FakeLivePlayer();
+
+        double? setPlayersArg = null;
+        (double? Players, bool? Retry, string? Top, string? Color)? undoArgs = null;
+
+        var session = new LiveSession(
+            "", "SYS", new[] { "happy" }, new[] { "giggle" }, new[] { "nod_yes" },
+            socket, mic, player,
+            new LiveCallbacks(
+                _ => { }, _ => { }, _ => { }, _ => { }, _ => { }, _ => { }, _ => { }, () => { }, _ => { },
+                OnUnoSetPlayers: p =>
+                {
+                    setPlayersArg = p;
+                    return "[SPEAK] OK 3 joueurs !";
+                },
+                OnUnoUndo: (p, r, t, c) =>
+                {
+                    undoArgs = (p, r, t, c);
+                    return "[SPEAK] Coup annulé et corrigé !";
+                }),
+            idleTimeout: TimeSpan.FromSeconds(30),
+            endpoint: "ws://127.0.0.1:8765");
+
+        using var cts = new CancellationTokenSource();
+        Task run = session.RunAsync(cts.Token);
+        DateTime deadline = DateTime.UtcNow.AddSeconds(3);
+        while (undoArgs is null && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.Equal(3, setPlayersArg);
+        Assert.NotNull(undoArgs);
+        Assert.Equal(3, undoArgs!.Value.Players);
+        Assert.True(undoArgs.Value.Retry);
+        Assert.Equal("0 bleu", undoArgs.Value.Top);
+
+        cts.Cancel();
+        await run;
+    }
+
+    [Fact]
+    public void UnoTable_WildPlus2PlayedByRobot_StoresAndDrawsChosenBorderColor()
+    {
+        var rng = new Random(1);
+        var game = new UnoGame();
+        game.SetHandForTest(new[]
+        {
+            new UnoCard(UnoColor.Wild, UnoRank.WildPlus2),
+            new UnoCard(UnoColor.Blue, UnoRank.N3),
+            new UnoCard(UnoColor.Blue, UnoRank.N7),
+        });
+        var tracker = new UnoSessionTracker();
+        var t0 = new DateTime(2026, 11, 29, 19, 20, 0);
+        tracker.RecordNewGame(game.Hand.Count, t0);
+
+        // Sur 5 rouge, Patate n'a que son +2 joker et choisit bleu (2 cartes bleues en main).
+        UnoAutoTurnResult turn = game.PlayAutoTurn(new UnoCard(UnoColor.Red, UnoRank.N5), null, 0, rng);
+        UnoTableState table = tracker.RecordAutoTurn(turn, t0.AddSeconds(3));
+
+        Assert.Single(table.Played);
+        Assert.Equal(UnoRank.WildPlus2, table.Played[0].Rank);
+        Assert.Equal(UnoColor.Blue, table.PlayedColor);
+
+        // Vérifie que la bordure de la carte jouée ("moi", centrée en x=550, y=205, w=110, h=160) est bien bleue.
+        using var bmp = new SkiaSharp.SKBitmap(800, 550);
+        using (var canvas = new SkiaSharp.SKCanvas(bmp))
+        {
+            UnoTablePainter.DrawTable(canvas, 800, 550, table);
+        }
+        // Bord supérieur de la carte jouée : x=550, y=205 - 80 = 125.
+        SkiaSharp.SKColor borderPx = bmp.GetPixel(550, 125);
+        Assert.True(borderPx.Blue > 200 && borderPx.Red < 80, $"Bordure attendue bleue, reçu {borderPx}.");
+    }
 }

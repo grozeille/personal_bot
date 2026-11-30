@@ -14,9 +14,10 @@ internal enum UnoColor
     Wild,
 }
 
-/// <summary>Rangs du Uno maison (pas de +4, pas de +2 couleur).</summary>
+/// <summary>Rangs du Uno maison (0 à 9, pas de +4, pas de +2 couleur).</summary>
 internal enum UnoRank
 {
+    N0 = 0,
     N1 = 1,
     N2 = 2,
     N3 = 3,
@@ -38,7 +39,7 @@ internal sealed record UnoCard(UnoColor Color, UnoRank Rank)
 {
     public bool IsWild => Color == UnoColor.Wild;
 
-    public bool IsNumber => Rank is >= UnoRank.N1 and <= UnoRank.N9;
+    public bool IsNumber => Rank is >= UnoRank.N0 and <= UnoRank.N9;
 
     public bool IsDraw => Rank is UnoRank.Plus1 or UnoRank.WildPlus2;
 
@@ -250,19 +251,19 @@ internal sealed record UnoCard(UnoColor Color, UnoRank Rank)
     {
         foreach (char c in norm)
         {
-            if (c is >= '1' and <= '9')
+            if (c is >= '0' and <= '9')
             {
                 digit = c - '0';
                 return true;
             }
         }
         string[] words = norm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        string[] names = new[] { "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf" };
+        string[] names = new[] { "zero", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf" };
         for (int i = 0; i < names.Length; i++)
         {
             if (words.Contains(names[i]))
             {
-                digit = i + 1;
+                digit = i;
                 return true;
             }
         }
@@ -303,26 +304,46 @@ internal sealed record UnoAutoTurnResult(
     UnoCard? EffectiveTop = null,
     UnoColor? EffectiveColor = null);
 
+/// <summary>Instantané avant le dernier tour du robot (permet uno_undo_turn).</summary>
+internal sealed record UnoTurnSnapshot(
+    IReadOnlyList<UnoCard> Hand,
+    UnoCard? InputTop,
+    UnoColor? InputColor,
+    int InputStack,
+    bool Started);
+
 /// <summary>
 /// Partie de Uno côté robot : donne de 8 depuis un paquet fini mélangé,
 /// pioche illimitée (tirage uniforme), validation des coups (simple,
-/// combo même symbole, cumul même valeur). Le dessus vient de la photo
-/// (l'enfant est physique, seul le jeu du robot est suivi).
+/// combo même symbole, cumul même valeur). Le dessus vient de la voix
+/// ou de la photo (les joueurs humains sont physiques, seul le jeu du robot est suivi).
 /// </summary>
 internal sealed class UnoGame
 {
     private readonly List<UnoCard> _hand = new();
+    private UnoTurnSnapshot? _lastTurnSnapshot;
 
     public IReadOnlyList<UnoCard> Hand => _hand;
 
     public bool Started { get; private set; }
 
-    /// <summary>Composition Express : 96 + 4 jokers + 4 jokers +2 = 104 (1-9, pas de 0).</summary>
+    /// <summary>Nombre total de joueurs (robot inclus). À 2 joueurs, passe/inverser font rejouer ; à 3+, non.</summary>
+    public int PlayerCount { get; private set; } = 2;
+
+    /// <summary>Vrai uniquement à 2 joueurs : passe ton tour et inverser donnent un tour supplémentaire.</summary>
+    public bool CanReplaySpecial => PlayerCount <= 2;
+
+    public bool CanUndo => _lastTurnSnapshot is not null;
+
+    public void SetPlayerCount(int count) => PlayerCount = Math.Clamp(count, 2, 10);
+
+    /// <summary>Composition complète : 4×(1×0 + 2×1..9 + 2×spéciales) + 4 jokers + 4 jokers +2 = 108.</summary>
     public static IReadOnlyList<UnoCard> FullDeck()
     {
-        var deck = new List<UnoCard>(104);
+        var deck = new List<UnoCard>(108);
         foreach (UnoColor color in new[] { UnoColor.Red, UnoColor.Yellow, UnoColor.Green, UnoColor.Blue })
         {
+            deck.Add(new UnoCard(color, UnoRank.N0));
             for (UnoRank rank = UnoRank.N1; rank <= UnoRank.N9; rank++)
             {
                 deck.Add(new UnoCard(color, rank));
@@ -343,14 +364,16 @@ internal sealed class UnoGame
     }
 
     /// <summary>Main forcée pour les tests (self-test déterministe).</summary>
-    internal void SetHandForTest(IEnumerable<UnoCard> cards)
+    internal void SetHandForTest(IEnumerable<UnoCard> cards, int playerCount = 2)
     {
         _hand.Clear();
         _hand.AddRange(cards);
+        PlayerCount = Math.Clamp(playerCount, 2, 10);
+        _lastTurnSnapshot = null;
         Started = true;
     }
 
-    public IReadOnlyList<UnoCard> NewGame(Random rng)
+    public IReadOnlyList<UnoCard> NewGame(Random rng, int? playerCount = null)
     {
         List<UnoCard> deck = FullDeck().ToList();
         for (int i = deck.Count - 1; i > 0; i--)
@@ -360,6 +383,8 @@ internal sealed class UnoGame
         }
         _hand.Clear();
         _hand.AddRange(deck.Take(8));
+        PlayerCount = playerCount is { } p ? Math.Clamp(p, 2, 10) : 2;
+        _lastTurnSnapshot = null;
         Started = true;
         return Hand;
     }
@@ -369,6 +394,22 @@ internal sealed class UnoGame
     {
         _hand.Clear();
         Started = false;
+        PlayerCount = 2;
+        _lastTurnSnapshot = null;
+    }
+
+    /// <summary>Annule le dernier tour du robot et restaure sa main exacte d'avant ce tour.</summary>
+    public UnoTurnSnapshot? UndoLastTurn()
+    {
+        if (_lastTurnSnapshot is not { } snap)
+        {
+            return null;
+        }
+        _hand.Clear();
+        _hand.AddRange(snap.Hand);
+        Started = snap.Started;
+        _lastTurnSnapshot = null;
+        return snap;
     }
 
     public IReadOnlyList<UnoCard> Draw(int count, Random rng)
@@ -461,10 +502,18 @@ internal sealed class UnoGame
             shown = color ?? BestColor();
             note = $" Tu choisis {UnoCard.ColorToFrench(shown.Value)}.";
         }
-        bool replay = card.Rank is UnoRank.Skip or UnoRank.Reverse;
+        bool replay = CanReplaySpecial && card.Rank is UnoRank.Skip or UnoRank.Reverse;
         if (replay)
         {
             note += " L'enfant passe son tour : tu rejoues aussitôt (rappelle uno_play_cards avec dessus = ta carte).";
+        }
+        else if (card.Rank == UnoRank.Skip)
+        {
+            note += " Le joueur suivant passe son tour.";
+        }
+        else if (card.Rank == UnoRank.Reverse)
+        {
+            note += " Le sens du jeu s'inverse.";
         }
         return Done($"Tu poses « {card.ToFrench()} »." + note, card, shown, 0, replay);
     }
@@ -599,6 +648,9 @@ internal sealed class UnoGame
                 SpokenLine: "Tu as posé un joker ! Quelle couleur tu choisis ?");
         }
 
+        // Sauvegarde avant toute modification de la main pour permettre uno_undo_turn.
+        _lastTurnSnapshot = new UnoTurnSnapshot(_hand.ToList(), top, color, stack, Started);
+
         int effectiveStack = stack > 0 ? stack : (top?.IsDraw == true ? top.DrawValue : 0);
         if (effectiveStack > 0 && top is { IsDraw: true })
         {
@@ -607,7 +659,7 @@ internal sealed class UnoGame
             {
                 UnoColor? pick = stackCard.IsWild ? BestColorExcluding(stackCard) : null;
                 UnoPlayResult res = Play(new[] { stackCard }, top, effectiveStack, pick);
-                string line = FormatStackPlayLine(stackCard, res.TopColor, res.Stack, res.Uno, res.Won, rng);
+                string line = FormatStackPlayLine(stackCard, res.TopColor, res.Stack, res.Uno, res.Won, PlayerCount, rng);
                 return new UnoAutoTurnResult(
                     NeedsInput: false,
                     Drew: false,
@@ -622,9 +674,10 @@ internal sealed class UnoGame
                     EffectiveColor: res.TopColor);
             }
             IReadOnlyList<UnoCard> drawnStack = Draw(effectiveStack, rng);
+            string nextPrompt = PlayerCount >= 3 ? "Au suivant !" : "À toi !";
             string drawLine = drawnStack.Count == 1
-                ? "Aïe, je ne peux pas cumuler, je pioche une carte. À toi !"
-                : $"Aïe, je ne peux pas cumuler, je pioche {drawnStack.Count} cartes ! À toi !";
+                ? $"Aïe, je ne peux pas cumuler, je pioche une carte. {nextPrompt}"
+                : $"Aïe, je ne peux pas cumuler, je pioche {drawnStack.Count} cartes ! {nextPrompt}";
             return new UnoAutoTurnResult(
                 NeedsInput: false,
                 Drew: true,
@@ -639,7 +692,7 @@ internal sealed class UnoGame
                 EffectiveColor: top.IsWild ? color : null);
         }
 
-        // Tour normal (ou ouverture si top == null) avec chaînage automatique des passe/inverser.
+        // Tour normal (ou ouverture si top == null) avec chaînage automatique des passe/inverser (uniquement à 2 joueurs).
         var allPlayed = new List<UnoCard>();
         var segments = new List<string>();
         UnoCard? currentTop = top;
@@ -655,11 +708,12 @@ internal sealed class UnoGame
                 if (allPlayed.Count == 0)
                 {
                     Draw(1, rng);
+                    string nextPrompt = PlayerCount >= 3 ? "Au suivant !" : "À toi !";
                     string[] drawLines =
                     {
-                        "Mince, je ne peux pas jouer, je pioche une carte. À toi !",
-                        "Aïe, rien qui va dans ma main, je pioche ! À ton tour !",
-                        "Oups, je dois piocher une carte. À toi !",
+                        $"Mince, je ne peux pas jouer, je pioche une carte. {nextPrompt}",
+                        $"Aïe, rien qui va dans ma main, je pioche ! {nextPrompt}",
+                        $"Oups, je dois piocher une carte. {nextPrompt}",
                     };
                     return new UnoAutoTurnResult(
                         NeedsInput: false,
@@ -693,7 +747,7 @@ internal sealed class UnoGame
             }
             allPlayed.AddRange(chosen);
             lastRes = res;
-            segments.Add(DescribeMoveSegment(chosen, res.TopColor, chain > 0, rng));
+            segments.Add(DescribeMoveSegment(chosen, res.TopColor, chain > 0, CanReplaySpecial, rng));
             if (res.Won || !res.Replay)
             {
                 break;
@@ -706,6 +760,7 @@ internal sealed class UnoGame
         {
             // Filet de sécurité : ne jamais renvoyer une phrase vide si un coup n'a pas pu s'exécuter.
             Draw(1, rng);
+            string nextPrompt = PlayerCount >= 3 ? "Au suivant !" : "À toi !";
             return new UnoAutoTurnResult(
                 NeedsInput: false,
                 Drew: true,
@@ -715,14 +770,14 @@ internal sealed class UnoGame
                 PileColor: top?.IsWild == true ? color : null,
                 Played: Array.Empty<UnoCard>(),
                 HandCount: _hand.Count,
-                SpokenLine: "Mince, je dois piocher une carte. À toi !",
+                SpokenLine: $"Mince, je dois piocher une carte. {nextPrompt}",
                 EffectiveTop: top,
                 EffectiveColor: top?.IsWild == true ? color : null);
         }
 
         bool won = _hand.Count == 0;
         bool uno = _hand.Count == 1;
-        string spoken = AssemblePlayLine(segments, won, uno, drewAfterReplay, rng);
+        string spoken = AssemblePlayLine(segments, won, uno, drewAfterReplay, PlayerCount, rng);
         return new UnoAutoTurnResult(
             NeedsInput: false,
             Drew: false,
@@ -829,7 +884,8 @@ internal sealed class UnoGame
         return best;
     }
 
-    private static string DescribeMoveSegment(IReadOnlyList<UnoCard> cards, UnoColor? wildColor, bool isChained, Random rng)
+    private static string DescribeMoveSegment(
+        IReadOnlyList<UnoCard> cards, UnoColor? wildColor, bool isChained, bool canReplaySpecial, Random rng)
     {
         if (cards.Count > 1)
         {
@@ -854,9 +910,17 @@ internal sealed class UnoGame
         {
             return $"{prefix} le {card.ToFrench()} ! Tu pioches 1 carte ou tu cumules";
         }
-        if (card.Rank is UnoRank.Skip or UnoRank.Reverse)
+        if (card.Rank == UnoRank.Skip)
         {
-            return $"{prefix} {card.ToFrench()}, tu passes ton tour";
+            return canReplaySpecial
+                ? $"{prefix} {card.ToFrench()}, tu passes ton tour"
+                : $"{prefix} {card.ToFrench()}, le joueur suivant passe son tour";
+        }
+        if (card.Rank == UnoRank.Reverse)
+        {
+            return canReplaySpecial
+                ? $"{prefix} {card.ToFrench()}, tu passes ton tour"
+                : $"{prefix} {card.ToFrench()}, on change de sens";
         }
         return $"{prefix} le {card.ToFrench()}";
     }
@@ -867,7 +931,8 @@ internal sealed class UnoGame
         return prefixes[rng.Next(prefixes.Length)];
     }
 
-    private static string FormatStackPlayLine(UnoCard card, UnoColor? wildColor, int total, bool uno, bool won, Random rng)
+    private static string FormatStackPlayLine(
+        UnoCard card, UnoColor? wildColor, int total, bool uno, bool won, int playerCount, Random rng)
     {
         string colorNote = card.IsWild && wildColor is { } c
             ? $" et je choisis le {UnoCard.ColorToFrench(c)}"
@@ -877,24 +942,28 @@ internal sealed class UnoGame
         {
             return $"{core}… et j'ai gagné ! Bravo pour la partie, tu veux faire une revanche ?";
         }
+        string nextPrompt = playerCount >= 3 ? "Au suivant !" : "À toi !";
         return uno
-            ? $"{core} ! UNO, plus qu'une carte ! À toi !"
-            : $"{core} ! À toi !";
+            ? $"{core} ! UNO, plus qu'une carte ! {nextPrompt}"
+            : $"{core} ! {nextPrompt}";
     }
 
-    private static string AssemblePlayLine(List<string> segments, bool won, bool uno, bool drewAfterReplay, Random rng)
+    private static string AssemblePlayLine(
+        List<string> segments, bool won, bool uno, bool drewAfterReplay, int playerCount, Random rng)
     {
         string body = string.Join(", alors ", segments);
         if (won)
         {
             return $"{body}… et j'ai gagné ! Bravo pour la partie, tu veux faire une revanche ?";
         }
+        string[] endings = playerCount >= 3
+            ? new[] { "Au suivant !", "À vous !" }
+            : new[] { "À toi !", "À ton tour !" };
+        string tail = endings[rng.Next(endings.Length)];
         if (uno)
         {
-            return $"{body} ! UNO ! Il ne me reste qu'une seule carte ! À toi !";
+            return $"{body} ! UNO ! Il ne me reste qu'une seule carte ! {tail}";
         }
-        string[] endings = { "À toi !", "À ton tour !" };
-        string tail = endings[rng.Next(endings.Length)];
         return drewAfterReplay ? $"{body}. {tail}" : $"{body} ! {tail}";
     }
 
@@ -961,6 +1030,13 @@ internal sealed class UnoRepeatGuard
         _lastPlayAt = now;
         _lastPlayTop = topFrench;
         _lastPlayReplay = replay;
+    }
+
+    public void ResetPlay()
+    {
+        _lastPlayAt = DateTime.MinValue;
+        _lastPlayTop = "";
+        _lastPlayReplay = false;
     }
 
     /// <summary>Main déjà distribuée si re-donne en rafale, sinon null.</summary>

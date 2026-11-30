@@ -637,14 +637,15 @@ internal static class SelfTest
 
     private static bool CheckUno(List<string> log)
     {
-        // Moteur Uno Express : paquet 104 (1-9, pas de 0), donne 8, coups scriptés.
+        // Moteur Uno Express : paquet 108 (0-9), donne 8, coups scriptés.
         var rng = new Random(7);
         var deck = TabletApp.Uno.UnoGame.FullDeck();
-        bool composition = deck.Count == 104
+        bool composition = deck.Count == 108
             && deck.Count(c => c.Rank == TabletApp.Uno.UnoRank.Wild) == 4
             && deck.Count(c => c.Rank == TabletApp.Uno.UnoRank.WildPlus2) == 4
             && deck.Count(c => c.Rank == TabletApp.Uno.UnoRank.Plus1) == 8
-            && deck.Count(c => c.IsNumber) == 72;
+            && deck.Count(c => c.Rank == TabletApp.Uno.UnoRank.N0) == 4
+            && deck.Count(c => c.IsNumber) == 76;
         var game = new TabletApp.Uno.UnoGame();
         bool deal = game.NewGame(rng).Count == 8 && game.Started;
         static TabletApp.Uno.UnoCard C(string text)
@@ -656,6 +657,8 @@ internal static class SelfTest
             return card;
         }
         bool parse = C("1 vert").ToFrench() == "1 vert"
+            && C("0 bleu").ToFrench() == "0 bleu"
+            && C("zéro vert").Rank == TabletApp.Uno.UnoRank.N0
             && C("+1 ROUGE").Rank == TabletApp.Uno.UnoRank.Plus1
             && C("passe ton tour bleu").Rank == TabletApp.Uno.UnoRank.Skip
             && C("joker").Rank == TabletApp.Uno.UnoRank.Wild
@@ -665,8 +668,6 @@ internal static class SelfTest
             && !TabletApp.Uno.UnoCard.TryParse("+2 rouge", out _)
             && !TabletApp.Uno.UnoCard.TryParse("rouge", out _)
             && !TabletApp.Uno.UnoCard.TryParse("17 mauve", out _)
-            && !TabletApp.Uno.UnoCard.TryParse("0 bleu", out _)
-            && !TabletApp.Uno.UnoCard.TryParse("zéro vert", out _)
             && TabletApp.Uno.UnoCard.TryParseMany("1 vert, 17 mauve") is null;
         var solo = new TabletApp.Uno.UnoGame();
         solo.SetHandForTest(new[] { C("1 vert"), C("5 jaune") });
@@ -743,7 +744,7 @@ internal static class SelfTest
         bool atlas;
         try
         {
-            atlas = TabletApp.Uno.UnoAtlas.Regions.Count == 51;
+            atlas = TabletApp.Uno.UnoAtlas.Regions.Count == 55;
         }
         catch
         {
@@ -1832,7 +1833,8 @@ internal static class SelfTest
         string? dir = AppContext.BaseDirectory;
         for (int i = 0; i < 10 && dir is not null; i++)
         {
-            if (File.Exists(Path.Combine(dir, "docs", "uno-source", "numbers.png")))
+            if (Directory.Exists(Path.Combine(dir, "docs", "uno-source", "cards"))
+                || File.Exists(Path.Combine(dir, "docs", "uno-source", "numbers.png")))
             {
                 root = dir;
                 break;

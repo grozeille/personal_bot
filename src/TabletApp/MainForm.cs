@@ -710,12 +710,16 @@ internal sealed class MainForm : Form
                     VoiceLog.Info("Pokédex : tirage.");
                     return fiche ?? "Pokédex indisponible.";
                 },
-                OnUnoNewGame: () =>
+                OnUnoNewGame: players =>
                 {
                     DateTime ts = DateTime.Now;
                     string? replay = _unoGuard.CheckNewGame(ts);
                     if (replay is not null)
                     {
+                        if (players is >= 2)
+                        {
+                            _uno.SetPlayerCount((int)Math.Round(players.Value));
+                        }
                         UnoTableState? existing = _unoSession.LastTable;
                         if (existing is not null)
                         {
@@ -724,21 +728,41 @@ internal sealed class MainForm : Form
                         VoiceLog.Info("Uno : re-donne ignorée (doublon).");
                         return replay;
                     }
-                    var hand = _uno.NewGame(_draw);
+                    int? playerCount = players is >= 2 ? (int)Math.Round(players.Value) : null;
+                    var hand = _uno.NewGame(_draw, playerCount);
                     UnoTableState table = _unoSession.RecordNewGame(hand.Count, ts);
                     Ui(() =>
                     {
                         _face.NotifyActivity();
                         _face.UnoTable = table;
                     });
-                    VoiceLog.Info("Uno : nouvelle partie (affichage 15 min).");
-                    string message = "[SPEAK] Super, c'est parti pour le Uno ! J'ai mes 8 cartes secrètes. Tu commences ou je commence ?";
+                    VoiceLog.Info($"Uno : nouvelle partie ({_uno.PlayerCount} joueurs, affichage 15 min).");
+                    string message = playerCount is { } p
+                        ? $"[SPEAK] Super, c'est parti pour un Uno à {p} joueurs ! J'ai mes 8 cartes secrètes. Qui commence ?"
+                        : "[SPEAK] Super, c'est parti pour le Uno ! J'ai mes 8 cartes secrètes. On est combien de joueurs avec moi, et qui commence ?";
                     _unoGuard.NoteNewGame(ts, message);
                     return message;
                 },
-                OnUnoTurn: (topText, stack, colorText) =>
+                OnUnoSetPlayers: players =>
+                {
+                    if (players is null or < 2)
+                    {
+                        return "[SPEAK] Dis-moi combien de joueurs on est en me comptant, par exemple 2 ou 3 !";
+                    }
+                    _uno.SetPlayerCount((int)Math.Round(players.Value));
+                    VoiceLog.Info($"Uno : nombre de joueurs réglé sur {_uno.PlayerCount}.");
+                    return _unoSession.EffectiveTop is null
+                        ? $"[SPEAK] Compris, on joue à {_uno.PlayerCount} joueurs ! Qui commence ?"
+                        : $"[SPEAK] Compris, on joue à {_uno.PlayerCount} joueurs !";
+                },
+                OnUnoTurn: (topText, stack, colorText, players) =>
                 {
                     DateTime ts = DateTime.Now;
+                    if (players is >= 2)
+                    {
+                        _uno.SetPlayerCount((int)Math.Round(players.Value));
+                        VoiceLog.Info($"Uno : nombre de joueurs mis à jour ({_uno.PlayerCount}).");
+                    }
                     TabletApp.Uno.UnoCard? top = null;
                     TabletApp.Uno.UnoColor? color = null;
                     if (!string.IsNullOrWhiteSpace(topText))
@@ -795,13 +819,87 @@ internal sealed class MainForm : Form
                         {
                             _liveSession?.PauseAfterCurrentTurn();
                         }
-                        VoiceLog.Info($"Uno auto : {playedDesc} sur {top?.ToFrench() ?? "(départ)"} (reste {turn.HandCount}).");
+                        VoiceLog.Info($"Uno auto ({_uno.PlayerCount}j) : {playedDesc} sur {top?.ToFrench() ?? "(départ)"} (reste {turn.HandCount}).");
                     }
                     else
                     {
                         VoiceLog.Info($"Uno auto : attente précision ({turn.SpokenLine}).");
                     }
                     return response;
+                },
+                OnUnoUndo: (players, retry, topText, colorText) =>
+                {
+                    DateTime ts = DateTime.Now;
+                    if (players is >= 2)
+                    {
+                        _uno.SetPlayerCount((int)Math.Round(players.Value));
+                        VoiceLog.Info($"Uno : nombre de joueurs corrigé ({_uno.PlayerCount}).");
+                    }
+                    TabletApp.Uno.UnoTurnSnapshot? snap = _uno.UndoLastTurn();
+                    if (snap is null)
+                    {
+                        VoiceLog.Info("Uno : annulation demandée mais aucun coup précédent.");
+                        return players is >= 2
+                            ? $"[SPEAK] Compris, je note qu'on est {_uno.PlayerCount} joueurs ! Par contre je n'ai pas de coup précédent à annuler."
+                            : "[SPEAK] Je n'ai pas de dernier coup à annuler.";
+                    }
+                    _unoGuard.ResetPlay();
+                    UnoTableState restored = _unoSession.RestorePreviousTurn(_uno.Hand.Count, ts);
+                    Ui(() =>
+                    {
+                        _face.NotifyActivity();
+                        _face.UnoTable = restored;
+                    });
+                    VoiceLog.Info($"Uno : dernier coup annulé (reste {_uno.Hand.Count}, {_uno.PlayerCount}j).");
+                    if (retry == true)
+                    {
+                        TabletApp.Uno.UnoCard? top = snap.InputTop;
+                        TabletApp.Uno.UnoColor? color = snap.InputColor;
+                        int stack = snap.InputStack;
+                        if (!string.IsNullOrWhiteSpace(topText))
+                        {
+                            if (!TabletApp.Uno.UnoCard.TryParseTopWithColor(
+                                topText, out TabletApp.Uno.UnoCard parsed, out TabletApp.Uno.UnoColor? implicitColor))
+                            {
+                                return "[SPEAK] J'ai annulé mon dernier coup, mais je n'ai pas compris la carte sur la pile. Tu peux me la redire ?";
+                            }
+                            top = parsed;
+                            color = implicitColor;
+                            stack = 0;
+                        }
+                        if (!string.IsNullOrWhiteSpace(colorText)
+                            && TabletApp.Uno.UnoCard.TryParseColor(colorText, out TabletApp.Uno.UnoColor parsedColor)
+                            && parsedColor != TabletApp.Uno.UnoColor.Wild)
+                        {
+                            color = parsedColor;
+                        }
+                        var turn = _uno.PlayAutoTurn(top, color, stack, _draw);
+                        UnoTableState table = _unoSession.RecordAutoTurn(turn, ts);
+                        Ui(() =>
+                        {
+                            _face.NotifyActivity();
+                            _face.UnoTable = table;
+                        });
+                        if (!turn.NeedsInput)
+                        {
+                            string playedDesc = turn.Played.Count > 0
+                                ? string.Join(", ", turn.Played.Select(c => c.ToFrench()))
+                                : "pioche";
+                            _unoGuard.NotePlay(ts, playedDesc, replay: false);
+                            if (turn.Won)
+                            {
+                                _ = PlaySoundAsync("giggle");
+                                Ui(() => _face.SetExpression(RobotExpression.Happy));
+                            }
+                            else
+                            {
+                                _liveSession?.PauseAfterCurrentTurn();
+                            }
+                            VoiceLog.Info($"Uno corrigé ({_uno.PlayerCount}j) : {playedDesc} sur {top?.ToFrench() ?? "(départ)"} (reste {turn.HandCount}).");
+                        }
+                        return $"[SPEAK] Oups pardon, je corrige ! {turn.SpokenLine}";
+                    }
+                    return $"[SPEAK] Oups pardon, j'ai annulé mon dernier coup et repris mes cartes ! Il me reste {_uno.Hand.Count} cartes. On fait quoi ?";
                 },
                 OnUnoPlay: (cardsText, topText, stack, colorText) =>
                 {

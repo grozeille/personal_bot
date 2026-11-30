@@ -56,8 +56,10 @@ internal sealed record LiveCallbacks(
     Func<string, string>? OnSearchPokemon = null,
     Func<string>? OnDrawPokemon = null,
     Func<string, CancellationToken, Task<byte[]>>? OnTakePhoto = null,
-    Func<string>? OnUnoNewGame = null,
-    Func<string?, double?, string?, string>? OnUnoTurn = null,
+    Func<double?, string>? OnUnoNewGame = null,
+    Func<double?, string>? OnUnoSetPlayers = null,
+    Func<string?, double?, string?, double?, string>? OnUnoTurn = null,
+    Func<double?, bool?, string?, string?, string>? OnUnoUndo = null,
     Func<string?, string?, double?, string?, string>? OnUnoPlay = null,
     Func<double?, string?, string>? OnUnoDraw = null,
     Func<string?, string?, string>? OnUnoSetPile = null,
@@ -476,7 +478,15 @@ internal sealed class LiveSession
                 }
                 if (call.Name == "uno_new_game")
                 {
-                    string text = _events.OnUnoNewGame?.Invoke() ?? "ok";
+                    string text = _events.OnUnoNewGame?.Invoke(call.Players) ?? "ok";
+                    await _socket.SendAsync(
+                        LiveProtocol.BuildToolResponse(call.Id, call.Name, text),
+                        stop.Token).ConfigureAwait(false);
+                    continue;
+                }
+                if (call.Name == "uno_set_players")
+                {
+                    string text = _events.OnUnoSetPlayers?.Invoke(call.Players) ?? "ok";
                     await _socket.SendAsync(
                         LiveProtocol.BuildToolResponse(call.Id, call.Name, text),
                         stop.Token).ConfigureAwait(false);
@@ -484,7 +494,15 @@ internal sealed class LiveSession
                 }
                 if (call.Name == "uno_play_turn")
                 {
-                    string text = _events.OnUnoTurn?.Invoke(call.Top, call.Stack, call.Color) ?? "ok";
+                    string text = _events.OnUnoTurn?.Invoke(call.Top, call.Stack, call.Color, call.Players) ?? "ok";
+                    await _socket.SendAsync(
+                        LiveProtocol.BuildToolResponse(call.Id, call.Name, text),
+                        stop.Token).ConfigureAwait(false);
+                    continue;
+                }
+                if (call.Name == "uno_undo_turn")
+                {
+                    string text = _events.OnUnoUndo?.Invoke(call.Players, call.Retry, call.Top, call.Color) ?? "ok";
                     await _socket.SendAsync(
                         LiveProtocol.BuildToolResponse(call.Id, call.Name, text),
                         stop.Token).ConfigureAwait(false);

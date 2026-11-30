@@ -25,7 +25,7 @@ public sealed class VoiceSessionHandler
 
     private const string ToolCallReminderSuffix =
         "\n\n[RÈGLE OUTILS]\n" +
-        "Quand une demande nécessite un outil (run_calibration, end_conversation, pause_conversation, take_photo, play_fart, uno_end_game, etc.), tu DOIS émettre l'appel d'outil (tool_calls) dans CETTE MÊME réponse (ne te contente jamais de dire que tu le fais sans appeler l'outil).";
+        "Quand une demande nécessite un outil (run_calibration, end_conversation, pause_conversation, take_photo, play_fart, uno_new_game, uno_set_players, uno_play_turn, uno_undo_turn, uno_end_game, etc.), tu DOIS émettre l'appel d'outil (tool_calls) dans CETTE MÊME réponse (ne te contente jamais de dire que tu le fais sans appeler l'outil).";
 
     private const string IgnoreInstructionSuffix =
         "\n\n[RÈGLE DE FILTRAGE PIÈCE ANIMÉE]\n" +
@@ -512,6 +512,7 @@ public sealed class VoiceSessionHandler
         }
         catch (Exception ex)
         {
+            ClearPendingImagesFromHistory();
             _logger.LogError(ex, "Erreur pendant le traitement audio.");
             await TrySendJsonAsync(socket, LiveProtocolCodec.BuildTurnComplete(), CancellationToken.None).ConfigureAwait(false);
         }
@@ -537,6 +538,7 @@ public sealed class VoiceSessionHandler
         }
         catch (Exception ex)
         {
+            ClearPendingImagesFromHistory();
             _logger.LogError(ex, "Erreur pendant le traitement du tour texte.");
             await TrySendJsonAsync(socket, LiveProtocolCodec.BuildTurnComplete(), CancellationToken.None).ConfigureAwait(false);
         }
@@ -697,8 +699,21 @@ public sealed class VoiceSessionHandler
         {
             ct.ThrowIfCancellationRequested();
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            LlmResponse reply = await _llm.CompleteAsync(
-                new LlmRequest(effectiveSystemPrompt, _history, _tools), ct).ConfigureAwait(false);
+            LlmResponse reply;
+            try
+            {
+                reply = await _llm.CompleteAsync(
+                    new LlmRequest(effectiveSystemPrompt, _history, _tools), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && OllamaLlmClient.HasPendingImages(_history))
+            {
+                _logger.LogWarning(ex,
+                    "Échec LLM vision : purge des images en attente et repli vers le LLM texte pour éviter tout blocage de session.");
+                ClearPendingImagesFromHistory(replaceFailedVisionNote: true);
+                sw.Restart();
+                reply = await _llm.CompleteAsync(
+                    new LlmRequest(effectiveSystemPrompt, _history, _tools), ct).ConfigureAwait(false);
+            }
             _logger.LogInformation("LLM ({Provider}, {Ms} ms) : texte='{Text}', tools=[{Tools}]",
                 reply.ProviderUsed, sw.ElapsedMilliseconds, reply.Text,
                 string.Join(", ", reply.ToolCalls.Select(t => t.Name)));
@@ -1020,6 +1035,21 @@ public sealed class VoiceSessionHandler
             byte[] slice = new byte[len];
             Buffer.BlockCopy(pcm24k, offset, slice, 0, len);
             await SendJsonAsync(socket, LiveProtocolCodec.BuildAudioChunk(slice), ct).ConfigureAwait(false);
+        }
+    }
+
+    private void ClearPendingImagesFromHistory(bool replaceFailedVisionNote = false)
+    {
+        for (int i = 0; i < _history.Count; i++)
+        {
+            LlmMessage msg = _history[i];
+            if (msg.Images is { Count: > 0 })
+            {
+                string content = replaceFailedVisionNote && string.Equals(msg.Role, "tool", StringComparison.OrdinalIgnoreCase)
+                    ? "La photo n'a pas pu être analysée (erreur temporaire du module vision). Excuse-toi brièvement et demande à l'enfant de te décrire ou redire à l'oral."
+                    : msg.Content;
+                _history[i] = msg with { Content = content, Images = null };
+            }
         }
     }
 

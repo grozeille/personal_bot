@@ -714,6 +714,82 @@ public sealed class WebSocketIntegrationTests
         Assert.Contains(rest, m => m.Contains("audio/pcm;rate=24000"));
     }
 
+    [Fact]
+    public async Task VisionFailure_ClearsPendingImagesAndFallsBackToTextWithoutPoisoningSession()
+    {
+        int calls = 0;
+        var seenPendingImages = new List<bool>();
+        var llm = new FakeLlm((req, _) =>
+        {
+            calls++;
+            bool hasImages = OllamaLlmClient.HasPendingImages(req.Messages);
+            seenPendingImages.Add(hasImages);
+            if (calls == 1)
+            {
+                return Task.FromResult(new LlmResponse(
+                    "Je regarde.",
+                    new[] { new LlmToolCall("cam1", "take_photo", new Dictionary<string, object?>()) },
+                    "meta"));
+            }
+            if (hasImages)
+            {
+                throw new HttpRequestException("Ollama (gemma4:12b) a répondu 500 : cudaMalloc failed: out of memory");
+            }
+            if (calls == 3)
+            {
+                return Task.FromResult(new LlmResponse("Oups, je n'ai pas vu la photo, dis-moi la carte !", Array.Empty<LlmToolCall>(), "meta"));
+            }
+            return Task.FromResult(new LlmResponse("Super, on continue !", Array.Empty<LlmToolCall>(), "meta"));
+        });
+        var tts = new FakeTts(new byte[4800]);
+        await using var host = await TestVoiceHost.StartAsync(new FakeStt(null), llm, tts);
+
+        using var ws = new ClientWebSocket();
+        await ws.ConnectAsync(new Uri(host.WsUrl + "/ws"), CancellationToken.None);
+
+        await SendTextAsync(ws, """
+            {"setup":{"generationConfig":{"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Puck"}}}},"systemInstruction":{"parts":[{"text":"Tu es Patate."}]},"tools":[{"functionDeclarations":[{"name":"take_photo","description":"Photo"}]}]}}
+            """);
+        Assert.Contains("setupComplete", await ReceiveTextAsync(ws));
+
+        // Tour 1 : demande photo -> vision OOM -> purge images + repli texte immédiat.
+        await SendTextAsync(ws, """{"clientContent":{"turns":[{"role":"user","parts":[{"text":"Regarde ma carte"}]}],"turnComplete":true}}""");
+        string toolCallMsg = await ReceiveTextAsync(ws);
+        Assert.Contains("\"take_photo\"", toolCallMsg);
+
+        string fakeJpegB64 = Convert.ToBase64String(new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 });
+        string photoResp = JsonSerializer.Serialize(new
+        {
+            toolResponse = new
+            {
+                functionResponses = new[]
+                {
+                    new
+                    {
+                        id = "cam1",
+                        name = "take_photo",
+                        response = new { result = "Voici la photo prise à l'instant." },
+                        parts = new[]
+                        {
+                            new { inlineData = new { mimeType = "image/jpeg", data = fakeJpegB64 } },
+                        },
+                    },
+                },
+            },
+        });
+        await SendTextAsync(ws, photoResp);
+
+        List<string> turn1 = await ReceiveUntilTurnCompleteAsync(ws);
+        Assert.Contains(turn1, m => m.Contains("pas vu la photo"));
+
+        // Tour 2 : la session n'est plus bloquée sur l'image et passe directement au LLM texte.
+        await SendTextAsync(ws, """{"clientContent":{"turns":[{"role":"user","parts":[{"text":"C'est un zéro bleu"}]}],"turnComplete":true}}""");
+        List<string> turn2 = await ReceiveUntilTurnCompleteAsync(ws);
+        Assert.Contains(turn2, m => m.Contains("Super, on continue"));
+
+        Assert.Equal(new[] { false, true, false, false }, seenPendingImages);
+    }
+
     private static string BuildAudioMsg(byte[] pcm16k) => JsonSerializer.Serialize(new
     {
         realtimeInput = new

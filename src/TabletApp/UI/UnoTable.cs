@@ -9,7 +9,8 @@ internal sealed record UnoTableState(
     UnoColor? PileColor,
     IReadOnlyList<UnoCard> Played,
     bool Drew,
-    int HandCount);
+    int HandCount,
+    UnoColor? PlayedColor = null);
 
 /// <summary>
 /// Suit l'état d'affichage d'une partie de Uno d'une session vocale à l'autre :
@@ -39,6 +40,12 @@ internal sealed class UnoSessionTracker
 
     public bool GameOver { get; private set; }
 
+    private UnoTableState? _prevTable;
+    private UnoCard? _prevEffectiveTop;
+    private UnoColor? _prevEffectiveColor;
+    private bool _prevGameOver;
+    private bool _hasPrevSnapshot;
+
     /// <summary>Vrai tant que la table Uno doit rester affichée à l'écran entre deux tours (&lt; 15 min).</summary>
     public bool ShouldKeepTableVisible(UnoGame game, DateTime now) =>
         !GameOver
@@ -60,6 +67,11 @@ internal sealed class UnoSessionTracker
         LastActivityAt = now;
         EffectiveTop = null;
         EffectiveColor = null;
+        _prevTable = null;
+        _prevEffectiveTop = null;
+        _prevEffectiveColor = null;
+        _prevGameOver = false;
+        _hasPrevSnapshot = false;
         LastTable = new UnoTableState(null, null, Array.Empty<UnoCard>(), false, handCount);
         return LastTable;
     }
@@ -77,13 +89,20 @@ internal sealed class UnoSessionTracker
     public UnoTableState RecordPlay(
         IReadOnlyList<UnoCard> cards, UnoCard? top, UnoColor? color, UnoPlayResult result, DateTime now)
     {
+        if (result.Ok)
+        {
+            SaveUndoSnapshot();
+        }
         UnoTableState? old = LastTable;
         UnoCard? pile = top ?? old?.Pile;
         UnoColor? pileColor = top is null ? old?.PileColor : (top.IsWild ? color : null);
         IReadOnlyList<UnoCard> played = result.Ok
             ? cards
             : old?.Played ?? Array.Empty<UnoCard>();
-        LastTable = new UnoTableState(pile, pileColor, played, false, result.Hand.Count);
+        UnoColor? playedColor = result.Ok
+            ? (cards.Count > 0 && cards[^1].IsWild ? result.TopColor : null)
+            : old?.PlayedColor;
+        LastTable = new UnoTableState(pile, pileColor, played, false, result.Hand.Count, playedColor);
         LastActivityAt = now;
         GameOver = result.Won;
         return LastTable;
@@ -91,24 +110,32 @@ internal sealed class UnoSessionTracker
 
     public UnoTableState RecordDraw(UnoCard? top, int handCount, DateTime now)
     {
+        SaveUndoSnapshot();
         UnoTableState? old = LastTable;
         LastTable = new UnoTableState(
             top ?? old?.Pile,
             top is null ? old?.PileColor : null,
-            Array.Empty<UnoCard>(), true, handCount);
+            Array.Empty<UnoCard>(), true, handCount, null);
         LastActivityAt = now;
         return LastTable;
     }
 
     public UnoTableState RecordAutoTurn(UnoAutoTurnResult turn, DateTime now)
     {
+        if (!turn.NeedsInput)
+        {
+            SaveUndoSnapshot();
+        }
         UnoTableState? old = LastTable;
         UnoCard? pile = turn.Pile ?? old?.Pile;
         UnoColor? pileColor = turn.Pile is null ? old?.PileColor : turn.PileColor;
         IReadOnlyList<UnoCard> played = turn.NeedsInput
             ? old?.Played ?? Array.Empty<UnoCard>()
             : turn.Played;
-        LastTable = new UnoTableState(pile, pileColor, played, turn.Drew, turn.HandCount);
+        UnoColor? playedColor = turn.NeedsInput
+            ? old?.PlayedColor
+            : (turn.Played.Count > 0 && turn.Played[^1].IsWild ? turn.EffectiveColor : null);
+        LastTable = new UnoTableState(pile, pileColor, played, turn.Drew, turn.HandCount, playedColor);
         if (!turn.NeedsInput && turn.EffectiveTop is not null)
         {
             EffectiveTop = turn.EffectiveTop;
@@ -119,6 +146,43 @@ internal sealed class UnoSessionTracker
         return LastTable;
     }
 
+    /// <summary>Restaure l'affichage du plateau d'avant le dernier coup (pour uno_undo_turn).</summary>
+    public UnoTableState RestorePreviousTurn(int handCount, DateTime now)
+    {
+        if (_hasPrevSnapshot)
+        {
+            LastTable = _prevTable is not null
+                ? _prevTable with { HandCount = handCount }
+                : new UnoTableState(null, null, Array.Empty<UnoCard>(), false, handCount);
+            EffectiveTop = _prevEffectiveTop;
+            EffectiveColor = _prevEffectiveColor;
+            GameOver = _prevGameOver;
+            _hasPrevSnapshot = false;
+            _prevTable = null;
+            _prevEffectiveTop = null;
+            _prevEffectiveColor = null;
+            _prevGameOver = false;
+        }
+        else
+        {
+            LastTable = LastTable is not null
+                ? LastTable with { Played = Array.Empty<UnoCard>(), Drew = false, HandCount = handCount, PlayedColor = null }
+                : new UnoTableState(null, null, Array.Empty<UnoCard>(), false, handCount);
+            GameOver = false;
+        }
+        LastActivityAt = now;
+        return LastTable;
+    }
+
+    private void SaveUndoSnapshot()
+    {
+        _prevTable = LastTable;
+        _prevEffectiveTop = EffectiveTop;
+        _prevEffectiveColor = EffectiveColor;
+        _prevGameOver = GameOver;
+        _hasPrevSnapshot = true;
+    }
+
     public void Clear()
     {
         LastTable = null;
@@ -126,6 +190,11 @@ internal sealed class UnoSessionTracker
         EffectiveColor = null;
         LastActivityAt = DateTime.MinValue;
         GameOver = false;
+        _prevTable = null;
+        _prevEffectiveTop = null;
+        _prevEffectiveColor = null;
+        _prevGameOver = false;
+        _hasPrevSnapshot = false;
     }
 
     /// <summary>Bloc injecté dans le prompt à la reprise pour rappeler la partie en cours.</summary>
@@ -144,8 +213,10 @@ internal sealed class UnoSessionTracker
             : "inconnue";
         return
             "[Partie de Uno en cours — REPRISE]\n" +
-            $"Une partie de Uno est déjà en cours (il te reste {game.Hand.Count} cartes, déjà affichées à l'écran ; sommet actuel de la pile : {pile}).\n" +
+            $"Une partie de Uno est déjà en cours ({game.PlayerCount} joueurs en te comptant ; il te reste {game.Hand.Count} cartes, déjà affichées à l'écran ; sommet actuel de la pile : {pile}).\n" +
             "N'appelle PAS uno_new_game sauf si on demande une nouvelle partie.\n" +
+            "Si le joueur précise ou corrige le nombre de joueurs (ex. 'on est 3'), appelle uno_set_players(players=...).\n" +
+            "Si le joueur dit que tu t'es trompé, que tu dois annuler, reprendre tes cartes ou corriger ton dernier coup (ex. mauvais nombre de joueurs ou mauvaise carte comprise), appelle OBLIGATOIREMENT uno_undo_turn(players=..., retry=true/false) : ne fais JAMAIS semblant de corriger à l'oral sans appeler cet outil.\n" +
             "Si le joueur annonce une carte posée, appelle uno_play_turn(top=\"...\", color=\"...\", stack=...). " +
             "Si le joueur dit qu'il a pioché ou passé son tour sans poser de carte, appelle uno_play_turn() SANS paramètre top (le jeu reprendra automatiquement le sommet actuel). " +
             "Si l'enfant veut arrêter le Uno, enlever les cartes ou changer de sujet, appelle uno_end_game pour ranger les cartes et réafficher ton visage.";
@@ -182,7 +253,18 @@ internal static class UnoTablePainter
         }
         DrawLabel(canvas, "pile", 250f);
         DrawPlayedFan(canvas, table);
-        DrawLabel(canvas, table.Drew && table.Played.Count == 0 ? "pioche" : "moi", 550f);
+        bool showWildChoice = table.Played.Count > 0
+            && table.Played[^1].IsWild
+            && table.PlayedColor is { } pc
+            && pc != UnoColor.Wild;
+        if (showWildChoice)
+        {
+            DrawLabel(canvas, $"moi — {UnoCard.ColorToFrench(table.PlayedColor!.Value)}", 550f, CardColor(table.PlayedColor.Value));
+        }
+        else
+        {
+            DrawLabel(canvas, table.Drew && table.Played.Count == 0 ? "pioche" : "moi", 550f);
+        }
         DrawFan(canvas, Math.Clamp(table.HandCount, 0, 24));
         DrawCounter(canvas, table.HandCount);
         canvas.Restore();
@@ -256,14 +338,15 @@ internal static class UnoTablePainter
         float startX = 550f - step * (n - 1) / 2;
         for (int i = 0; i < n; i++)
         {
-            DrawCardFace(canvas, startX + i * step, cy, w, h, table.Played[i], null);
+            UnoColor? chosen = (i == n - 1) ? table.PlayedColor : null;
+            DrawCardFace(canvas, startX + i * step, cy, w, h, table.Played[i], chosen);
         }
     }
 
-    private static void DrawLabel(SKCanvas canvas, string text, float cx)
+    private static void DrawLabel(SKCanvas canvas, string text, float cx, SKColor? color = null)
     {
         using var font = new SKFont { Size = 20 };
-        using var textPaint = new SKPaint { Color = new SKColor(130, 130, 130), IsAntialias = true };
+        using var textPaint = new SKPaint { Color = color ?? new SKColor(130, 130, 130), IsAntialias = true };
         canvas.DrawText(text, cx, 340f, SKTextAlign.Center, font, textPaint);
     }
 
