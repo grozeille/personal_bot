@@ -748,11 +748,14 @@ public sealed class MuseProtocolAndClientTests
     [Fact]
     public void MuseVoiceNoteClient_RobotTimbre_ProducesAudibleModulation_And_PreservesLength()
     {
+        Assert.Equal(1.28f, MuseVoiceNoteClient.DefaultPitchFactor);
+        Assert.Equal(0.0f, MuseVoiceNoteClient.DefaultRobotMix);
+
         byte[] tone = CreateTonePcm16(24000 / 2, amplitude: 12000);
-        byte[] robotic = MuseVoiceNoteClient.ApplySubtleRobotTimbrePcm16(tone, 24000, MuseVoiceNoteClient.DefaultRobotMix);
+        byte[] robotic = MuseVoiceNoteClient.ApplySubtleRobotTimbrePcm16(tone, 24000, 0.45f);
         Assert.Equal(tone.Length, robotic.Length);
 
-        // Compute normalized RMS difference vs dry signal -> must be clearly audible (> 0.15)
+        // Compute normalized RMS difference vs dry signal -> must be clearly audible (> 0.20)
         double diffSq = 0, refSq = 0;
         for (int i = 0; i < tone.Length; i += 2)
         {
@@ -764,6 +767,86 @@ public sealed class MuseProtocolAndClientTests
         }
         double relDiff = Math.Sqrt(diffSq / refSq);
         Assert.InRange(relDiff, 0.20, 0.95);
+    }
+
+    [Fact]
+    public async Task MuseDeviceTools_ExecutesTimeLocationWeather_And_FullUnoLifecycleWithAtlasRender()
+    {
+        // Guide fits comfortably under Muse's 4096-byte UTF-8 cap
+        int guideBytes = Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown);
+        Assert.True(guideBytes <= MuseCredentialStore.MaxGuideUtf8Bytes, $"DefaultGuideMarkdown is {guideBytes} bytes (> 4096)");
+        Assert.Contains("device.weather", MuseCredentialStore.DefaultGuideMarkdown);
+        Assert.Contains("uno.play_turn", MuseCredentialStore.DefaultGuideMarkdown);
+
+        // Register message advertises all local & UNO commands
+        string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r1", "gadget-test", "Patate"));
+        foreach (string cmd in new[] { "device.time", "device.location", "device.weather", "uno.new_game", "uno.set_players", "uno.play_turn", "uno.undo_turn", "uno.end_game" })
+        {
+            Assert.Contains($"\"{cmd}\"", regJson);
+        }
+
+        var fakeLoc = new StubLocationService(new TabletApp.AI.DeviceLocation(45.50, -73.56, 50, "WiFi", "Montréal", "Québec", "Canada"));
+        var fakeWeather = new StubWeatherService("Montréal : 12°C, manteau léger.");
+        var tools = new MuseDeviceTools(fakeLoc, fakeWeather, new Random(42));
+
+        var tables = new List<TabletApp.UI.UnoTableState?>();
+        tools.UnoTableChanged += t => tables.Add(t);
+
+        // 1. Time / Location / Weather
+        using JsonDocument emptyDoc = JsonDocument.Parse("{}");
+        var timeRes = await tools.TryExecuteAsync("device.time", emptyDoc.RootElement, CancellationToken.None);
+        Assert.NotNull(timeRes);
+        Assert.Equal(true, timeRes!["ok"]);
+
+        var locRes = await tools.TryExecuteAsync("device.location", emptyDoc.RootElement, CancellationToken.None);
+        var locPayload = Assert.IsType<Dictionary<string, object?>>(locRes!["payload"]);
+        Assert.Contains("Montréal", (string)locPayload["location"]!);
+
+        using JsonDocument weatherParams = JsonDocument.Parse("""{"day":"demain"}""");
+        var weatherRes = await tools.TryExecuteAsync("device.weather", weatherParams.RootElement, CancellationToken.None);
+        var weatherPayload = Assert.IsType<Dictionary<string, object?>>(weatherRes!["payload"]);
+        Assert.Contains("Montréal : 12°C", (string)weatherPayload["weather"]!);
+
+        // 2. Full UNO game lifecycle + SkiaSharp atlas rendering
+        using JsonDocument newGameParams = JsonDocument.Parse("""{"players":2}""");
+        var ngRes = await tools.TryExecuteAsync("uno.new_game", newGameParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, ngRes!["ok"]);
+        Assert.True(tools.IsUnoTableVisible);
+        Assert.NotNull(tables[^1]);
+        Assert.Equal(8, tables[^1]!.HandCount);
+
+        using JsonDocument turnParams = JsonDocument.Parse("""{"top":"5 rouge"}""");
+        var turnRes = await tools.TryExecuteAsync("uno.play_turn", turnParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, turnRes!["ok"]);
+        Assert.NotNull(tables[^1]);
+
+        // Render the UNO table using the embedded atlas.png + atlas.json on SkiaSharp
+        using (var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 550)))
+        {
+            TabletApp.UI.UnoTablePainter.DrawTable(surface.Canvas, 800, 550, tables[^1]!);
+        }
+
+        // Undo last move
+        using JsonDocument undoParams = JsonDocument.Parse("""{"players":3,"retry":false}""");
+        var undoRes = await tools.TryExecuteAsync("uno.undo_turn", undoParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, undoRes!["ok"]);
+        Assert.Equal(8, tables[^1]!.HandCount);
+
+        // End game -> hides table
+        var endRes = await tools.TryExecuteAsync("uno.end_game", emptyDoc.RootElement, CancellationToken.None);
+        Assert.Equal(true, endRes!["ok"]);
+        Assert.False(tools.IsUnoTableVisible);
+        Assert.Null(tables[^1]);
+    }
+
+    private sealed class StubLocationService(TabletApp.AI.DeviceLocation loc) : TabletApp.AI.IDeviceLocationService
+    {
+        public Task<TabletApp.AI.DeviceLocation?> GetLocationAsync(CancellationToken ct) => Task.FromResult<TabletApp.AI.DeviceLocation?>(loc);
+    }
+
+    private sealed class StubWeatherService(string summary) : TabletApp.AI.IWeatherService
+    {
+        public Task<string> GetWeatherSummaryAsync(string? city, CancellationToken ct, string? day = null) => Task.FromResult(summary);
     }
 
     // -------------------------------------------------------------------------

@@ -261,6 +261,17 @@ internal sealed class MuseTabletForm : Form
             _renderer.SetEmotionFromMuse(emotion, _clock.Elapsed, holdSeconds: 10.0);
         });
 
+        link.DeviceTools.UnoTableChanged += table => Ui(() =>
+        {
+            _renderer.WakeUp(_clock.Elapsed);
+            _renderer.UnoTable = table;
+        });
+
+        link.DeviceTools.EmotionSuggested += emotion => Ui(() =>
+        {
+            _renderer.SetEmotionFromMuse(emotion, _clock.Elapsed, holdSeconds: 8.0);
+        });
+
         link.TranscriptUpdated += (_, text, _) => Ui(() =>
         {
             if (!_faceDown)
@@ -464,7 +475,15 @@ internal sealed class MuseTabletForm : Form
 
         if (MuseCanvasRenderer.ModeButtonRect(ClientSize.Width).Contains(up.X, up.Y))
         {
-            _renderer.UseEveFace = !_renderer.UseEveFace;
+            if (_renderer.UnoTable is not null)
+            {
+                _liveLink?.DeviceTools.CloseUnoGame();
+                _renderer.UnoTable = null;
+            }
+            else
+            {
+                _renderer.UseEveFace = !_renderer.UseEveFace;
+            }
             return;
         }
 
@@ -703,6 +722,10 @@ internal sealed class MuseTabletForm : Form
 
     private void OnPaintSurface(object? sender, SKPaintSurfaceEventArgs e)
     {
+        if (_renderer.UnoTable is not null && _liveLink is { DeviceTools.IsUnoTableVisible: false })
+        {
+            _renderer.UnoTable = null;
+        }
         double now = _clock.Elapsed.TotalSeconds;
         double dt = Math.Clamp(now - _prevSec, 0.001, 0.1);
         _prevSec = now;

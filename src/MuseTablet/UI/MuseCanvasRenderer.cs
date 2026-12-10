@@ -54,6 +54,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     public string StateDirectory { get; set; } = "";
     public MuseCallState CallState { get; set; } = MuseCallState.Idle;
     public double TargetRms { get; set; }
+    public UnoTableState? UnoTable { get; set; }
 
     public string CaptionText
     {
@@ -176,7 +177,21 @@ internal sealed class MuseCanvasRenderer : IDisposable
             return;
         }
 
-        if (UseEveFace)
+        if (UnoTable is { } unoTable)
+        {
+            UnoTablePainter.DrawTable(canvas, width, height, unoTable);
+            VoiceGlow unoGlow = CallState switch
+            {
+                MuseCallState.Listening => VoiceGlow.Listening,
+                MuseCallState.Working or MuseCallState.Connecting => VoiceGlow.Thinking,
+                _ => VoiceGlow.None,
+            };
+            if (unoGlow != VoiceGlow.None)
+            {
+                DrawFastBorderGlow(canvas, width, height, unoGlow, timeSec);
+            }
+        }
+        else if (UseEveFace)
         {
             DrawEveFace(canvas, width, height, now, timeSec, dtSec);
         }
@@ -557,7 +572,10 @@ internal sealed class MuseCanvasRenderer : IDisposable
 
         SKRect mode = ModeButtonRect(width);
         canvas.DrawRoundRect(mode, 14f, 14f, _chipBgPaint);
-        canvas.DrawText(UseEveFace ? "Visage EVE" : $"Avatar {MuseName}", mode.MidX, mode.MidY + 5f, SKTextAlign.Center, _smallFont, _whitePaint);
+        string modeLabel = UnoTable is not null
+            ? "Ranger Uno"
+            : (UseEveFace ? "Visage EVE" : $"Avatar {MuseName}");
+        canvas.DrawText(modeLabel, mode.MidX, mode.MidY + 5f, SKTextAlign.Center, _smallFont, _whitePaint);
     }
 
     private static List<string> WrapText(string text, SKFont font, float maxWidth, int maxLines)

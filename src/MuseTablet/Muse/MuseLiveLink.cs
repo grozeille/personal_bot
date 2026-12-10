@@ -28,6 +28,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
     private readonly MuseCredentialStore _store;
     private readonly MuseApiClient _api;
     private readonly MuseAvatarSync _avatarSync;
+    private readonly MuseDeviceTools _tools;
     private readonly string? _requestedVmId;
     private readonly string? _rawSideChatId;
     private readonly string _displayName;
@@ -52,6 +53,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
     public bool IsConnected => _isConnected;
     public bool IsRegistered => _isRegistered;
     public string? SideChatSessionId => _sideChatSessionId;
+    public MuseDeviceTools DeviceTools => _tools;
 
     public event Action<bool, bool, string>? ConnectionChanged;      // (connected, registered, statusText)
     public event Action<string, byte[]?>? AvatarSynced;              // (museName, imageBytes)
@@ -67,11 +69,13 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         MuseAvatarSync avatarSync,
         string? requestedVmId = null,
         string? sideChatSessionId = DefaultSideChatSessionId,
-        string displayName = "MuseTablet")
+        string displayName = "MuseTablet",
+        MuseDeviceTools? deviceTools = null)
     {
         _store = store;
         _api = api;
         _avatarSync = avatarSync;
+        _tools = deviceTools ?? new MuseDeviceTools();
         _requestedVmId = requestedVmId;
         _rawSideChatId = string.IsNullOrWhiteSpace(sideChatSessionId) ? null : sideChatSessionId.Trim();
         _sideChatSessionId = _rawSideChatId is null ? null : NormalizeSideChatUuid(_rawSideChatId, "default");
@@ -368,7 +372,22 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         {
             string command = TryGetString(root, "command") ?? "";
             Log($"link.invoke id={id} command={command}");
-            Dictionary<string, object?> result = ExecuteCommand(command, root);
+            Dictionary<string, object?> result;
+            try
+            {
+                using var invokeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                invokeCts.CancelAfter(TimeSpan.FromSeconds(15));
+                result = await ExecuteCommandAsync(command, root, invokeCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"link.invoke error command={command}: {ex.Message}");
+                result = new Dictionary<string, object?>
+                {
+                    ["ok"] = false,
+                    ["error"] = ex.Message,
+                };
+            }
             result["method"] = "link.result";
             result["id"] = id;
             byte[] encoded = EncodeLengthPrefixedJson(result);
@@ -376,7 +395,10 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         }
     }
 
-    internal Dictionary<string, object?> ExecuteCommand(string command, JsonElement invokeMsg)
+    internal Dictionary<string, object?> ExecuteCommand(string command, JsonElement invokeMsg) =>
+        ExecuteCommandAsync(command, invokeMsg, CancellationToken.None).GetAwaiter().GetResult();
+
+    internal async Task<Dictionary<string, object?>> ExecuteCommandAsync(string command, JsonElement invokeMsg, CancellationToken ct)
     {
         if (command == "device.guide")
         {
@@ -413,6 +435,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 ["ok"] = true,
                 ["payload"] = new Dictionary<string, object?> { ["emotion"] = emotion },
             };
+        }
+
+        JsonElement toolParams = invokeMsg.TryGetProperty("params", out JsonElement p) ? p : default;
+        if (await _tools.TryExecuteAsync(command, toolParams, ct).ConfigureAwait(false) is { } toolResult)
+        {
+            return toolResult;
         }
 
         return new Dictionary<string, object?>
@@ -619,6 +647,84 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                                 ["description"] = "Target expression name: neutral, happy, laugh, love, wink, thinking, shocked, mean, dizzy, tired, sleep, dead, busy.",
                             },
                         },
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 10000,
+                    },
+                    ["device.time"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Get the tablet's exact local date, day of week, time and timezone in French.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["device.location"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Get the tablet's approximate city/region/country via Windows location (never street address).",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 12000,
+                    },
+                    ["device.weather"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Get real-time local or city weather (Open-Meteo) with apparent temperature, rain/snow, and school clothing guide for mornings or tomorrow.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["city"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional city name (defaults to tablet location)." },
+                            ["day"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'today' (default) or 'tomorrow' / 'demain'." },
+                        },
+                        ["timeout_ms"] = 15000,
+                    },
+                    ["uno.new_game"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Start a new Uno Express game and display the Uno card table on the tablet screen (8 secret cards dealt to Patate).",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["players"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Total player count including Patate (>= 2). Omit if not stated yet." },
+                        },
+                        ["timeout_ms"] = 10000,
+                    },
+                    ["uno.set_players"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Set or update the total number of Uno players including Patate (e.g. 2 or 3).",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["players"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Total player count including Patate (>= 2)." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 10000,
+                    },
+                    ["uno.play_turn"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Play Patate's Uno turn and update the Uno cards displayed on screen. ALWAYS call this instead of inventing cards. Pass 'top' when the user announces the card on the pile (e.g. '6 bleu', '+1 rouge', 'joker bleu', '+2 vert'), or omit 'top' when Patate starts or the player drew/passed.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["top"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "French card on top of the pile (e.g. '0 bleu', '6 vert', '+1 rouge', 'passe ton tour jaune', 'inverser bleu', 'joker', '+2')." },
+                            ["color"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Chosen color if top is a wild/joker ('rouge', 'jaune', 'vert', 'bleu')." },
+                            ["stack"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Accumulated +1/+2 draw penalty count if stacked (default 0)." },
+                            ["players"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Optional updated player count (>= 2)." },
+                        },
+                        ["timeout_ms"] = 10000,
+                    },
+                    ["uno.undo_turn"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Undo Patate's last Uno move and restore the cards on screen (and optionally replay corrected turn if retry=true).",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["players"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Optional corrected player count (>= 2)." },
+                            ["retry"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "True to immediately replay the corrected turn after undoing." },
+                            ["top"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional corrected top card for retry." },
+                            ["color"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional corrected wild color for retry." },
+                        },
+                        ["timeout_ms"] = 10000,
+                    },
+                    ["uno.end_game"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "End the current Uno game, hide the cards on the tablet screen, and return to the animated EVE face.",
+                        ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 10000,
                     },

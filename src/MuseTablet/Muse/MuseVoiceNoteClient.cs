@@ -17,8 +17,8 @@ internal sealed record MuseVoiceNoteReply(string MessageId, string Text, byte[]?
 internal sealed class MuseVoiceNoteClient
 {
     public const int MaxVoiceBytes = 2 * 1024 * 1024;
-    public const float DefaultPitchFactor = 1.15f; // ~+2,4 demi-tons en WSOLA temporel (voix Patate plus aiguë et naturelle)
-    public const float DefaultRobotMix = 0.45f;    // Timbre petit robot (ring-mod 85 Hz + résonateur métallique 5,2 ms en parallèle, 0..1)
+    public const float DefaultPitchFactor = 1.28f; // ~+4,3 demi-tons en WSOLA temporel pur (pitch du WAV 07, naturel sans effet robot)
+    public const float DefaultRobotMix = 0.0f;     // Effet robot désactivé par défaut (ajustable via --robot 0..1)
     private static readonly string[] TerminalStatuses = { "completed", "failed", "errored", "cancelled", "canceled" };
 
     /// <summary>Facteur de transposition de hauteur (1.0 = normal, 1.15 = plus aigu naturel type Patate, plage 0.5..2.0).</summary>

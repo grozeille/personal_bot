@@ -1,0 +1,413 @@
+using System.Globalization;
+using System.Text.Json;
+using TabletApp.AI;
+using TabletApp.UI;
+using TabletApp.Uno;
+
+namespace MuseTablet.Muse;
+
+/// <summary>
+/// Exécuteur des outils locaux exposés par MuseTablet à Meta Muse (via link.register / commands_v2) :
+/// - Heure locale, localisation WinRT et météo Open-Meteo + guide d'habillement (LocalContextTools)
+/// - Jeu de Uno Express complet avec affichage des cartes plein écran sur la tablette (UnoEngine + UnoTable).
+/// </summary>
+internal sealed class MuseDeviceTools
+{
+    private readonly IDeviceLocationService _location;
+    private readonly IWeatherService _weather;
+    private readonly UnoGame _uno = new();
+    private readonly UnoSessionTracker _unoSession = new();
+    private readonly Random _rng;
+    private readonly Func<DateTime> _now;
+    private readonly object _unoLock = new();
+
+    public event Action<UnoTableState?>? UnoTableChanged;
+    public event Action<string>? EmotionSuggested;
+
+    public MuseDeviceTools(
+        IDeviceLocationService? location = null,
+        IWeatherService? weather = null,
+        Random? rng = null,
+        Func<DateTime>? now = null)
+    {
+        _location = location ?? new DeviceLocationService();
+        _weather = weather ?? new WeatherService(_location);
+        _rng = rng ?? new Random();
+        _now = now ?? (() => DateTime.Now);
+    }
+
+    public bool IsUnoTableVisible
+    {
+        get
+        {
+            lock (_unoLock)
+            {
+                return _unoSession.ShouldKeepTableVisible(_uno, _now());
+            }
+        }
+    }
+
+    public UnoTableState? CurrentUnoTable
+    {
+        get
+        {
+            lock (_unoLock)
+            {
+                return _unoSession.ShouldKeepTableVisible(_uno, _now()) ? _unoSession.LastTable : null;
+            }
+        }
+    }
+
+    public string? BuildUnoResumeHint()
+    {
+        lock (_unoLock)
+        {
+            return _unoSession.BuildResumeContext(_uno, _now());
+        }
+    }
+
+    public void CloseUnoGame()
+    {
+        lock (_unoLock)
+        {
+            _uno.Reset();
+            _unoSession.Clear();
+        }
+        UnoTableChanged?.Invoke(null);
+    }
+
+    public async Task<Dictionary<string, object?>?> TryExecuteAsync(
+        string command,
+        JsonElement paramsEl,
+        CancellationToken ct)
+    {
+        switch (command)
+        {
+            case "device.time":
+                return Ok(new Dictionary<string, object?>
+                {
+                    ["datetime"] = LocalDateTimeTool.FormatNow(),
+                });
+
+            case "device.location":
+            {
+                DeviceLocation? loc = await _location.GetLocationAsync(ct).ConfigureAwait(false);
+                return Ok(new Dictionary<string, object?>
+                {
+                    ["location"] = loc?.FormatSummary() ?? "Je n'arrive pas à déterminer la localisation actuelle.",
+                });
+            }
+
+            case "device.weather":
+            {
+                string? city = ReadString(paramsEl, "city");
+                string? day = ReadString(paramsEl, "day");
+                string summary = await _weather.GetWeatherSummaryAsync(city, ct, day).ConfigureAwait(false);
+                return Ok(new Dictionary<string, object?>
+                {
+                    ["weather"] = summary,
+                });
+            }
+
+            case "uno.new_game":
+                return HandleUnoNewGame(paramsEl);
+
+            case "uno.set_players":
+                return HandleUnoSetPlayers(paramsEl);
+
+            case "uno.play_turn":
+                return HandleUnoPlayTurn(paramsEl);
+
+            case "uno.undo_turn":
+                return HandleUnoUndoTurn(paramsEl);
+
+            case "uno.end_game":
+                CloseUnoGame();
+                return Ok(new Dictionary<string, object?>
+                {
+                    ["message"] = "Les cartes de Uno sont rangées et ton visage EVE est de nouveau affiché.",
+                });
+
+            default:
+                return null;
+        }
+    }
+
+    private Dictionary<string, object?> HandleUnoNewGame(JsonElement paramsEl)
+    {
+        int? players = ReadInt(paramsEl, "players");
+        int? validPlayers = players is >= 2 ? players : null;
+
+        UnoTableState table;
+        int playerCount;
+        int handCount;
+        lock (_unoLock)
+        {
+            DateTime ts = _now();
+            IReadOnlyList<UnoCard> hand = _uno.NewGame(_rng, validPlayers);
+            table = _unoSession.RecordNewGame(hand.Count, ts);
+            playerCount = _uno.PlayerCount;
+            handCount = hand.Count;
+        }
+
+        UnoTableChanged?.Invoke(table);
+
+        string message = validPlayers is { } p
+            ? $"Super, c'est parti pour un Uno à {p} joueurs ! J'ai mes {handCount} cartes secrètes affichées à l'écran. Qui commence ?"
+            : $"Super, c'est parti pour le Uno ! J'ai mes {handCount} cartes secrètes affichées à l'écran. On est combien de joueurs avec moi, et qui commence ?";
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = message,
+            ["players"] = playerCount,
+            ["hand_count"] = handCount,
+        });
+    }
+
+    private Dictionary<string, object?> HandleUnoSetPlayers(JsonElement paramsEl)
+    {
+        int? players = ReadInt(paramsEl, "players");
+        if (players is null or < 2)
+        {
+            return Ok(new Dictionary<string, object?>
+            {
+                ["message"] = "Dis-moi combien de joueurs on est en me comptant, par exemple 2 ou 3 !",
+            });
+        }
+
+        int finalCount;
+        bool hasTop;
+        lock (_unoLock)
+        {
+            _uno.SetPlayerCount(players.Value);
+            finalCount = _uno.PlayerCount;
+            hasTop = _unoSession.EffectiveTop is not null;
+        }
+
+        string msg = hasTop
+            ? $"Compris, on joue à {finalCount} joueurs !"
+            : $"Compris, on joue à {finalCount} joueurs ! Qui commence ?";
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = msg,
+            ["players"] = finalCount,
+        });
+    }
+
+    private Dictionary<string, object?> HandleUnoPlayTurn(JsonElement paramsEl)
+    {
+        string? topText = ReadString(paramsEl, "top");
+        string? colorText = ReadString(paramsEl, "color");
+        int stack = ReadInt(paramsEl, "stack") ?? 0;
+        int? players = ReadInt(paramsEl, "players");
+
+        UnoCard? top = null;
+        UnoColor? color = null;
+        if (!string.IsNullOrWhiteSpace(topText))
+        {
+            if (!UnoCard.TryParseTopWithColor(topText, out UnoCard parsed, out UnoColor? implicitColor))
+            {
+                return Ok(new Dictionary<string, object?>
+                {
+                    ["message"] = $"Pardon, je n'ai pas bien compris quelle carte est sur la pile (« {topText} »). Tu peux me la redire ?",
+                    ["needs_input"] = true,
+                });
+            }
+            top = parsed;
+            color = implicitColor;
+        }
+        if (!string.IsNullOrWhiteSpace(colorText)
+            && UnoCard.TryParseColor(colorText, out UnoColor parsedColor)
+            && parsedColor != UnoColor.Wild)
+        {
+            color = parsedColor;
+        }
+
+        UnoAutoTurnResult turn;
+        UnoTableState table;
+        int playerCount;
+        lock (_unoLock)
+        {
+            DateTime ts = _now();
+            if (!_uno.Started)
+            {
+                IReadOnlyList<UnoCard> hand = _uno.NewGame(_rng, players is >= 2 ? players : null);
+                _unoSession.RecordNewGame(hand.Count, ts);
+            }
+            else if (players is >= 2)
+            {
+                _uno.SetPlayerCount(players.Value);
+            }
+
+            if (top is null && _unoSession.EffectiveTop is not null)
+            {
+                top = _unoSession.EffectiveTop;
+                color ??= _unoSession.EffectiveColor;
+            }
+
+            turn = _uno.PlayAutoTurn(top, color, stack, _rng);
+            table = _unoSession.RecordAutoTurn(turn, ts);
+            playerCount = _uno.PlayerCount;
+        }
+
+        UnoTableChanged?.Invoke(table);
+        if (!turn.NeedsInput && turn.Won)
+        {
+            EmotionSuggested?.Invoke("happy");
+        }
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = turn.SpokenLine,
+            ["hand_count"] = turn.HandCount,
+            ["players"] = playerCount,
+            ["won"] = turn.Won,
+            ["needs_input"] = turn.NeedsInput,
+        });
+    }
+
+    private Dictionary<string, object?> HandleUnoUndoTurn(JsonElement paramsEl)
+    {
+        int? players = ReadInt(paramsEl, "players");
+        bool retry = ReadBool(paramsEl, "retry") ?? false;
+        string? topText = ReadString(paramsEl, "top");
+        string? colorText = ReadString(paramsEl, "color");
+
+        UnoTableState? tableToPublish = null;
+        string message;
+        int handCount;
+        int playerCount;
+        bool won = false;
+
+        lock (_unoLock)
+        {
+            DateTime ts = _now();
+            if (players is >= 2)
+            {
+                _uno.SetPlayerCount(players.Value);
+            }
+
+            UnoTurnSnapshot? snap = _uno.UndoLastTurn();
+            if (snap is null)
+            {
+                playerCount = _uno.PlayerCount;
+                handCount = _uno.Hand.Count;
+                message = players is >= 2
+                    ? $"Compris, je note qu'on est {playerCount} joueurs ! Par contre je n'ai pas de coup précédent à annuler."
+                    : "Je n'ai pas de dernier coup à annuler.";
+                return Ok(new Dictionary<string, object?>
+                {
+                    ["message"] = message,
+                    ["players"] = playerCount,
+                    ["hand_count"] = handCount,
+                });
+            }
+
+            tableToPublish = _unoSession.RestorePreviousTurn(_uno.Hand.Count, ts);
+            playerCount = _uno.PlayerCount;
+            handCount = _uno.Hand.Count;
+
+            if (retry)
+            {
+                UnoCard? top = snap.InputTop;
+                UnoColor? color = snap.InputColor;
+                int stack = snap.InputStack;
+
+                if (!string.IsNullOrWhiteSpace(topText))
+                {
+                    if (!UnoCard.TryParseTopWithColor(topText, out UnoCard parsed, out UnoColor? implicitColor))
+                    {
+                        UnoTableChanged?.Invoke(tableToPublish);
+                        return Ok(new Dictionary<string, object?>
+                        {
+                            ["message"] = "J'ai annulé mon dernier coup, mais je n'ai pas compris la carte sur la pile. Tu peux me la redire ?",
+                            ["players"] = playerCount,
+                            ["hand_count"] = handCount,
+                            ["needs_input"] = true,
+                        });
+                    }
+                    top = parsed;
+                    color = implicitColor;
+                    stack = 0;
+                }
+                if (!string.IsNullOrWhiteSpace(colorText)
+                    && UnoCard.TryParseColor(colorText, out UnoColor parsedColor)
+                    && parsedColor != UnoColor.Wild)
+                {
+                    color = parsedColor;
+                }
+
+                UnoAutoTurnResult turn = _uno.PlayAutoTurn(top, color, stack, _rng);
+                tableToPublish = _unoSession.RecordAutoTurn(turn, ts);
+                handCount = turn.HandCount;
+                won = turn.Won;
+                message = $"Oups pardon, je corrige ! {turn.SpokenLine}";
+            }
+            else
+            {
+                message = $"Oups pardon, j'ai annulé mon dernier coup et repris mes cartes ! Il me reste {handCount} cartes. On fait quoi ?";
+            }
+        }
+
+        UnoTableChanged?.Invoke(tableToPublish);
+        if (won)
+        {
+            EmotionSuggested?.Invoke("happy");
+        }
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = message,
+            ["players"] = playerCount,
+            ["hand_count"] = handCount,
+            ["won"] = won,
+        });
+    }
+
+    private static Dictionary<string, object?> Ok(Dictionary<string, object?> payload) => new()
+    {
+        ["ok"] = true,
+        ["payload"] = payload,
+    };
+
+    private static string? ReadString(JsonElement obj, string name)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement el))
+        {
+            return null;
+        }
+        return el.ValueKind == JsonValueKind.String ? el.GetString()?.Trim() : null;
+    }
+
+    private static int? ReadInt(JsonElement obj, string name)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement el))
+        {
+            return null;
+        }
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out double d) && double.IsFinite(d))
+        {
+            return (int)Math.Round(d);
+        }
+        if (el.ValueKind == JsonValueKind.String
+            && double.TryParse(el.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double ds)
+            && double.IsFinite(ds))
+        {
+            return (int)Math.Round(ds);
+        }
+        return null;
+    }
+
+    private static bool? ReadBool(JsonElement obj, string name)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement el))
+        {
+            return null;
+        }
+        if (el.ValueKind == JsonValueKind.True) return true;
+        if (el.ValueKind == JsonValueKind.False) return false;
+        if (el.ValueKind == JsonValueKind.String && bool.TryParse(el.GetString(), out bool b)) return b;
+        return null;
+    }
+}
