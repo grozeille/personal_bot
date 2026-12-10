@@ -940,6 +940,67 @@ public sealed class MuseProtocolAndClientTests
             renderer.Draw(surf.Canvas, 800, 500, 16.0, 0.016);
             Assert.False(renderer.HasOverlayImage);
         }
+
+        // Verify Muse VM URL / sandbox:// / /media/raw/ normalization to /fs/raw/...
+        Assert.Equal("/fs/raw/workspace/user/files/nezuko.png",
+            MuseLiveLink.TryNormalizeMuseFsRawPath("workspace/user/files/nezuko.png"));
+        Assert.Equal("/fs/raw/workspace/user/files/nezuko.png",
+            MuseLiveLink.TryNormalizeMuseFsRawPath("sandbox://workspace/user/files/nezuko.png"));
+        Assert.Equal("/fs/raw/workspace/user/files/nezuko.png",
+            MuseLiveLink.TryNormalizeMuseFsRawPath("https://74e34254-db15-4793-a0ec-536bc28cbbea.metaaivm.com/media/raw/workspace/user/files/nezuko.png"));
+
+        // Verify real Muse delta.presentation image event triggers ImageRequested automatically
+        string tmpDir = Path.Combine(Path.GetTempPath(), "musetablet-pres-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new MuseCredentialStore(tmpDir);
+            using var api = new MuseApiClient();
+            string? fetchedUrl = null;
+            var presTools = new MuseDeviceTools(imageFetcher: (u, _) =>
+            {
+                fetchedUrl = u;
+                return Task.FromResult<byte[]?>(pngBytes);
+            });
+            var gotImg = new TaskCompletionSource<MuseImageDisplayRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+            presTools.ImageRequested += req => gotImg.TrySetResult(req);
+
+            string sideUuid = MuseLiveLink.NormalizeSideChatUuid("muse-tablet", "gadget-540d1e");
+            var link = new MuseLiveLink(store, api, new MuseAvatarSync(store), sideChatSessionId: sideUuid, deviceTools: presTools);
+            var buffers = new System.Collections.Concurrent.ConcurrentDictionary<string, StringBuilder>();
+
+            string presEvent = $$"""
+                {
+                  "type": "event",
+                  "event": "delta.presentation",
+                  "payload": {
+                    "session_id": "{{sideUuid}}",
+                    "message_id": "pres-nezuko-1",
+                    "kind": "image",
+                    "display_text": "Nezuko Kamado",
+                    "image_path": "workspace/user/files/nezuko.png",
+                    "data": {
+                      "images": [
+                        {
+                          "label": "Nezuko Kamado",
+                          "path": "sandbox://workspace/user/files/nezuko.png",
+                          "variants": { "original": "https://74e34254-db15-4793-a0ec-536bc28cbbea.metaaivm.com/media/raw/workspace/user/files/nezuko.png" }
+                        }
+                      ]
+                    }
+                  }
+                }
+                """;
+            link.ProcessChatEventLine(presEvent, buffers);
+
+            MuseImageDisplayRequest delivered = await gotImg.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal("workspace/user/files/nezuko.png", fetchedUrl);
+            Assert.Equal("Nezuko Kamado", delivered.Caption);
+            Assert.Equal(pngBytes, delivered.ImageBytes);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        }
     }
 
     private sealed class StubLocationService(TabletApp.AI.DeviceLocation loc) : TabletApp.AI.IDeviceLocationService

@@ -224,6 +224,43 @@ internal sealed class MuseLiveLink : IAsyncDisposable
 
     private static readonly HttpClient PublicImageHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
 
+    internal static string? TryNormalizeMuseFsRawPath(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string s = raw.Trim();
+
+        if (s.StartsWith("sandbox://", StringComparison.OrdinalIgnoreCase))
+        {
+            return "/fs/raw/" + s["sandbox://".Length..].TrimStart('/');
+        }
+        if (s.StartsWith("/fs/raw/", StringComparison.OrdinalIgnoreCase))
+        {
+            return s;
+        }
+        if (s.StartsWith("/media/raw/", StringComparison.OrdinalIgnoreCase))
+        {
+            return "/fs/raw/" + s["/media/raw/".Length..].TrimStart('/');
+        }
+        if (Uri.TryCreate(s, UriKind.Absolute, out Uri? uri)
+            && uri.Host.EndsWith(".metaaivm.com", StringComparison.OrdinalIgnoreCase))
+        {
+            string p = uri.AbsolutePath;
+            if (p.StartsWith("/media/raw/", StringComparison.OrdinalIgnoreCase))
+            {
+                return "/fs/raw/" + p["/media/raw/".Length..].TrimStart('/');
+            }
+            if (p.StartsWith("/fs/raw/", StringComparison.OrdinalIgnoreCase))
+            {
+                return p;
+            }
+        }
+        if (s.StartsWith("workspace/", StringComparison.OrdinalIgnoreCase))
+        {
+            return "/fs/raw/" + s;
+        }
+        return null;
+    }
+
     internal async Task<byte[]?> FetchImageFromUrlOrNoiseAsync(string urlOrPath, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(urlOrPath)) return null;
@@ -234,7 +271,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             return MuseDeviceTools.TryDecodeBase64Image(trimmed);
         }
 
-        if (trimmed.StartsWith('/'))
+        // Réécriture automatique des chemins/URLs VM Muse (sandbox://, /media/raw/, *.metaaivm.com/media/raw/) -> /fs/raw/... via Noise
+        string? noisePath = TryNormalizeMuseFsRawPath(trimmed) ?? (trimmed.StartsWith('/') ? trimmed : null);
+        if (noisePath is not null)
         {
             MuseNoiseSession? session = _session;
             if (session is null || !session.IsOpen) return null;
@@ -242,14 +281,16 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             {
                 try
                 {
-                    MuseHttpReply reply = await session.RequestAsync("GET", trimmed, body: null, service: svc, ct: ct).ConfigureAwait(false);
+                    MuseHttpReply reply = await session.RequestAsync("GET", noisePath, body: null, service: svc, ct: ct).ConfigureAwait(false);
+                    Log($"FetchImage Noise {svc} {noisePath} -> HTTP {reply.Status} ({reply.Body.Length} bytes)");
                     if (reply.IsSuccess && reply.Body.Length > 0)
                     {
                         return reply.Body;
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
+                    Log($"FetchImage Noise err {noisePath}: {ex.Message}");
                 }
             }
             return null;
@@ -642,6 +683,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 return;
             }
 
+            if (evName == "delta.presentation")
+            {
+                HandlePresentationEvent(payload);
+                return;
+            }
+
             if (evName is not ("delta.message_start" or "delta.text_append" or "delta.message_done" or "message.assistant"))
             {
                 return;
@@ -687,6 +734,62 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         }
         catch (JsonException)
         {
+        }
+    }
+
+    private void HandlePresentationEvent(JsonElement payload)
+    {
+        string? kind = TryGetString(payload, "kind");
+        string? presId = TryGetString(payload, "message_id") ?? TryGetString(payload, "id");
+        if (!string.IsNullOrWhiteSpace(presId) && !TryMarkCompleted("pres:" + presId))
+        {
+            return;
+        }
+
+        if (string.Equals(kind, "image", StringComparison.OrdinalIgnoreCase))
+        {
+            string? imgPath = TryGetString(payload, "image_path");
+            string? caption = TryGetString(payload, "display_text");
+
+            if (payload.TryGetProperty("data", out JsonElement dataEl) && dataEl.ValueKind == JsonValueKind.Object
+                && dataEl.TryGetProperty("images", out JsonElement imgsEl) && imgsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement img in imgsEl.EnumerateArray())
+                {
+                    if (img.ValueKind != JsonValueKind.Object) continue;
+                    imgPath ??= TryGetString(img, "path");
+                    if (imgPath is null && img.TryGetProperty("variants", out JsonElement vars) && vars.ValueKind == JsonValueKind.Object)
+                    {
+                        imgPath = TryGetString(vars, "original");
+                    }
+                    caption ??= TryGetString(img, "label");
+                    if (!string.IsNullOrWhiteSpace(imgPath)) break;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(imgPath))
+            {
+                string capturedPath = imgPath;
+                string? capturedCaption = caption;
+                Log($"delta.presentation image detected: path={capturedPath} caption={capturedCaption}");
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(new
+                        {
+                            url = capturedPath,
+                            caption = capturedCaption,
+                            duration_seconds = 14.0,
+                        }));
+                        await _tools.TryExecuteAsync("ui.show_image", doc.RootElement, _cts.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"delta.presentation image error: {ex.Message}");
+                    }
+                }, _cts.Token);
+            }
         }
     }
 
