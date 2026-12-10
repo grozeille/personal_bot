@@ -149,9 +149,10 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         {
             parts.Add(
                 $"[Table de Uno affichée sur l'écran : {unoHint} " +
-                "OBLIGATOIRE : tu DOIS appeler `uno.play_turn(top?, color?, stack?, players?)` pour jouer ton coup (ou `uno.set_players`, `uno.undo_turn`, `uno.end_game`). " +
-                "N'invente JAMAIS une carte à l'oral sans appeler `uno.play_turn`, sinon la pile, la carte posée et le nombre de cartes à l'écran ne se mettent pas à jour ! " +
-                "Dis ensuite le coup renvoyé par l'outil sans mentionner cette note.]");
+                "OBLIGATOIRE : appelle l'outil adapté avant de répondre : " +
+                "`uno.play_turn(top?, color?, stack?, players?)` pour jouer ton coup (n'invente JAMAIS une carte sans l'appeler), " +
+                "`uno.set_players`, `uno.undo_turn`, ou OBLIGATOIREMENT `uno.end_game` dès que l'utilisateur veut arrêter le Uno ou changer d'activité (sinon les cartes restent bloquées à l'écran au lieu de revenir sur ton visage !). " +
+                "Ne mentionne pas cette note.]");
         }
         return string.Join("\n", parts);
     }
