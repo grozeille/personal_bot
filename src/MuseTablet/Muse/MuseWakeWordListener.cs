@@ -27,12 +27,14 @@ internal sealed class MuseWakeWordListener : IDisposable
     private Task? _worker;
     private DateTime _lastTriggerUtc = DateTime.MinValue;
     private volatile bool _paused;
+    private int _retryLoopActive;
     private bool _disposed;
 
     public string ModelName => _engine.ModelName;
     public bool IsListening => !_paused && _waveIn is not null;
 
     public event Action<float>? WakeDetected;
+    public event Action<string>? LogMessage;
 
     public MuseWakeWordListener(OpenWakeWordEngine engine)
     {
@@ -49,6 +51,73 @@ internal sealed class MuseWakeWordListener : IDisposable
         Resume();
     }
 
+    private void ScheduleRetryLoop()
+    {
+        if (_paused || _disposed || Interlocked.CompareExchange(ref _retryLoopActive, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                for (int i = 0; i < 15 && !_cts.IsCancellationRequested && !_disposed; i++)
+                {
+                    await Task.Delay(2000, _cts.Token).ConfigureAwait(false);
+                    if (_paused || _disposed || _waveIn is not null) return;
+                    if (TryOpenMicOnce(logOnError: i == 14))
+                    {
+                        LogMessage?.Invoke($"WakeWord mic recovered on retry #{i + 1} (listening=True).");
+                        return;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _retryLoopActive, 0);
+            }
+        });
+    }
+
+    private bool TryOpenMicOnce(bool logOnError)
+    {
+        lock (_micLock)
+        {
+            if (_waveIn is not null) return true;
+            if (_paused || _disposed) return false;
+            try
+            {
+                var mic = new WaveInEvent
+                {
+                    DeviceNumber = 0,
+                    WaveFormat = new WaveFormat(OpenWakeWordEngine.SampleRate, 16, 1),
+                    BufferMilliseconds = 80, // exactement 1280 échantillons par callback
+                };
+                mic.DataAvailable += (_, e) =>
+                {
+                    if (_paused || e.BytesRecorded <= 0) return;
+                    byte[] copy = new byte[e.BytesRecorded];
+                    Buffer.BlockCopy(e.Buffer, 0, copy, 0, e.BytesRecorded);
+                    _chunks.Writer.TryWrite(copy);
+                };
+                mic.RecordingStopped += (_, _) => _stoppedEvent.Set();
+                _stoppedEvent.Reset();
+                _waveIn = mic;
+                mic.StartRecording();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (logOnError)
+                {
+                    LogMessage?.Invoke($"WakeWord mic open failed: {ex.GetType().Name}: {ex.Message}");
+                }
+                StopMicLocked();
+                return false;
+            }
+        }
+    }
+
     public void Pause()
     {
         _paused = true;
@@ -62,43 +131,19 @@ internal sealed class MuseWakeWordListener : IDisposable
     {
         if (_disposed) return;
         _paused = false;
-        lock (_micLock)
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            if (_waveIn is not null) return;
-            for (int attempt = 0; attempt < 3; attempt++)
+            if (_paused || _disposed) return;
+            if (TryOpenMicOnce(logOnError: attempt == 2))
             {
-                if (_paused || _disposed) return;
-                try
-                {
-                    var mic = new WaveInEvent
-                    {
-                        DeviceNumber = 0,
-                        WaveFormat = new WaveFormat(OpenWakeWordEngine.SampleRate, 16, 1),
-                        BufferMilliseconds = 80, // exactement 1280 échantillons par callback
-                    };
-                    mic.DataAvailable += (_, e) =>
-                    {
-                        if (_paused || e.BytesRecorded <= 0) return;
-                        byte[] copy = new byte[e.BytesRecorded];
-                        Buffer.BlockCopy(e.Buffer, 0, copy, 0, e.BytesRecorded);
-                        _chunks.Writer.TryWrite(copy);
-                    };
-                    mic.RecordingStopped += (_, _) => _stoppedEvent.Set();
-                    _stoppedEvent.Reset();
-                    _waveIn = mic;
-                    mic.StartRecording();
-                    return;
-                }
-                catch
-                {
-                    StopMicLocked();
-                    if (attempt < 2)
-                    {
-                        Thread.Sleep(150);
-                    }
-                }
+                return;
+            }
+            if (attempt < 2)
+            {
+                Thread.Sleep(200);
             }
         }
+        ScheduleRetryLoop();
     }
 
     private void StopMicLocked()

@@ -206,6 +206,7 @@ internal sealed class MuseTabletForm : Form
         {
             var engine = OpenWakeWordEngine.CreateDefault(_store.StateDirectory, threshold: _wakeThreshold, patience: 2);
             var listener = new MuseWakeWordListener(engine);
+            listener.LogMessage += AppendLog;
             listener.WakeDetected += score => Ui(() =>
             {
                 if (_faceDown || _recording || _speaking)
