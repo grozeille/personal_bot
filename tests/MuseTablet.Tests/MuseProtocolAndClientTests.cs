@@ -839,6 +839,56 @@ public sealed class MuseProtocolAndClientTests
         Assert.Null(tables[^1]);
     }
 
+    [Fact]
+    public async Task MuseDeviceTools_WebAppCommands_ShowSaveListOpenClose_And_SanitizeSlugs()
+    {
+        string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r2", "gadget-test", "Patate"));
+        foreach (string cmd in new[] { "ui.show_html", "ui.save_app", "ui.open_app", "ui.list_apps", "ui.close" })
+        {
+            Assert.Contains($"\"{cmd}\"", regJson);
+        }
+
+        Assert.Equal("memory-pokemon", MuseDeviceTools.SanitizeAppSlug("  Mémory Pokémon!! / .. "));
+        Assert.Contains("<!doctype html>", MuseTablet.UI.MuseWebAppOverlay.WrapIfFragment("<h1>Coucou</h1>"));
+
+        string appsDir = Path.Combine(Path.GetTempPath(), "musetablet-apps-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var tools = new MuseDeviceTools(appsDirectory: appsDir);
+            MuseTablet.UI.MuseWebAppRequest? lastReq = null;
+            int closeCount = 0;
+            tools.WebAppRequested += r => lastReq = r;
+            tools.WebAppCloseRequested += () => closeCount++;
+
+            using JsonDocument showParams = JsonDocument.Parse("""{"title":"Piano Rigolo","html":"<h1>Piano</h1>","save_as":"Piano Rigolo !"}""");
+            var showRes = await tools.TryExecuteAsync("ui.show_html", showParams.RootElement, CancellationToken.None);
+            Assert.Equal(true, showRes!["ok"]);
+            Assert.NotNull(lastReq);
+            Assert.Equal("Piano Rigolo", lastReq!.Title);
+
+            using JsonDocument emptyDoc = JsonDocument.Parse("{}");
+            var listRes = await tools.TryExecuteAsync("ui.list_apps", emptyDoc.RootElement, CancellationToken.None);
+            var listPayload = Assert.IsType<Dictionary<string, object?>>(listRes!["payload"]);
+            var apps = Assert.IsType<List<string>>(listPayload["apps"]);
+            Assert.Contains("piano-rigolo", apps);
+
+            lastReq = null;
+            using JsonDocument openParams = JsonDocument.Parse("""{"name":"piano-rigolo"}""");
+            var openRes = await tools.TryExecuteAsync("ui.open_app", openParams.RootElement, CancellationToken.None);
+            Assert.Equal(true, openRes!["ok"]);
+            Assert.NotNull(lastReq);
+            Assert.Equal("<h1>Piano</h1>", lastReq!.Html);
+
+            var closeRes = await tools.TryExecuteAsync("ui.close", emptyDoc.RootElement, CancellationToken.None);
+            Assert.Equal(true, closeRes!["ok"]);
+            Assert.Equal(1, closeCount);
+        }
+        finally
+        {
+            if (Directory.Exists(appsDir)) Directory.Delete(appsDir, recursive: true);
+        }
+    }
+
     private sealed class StubLocationService(TabletApp.AI.DeviceLocation loc) : TabletApp.AI.IDeviceLocationService
     {
         public Task<TabletApp.AI.DeviceLocation?> GetLocationAsync(CancellationToken ct) => Task.FromResult<TabletApp.AI.DeviceLocation?>(loc);

@@ -90,6 +90,9 @@ internal sealed class MuseCredentialStore
         3. À ton tour : appelle AUSSITÔT `uno.play_turn(top?, color?, stack?, players?)` avec la carte posée (ex. `0 bleu`, `+1 rouge`, `joker bleu`), ou sans `top` si tu commences / si le joueur a pioché ou passé.
         4. Erreur / annuler : appelle OBLIGATOIREMENT `uno.undo_turn(players?, retry=true/false, top?, color?)`.
         5. Arrêter le Uno / ranger les cartes : appelle AUSSITÔT `uno.end_game` pour réafficher ton visage EVE.
+
+        ## Mini-apps Web interactives (`ui.*` — écran tactile 8")
+        Si on te demande de créer un jeu/appli/outil visuel (memory, piano, aquarium, dessin, minuteur, quiz…), génère une page HTML/CSS/JS **100 % autonome hors-ligne** (aucun CDN/URL externe, gros boutons tactiles) et appelle `ui.show_html(html, title, save_as?)`. La page peut appeler `window.patate.send(texte)` pour te parler. Utilise `ui.list_apps` / `ui.open_app(name)` pour rouvrir une appli sauvée et `ui.close` pour revenir au visage.
         """;
 
     public string StateDirectory { get; }

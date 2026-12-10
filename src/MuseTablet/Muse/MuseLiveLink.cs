@@ -75,7 +75,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         _store = store;
         _api = api;
         _avatarSync = avatarSync;
-        _tools = deviceTools ?? new MuseDeviceTools();
+        _tools = deviceTools ?? new MuseDeviceTools(appsDirectory: Path.Combine(store.StateDirectory, "apps"));
         _requestedVmId = requestedVmId;
         _rawSideChatId = string.IsNullOrWhiteSpace(sideChatSessionId) ? null : sideChatSessionId.Trim();
         _sideChatSessionId = _rawSideChatId is null ? null : NormalizeSideChatUuid(_rawSideChatId, "default");
@@ -218,6 +218,48 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             return null;
         }
         return null;
+    }
+
+    /// <summary>Envoie un court message texte (ex. depuis une mini-app Web via window.patate.send) avec réponse vocale.</summary>
+    public async Task SendTextMessageAsync(string text, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        MuseNoiseSession? session = _session;
+        if (session is null || !session.IsOpen)
+        {
+            throw new IOException("Pas encore connecté à Muse.");
+        }
+
+        string deviceId = !string.IsNullOrEmpty(_deviceId) ? _deviceId : _store.ResolveDeviceId();
+        var payload = new Dictionary<string, object?>
+        {
+            ["message"] = $"[Mini-app écran] {text.Trim()}",
+            ["device_id"] = deviceId,
+            ["output_modality"] = "voice",
+            ["device"] = "mcu-wearable",
+        };
+        if (!string.IsNullOrWhiteSpace(_sideChatSessionId))
+        {
+            payload["session_id"] = _sideChatSessionId;
+        }
+
+        MuseHttpReply ack = await session.RequestAsync(
+            "POST",
+            "/chat/stream",
+            JsonSerializer.SerializeToUtf8Bytes(payload),
+            MuseServiceType.ServiceDaemon,
+            new[] { new MuseHeader("Content-Type", "application/json") },
+            ct).ConfigureAwait(false);
+
+        if (!ack.IsSuccess)
+        {
+            throw new IOException($"Muse /chat/stream texte refusé (HTTP {ack.Status}).");
+        }
+        if (_sideChatMissing)
+        {
+            _sideChatMissing = false;
+            try { _subscribeWake.Release(); } catch (SemaphoreFullException) { }
+        }
     }
 
     private async Task RunForeverAsync(CancellationToken ct)
@@ -727,6 +769,58 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 10000,
+                    },
+                    ["ui.show_html"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Render a self-contained offline interactive HTML/CSS/JS mini-app full-screen on the 8-inch touchscreen (games, memory, piano, timer, aquarium, drawing pad, quizzes). No external CDN/URLs (sandboxed offline). The page can call window.patate.send(text) to talk back to Patate or window.patate.close() to exit.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["html"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Complete self-contained HTML/CSS/JS document (no external CDN links; big touch-friendly buttons for a 7-year-old)." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short French title displayed in the top bar." },
+                            ["save_as"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional short name to also save this mini-app on the tablet for later reuse." },
+                        },
+                        ["timeout_ms"] = 10000,
+                    },
+                    ["ui.save_app"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Save a self-contained HTML mini-app on the tablet under a short name so it can be reopened later.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["name"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short app name (e.g. 'memory-pokemon', 'aquarium')." },
+                            ["html"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Complete self-contained HTML/CSS/JS document." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 10000,
+                    },
+                    ["ui.open_app"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Open a previously saved HTML mini-app on the tablet screen.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["name"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Saved app name (from ui.list_apps)." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional display title." },
+                        },
+                        ["timeout_ms"] = 10000,
+                    },
+                    ["ui.list_apps"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "List all interactive HTML mini-apps saved on the tablet.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["ui.close"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Close the currently open HTML mini-app and return to the animated EVE face.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
                     },
                 },
             },

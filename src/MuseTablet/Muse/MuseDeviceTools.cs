@@ -1,5 +1,8 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using MuseTablet.UI;
 using TabletApp.AI;
 using TabletApp.UI;
 using TabletApp.Uno;
@@ -9,31 +12,40 @@ namespace MuseTablet.Muse;
 /// <summary>
 /// Exécuteur des outils locaux exposés par MuseTablet à Meta Muse (via link.register / commands_v2) :
 /// - Heure locale, localisation WinRT et météo Open-Meteo + guide d'habillement (LocalContextTools)
-/// - Jeu de Uno Express complet avec affichage des cartes plein écran sur la tablette (UnoEngine + UnoTable).
+/// - Jeu de Uno Express complet avec affichage des cartes plein écran sur la tablette (UnoEngine + UnoTable)
+/// - Mini-apps Web interactives vibe-codées affichées dans WebView2 sandboxé (ui.*).
 /// </summary>
 internal sealed class MuseDeviceTools
 {
+    private const int MaxAppHtmlBytes = 256 * 1024;
     private readonly IDeviceLocationService _location;
     private readonly IWeatherService _weather;
     private readonly UnoGame _uno = new();
     private readonly UnoSessionTracker _unoSession = new();
     private readonly Random _rng;
     private readonly Func<DateTime> _now;
+    private readonly string _appsDir;
     private readonly object _unoLock = new();
 
     public event Action<UnoTableState?>? UnoTableChanged;
     public event Action<string>? EmotionSuggested;
+    public event Action<MuseWebAppRequest>? WebAppRequested;
+    public event Action? WebAppCloseRequested;
 
     public MuseDeviceTools(
         IDeviceLocationService? location = null,
         IWeatherService? weather = null,
         Random? rng = null,
-        Func<DateTime>? now = null)
+        Func<DateTime>? now = null,
+        string? appsDirectory = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
         _rng = rng ?? new Random();
         _now = now ?? (() => DateTime.Now);
+        _appsDir = string.IsNullOrWhiteSpace(appsDirectory)
+            ? Path.Combine(MuseCredentialStore.DefaultStateDirectory, "apps")
+            : appsDirectory;
     }
 
     public bool IsUnoTableVisible
@@ -128,9 +140,155 @@ internal sealed class MuseDeviceTools
                     ["message"] = "Les cartes de Uno sont rangées et ton visage EVE est de nouveau affiché.",
                 });
 
+            case "ui.show_html":
+                return HandleUiShowHtml(paramsEl);
+
+            case "ui.save_app":
+                return HandleUiSaveApp(paramsEl);
+
+            case "ui.open_app":
+                return HandleUiOpenApp(paramsEl);
+
+            case "ui.list_apps":
+                return HandleUiListApps();
+
+            case "ui.close":
+                WebAppCloseRequested?.Invoke();
+                return Ok(new Dictionary<string, object?>
+                {
+                    ["message"] = "Mini-app fermée, ton visage EVE est de nouveau affiché.",
+                });
+
             default:
                 return null;
         }
+    }
+
+    private Dictionary<string, object?> HandleUiShowHtml(JsonElement paramsEl)
+    {
+        string? html = ReadString(paramsEl, "html");
+        if (string.IsNullOrWhiteSpace(html))
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "missing required parameter: html" };
+        }
+        if (Encoding.UTF8.GetByteCount(html) > MaxAppHtmlBytes)
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"html exceeds {MaxAppHtmlBytes} bytes limit" };
+        }
+
+        string title = ReadString(paramsEl, "title") ?? "Mini-app Patate";
+        string? saveAs = ReadString(paramsEl, "save_as");
+        string? savedSlug = null;
+        if (!string.IsNullOrWhiteSpace(saveAs))
+        {
+            savedSlug = SaveAppFile(saveAs, html);
+        }
+
+        WebAppRequested?.Invoke(new MuseWebAppRequest(title, html));
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = $"Mini-app « {title} » affichée en plein écran sur la tablette.",
+            ["title"] = title,
+            ["saved_as"] = savedSlug,
+        });
+    }
+
+    private Dictionary<string, object?> HandleUiSaveApp(JsonElement paramsEl)
+    {
+        string? name = ReadString(paramsEl, "name");
+        string? html = ReadString(paramsEl, "html");
+        if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(html))
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "missing required parameters: name and html" };
+        }
+        if (Encoding.UTF8.GetByteCount(html) > MaxAppHtmlBytes)
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"html exceeds {MaxAppHtmlBytes} bytes limit" };
+        }
+
+        string slug = SaveAppFile(name, html);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = $"Mini-app « {slug} » sauvegardée sur la tablette.",
+            ["name"] = slug,
+        });
+    }
+
+    private Dictionary<string, object?> HandleUiOpenApp(JsonElement paramsEl)
+    {
+        string? name = ReadString(paramsEl, "name");
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "missing required parameter: name" };
+        }
+
+        string slug = SanitizeAppSlug(name);
+        string path = Path.Combine(_appsDir, slug + ".html");
+        if (!File.Exists(path))
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = $"saved app not found: {slug}",
+            };
+        }
+
+        string html = File.ReadAllText(path, Encoding.UTF8);
+        string title = ReadString(paramsEl, "title") ?? slug.Replace('-', ' ');
+        WebAppRequested?.Invoke(new MuseWebAppRequest(title, html));
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = $"Mini-app « {title} » ouverte sur la tablette.",
+            ["name"] = slug,
+        });
+    }
+
+    private Dictionary<string, object?> HandleUiListApps()
+    {
+        var names = new List<string>();
+        if (Directory.Exists(_appsDir))
+        {
+            foreach (string file in Directory.GetFiles(_appsDir, "*.html").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                names.Add(Path.GetFileNameWithoutExtension(file));
+            }
+        }
+        return Ok(new Dictionary<string, object?>
+        {
+            ["apps"] = names,
+            ["count"] = names.Count,
+        });
+    }
+
+    private string SaveAppFile(string rawName, string html)
+    {
+        Directory.CreateDirectory(_appsDir);
+        string slug = SanitizeAppSlug(rawName);
+        string path = Path.Combine(_appsDir, slug + ".html");
+        File.WriteAllText(path, html, new UTF8Encoding(false));
+        return slug;
+    }
+
+    internal static string SanitizeAppSlug(string rawName)
+    {
+        string normalized = rawName.Trim().ToLowerInvariant().Normalize(NormalizationForm.FormD);
+        var sb = new StringBuilder(normalized.Length);
+        foreach (char c in normalized)
+        {
+            if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark) continue;
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+            {
+                sb.Append(c);
+            }
+            else if (c is ' ' or '-' or '_')
+            {
+                if (sb.Length > 0 && sb[^1] != '-') sb.Append('-');
+            }
+        }
+        string slug = Regex.Replace(sb.ToString(), "-+", "-").Trim('-');
+        if (slug.Length == 0) slug = "app";
+        if (slug.Length > 48) slug = slug[..48].TrimEnd('-');
+        return slug;
     }
 
     private Dictionary<string, object?> HandleUnoNewGame(JsonElement paramsEl)

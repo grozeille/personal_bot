@@ -25,6 +25,7 @@ internal sealed class MuseTabletForm : Form
     private readonly MuseSpeaker _speaker = new();
     private readonly MuseVoiceNoteClient _ttsPlayer = new();
     private readonly SKControl _canvas;
+    private readonly MuseWebAppOverlay _webAppOverlay;
     private readonly System.Windows.Forms.Timer _frameTimer;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private readonly string? _requestedVmId;
@@ -111,9 +112,41 @@ internal sealed class MuseTabletForm : Form
         _canvas.MouseUp += OnCanvasMouseUp;
         Controls.Add(_canvas);
 
+        _webAppOverlay = new MuseWebAppOverlay(_store.StateDirectory);
+        _webAppOverlay.TalkRequested += HandleFaceTap;
+        _webAppOverlay.LogMessage += AppendLog;
+        _webAppOverlay.Closed += () =>
+        {
+            _renderer.WakeUp(_clock.Elapsed);
+            _canvas.Invalidate();
+        };
+        _webAppOverlay.WebMessageToPatate += text =>
+        {
+            MuseLiveLink? link = _liveLink;
+            if (link is { IsConnected: true })
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await link.SendTextMessageAsync(text, _appCts.Token).ConfigureAwait(false); }
+                    catch { }
+                });
+            }
+        };
+        Controls.Add(_webAppOverlay);
+
         // 60 FPS fluide (halo de bordure sans flou gaussien plein écran -> < 1 ms/frame sur Atom)
         _frameTimer = new System.Windows.Forms.Timer { Interval = 16 };
-        _frameTimer.Tick += (_, _) => _canvas.Invalidate();
+        _frameTimer.Tick += (_, _) =>
+        {
+            if (_webAppOverlay.IsOpen)
+            {
+                _webAppOverlay.SetTalkState(_recording, _agentBusy);
+            }
+            else
+            {
+                _canvas.Invalidate();
+            }
+        };
         _frameTimer.Start();
 
         _sensors.Shaken += () => Ui(() => _renderer.TriggerShake(_clock.Elapsed));
@@ -270,6 +303,17 @@ internal sealed class MuseTabletForm : Form
         link.DeviceTools.EmotionSuggested += emotion => Ui(() =>
         {
             _renderer.SetEmotionFromMuse(emotion, _clock.Elapsed, holdSeconds: 8.0);
+        });
+
+        link.DeviceTools.WebAppRequested += req => Ui(() =>
+        {
+            _renderer.WakeUp(_clock.Elapsed);
+            _ = _webAppOverlay.ShowHtmlAsync(req.Html, req.Title);
+        });
+
+        link.DeviceTools.WebAppCloseRequested += () => Ui(() =>
+        {
+            _webAppOverlay.CloseApp();
         });
 
         link.TranscriptUpdated += (_, text, _) => Ui(() =>
@@ -710,7 +754,16 @@ internal sealed class MuseTabletForm : Form
     {
         switch (e.KeyCode)
         {
-            case Keys.Escape: Close(); break;
+            case Keys.Escape:
+                if (_webAppOverlay.IsOpen)
+                {
+                    _webAppOverlay.CloseApp();
+                }
+                else
+                {
+                    Close();
+                }
+                break;
             case Keys.Space:
             case Keys.D: HandleFaceTap(); break;
             case Keys.R: StartOrRestartLiveLink(); break;
@@ -750,6 +803,7 @@ internal sealed class MuseTabletForm : Form
         _appCts.Cancel();
         _recordCts?.Cancel();
         _wakeListener?.Dispose();
+        _webAppOverlay.Dispose();
         InterruptSpeech();
         _frameTimer.Stop();
         _sensors.Dispose();

@@ -554,9 +554,24 @@ internal sealed class MuseCanvasRenderer : IDisposable
 
     private void DrawTopChrome(SKCanvas canvas, int width)
     {
+        using var iconStroke = new SKPaint
+        {
+            Color = SKColors.White,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 2.6f,
+            StrokeCap = SKStrokeCap.Round,
+            StrokeJoin = SKStrokeJoin.Round,
+            IsAntialias = true,
+        };
+
+        // Bouton quitter (× vectoriel propre)
         SKRect quit = QuitButtonRect();
         canvas.DrawRoundRect(quit, 14f, 14f, _chipBgPaint);
-        canvas.DrawText("×", quit.MidX, quit.MidY + 8f, SKTextAlign.Center, _iconFont, _whitePaint);
+        float qx = quit.MidX;
+        float qy = quit.MidY;
+        const float qr = 8.5f;
+        canvas.DrawLine(qx - qr, qy - qr, qx + qr, qy + qr, iconStroke);
+        canvas.DrawLine(qx + qr, qy - qr, qx - qr, qy + qr, iconStroke);
 
         // Pastille d'état en ligne discrète à côté de ×
         using var dotPaint = new SKPaint
@@ -566,9 +581,22 @@ internal sealed class MuseCanvasRenderer : IDisposable
         };
         canvas.DrawCircle(quit.Right + 16f, quit.MidY, 5.5f, dotPaint);
 
+        // Bouton reconnecter (flèche circulaire vectorielle — zéro carré Unicode □ sous Windows 10)
         SKRect refresh = RefreshButtonRect(width);
         canvas.DrawRoundRect(refresh, 14f, 14f, _chipBgPaint);
-        canvas.DrawText("↻", refresh.MidX, refresh.MidY + 8f, SKTextAlign.Center, _iconFont, _whitePaint);
+        float rx = refresh.MidX;
+        float ry = refresh.MidY;
+        const float rr = 9.5f;
+        using (var arc = new SKPath())
+        {
+            arc.AddArc(new SKRect(rx - rr, ry - rr, rx + rr, ry + rr), -50f, 290f);
+            canvas.DrawPath(arc, iconStroke);
+        }
+        // Pointe de flèche en haut à droite de l'arc
+        float ax = rx + rr * MathF.Cos(-50f * MathF.PI / 180f);
+        float ay = ry + rr * MathF.Sin(-50f * MathF.PI / 180f);
+        canvas.DrawLine(ax, ay, ax - 5.5f, ay - 0.5f, iconStroke);
+        canvas.DrawLine(ax, ay, ax - 0.5f, ay - 5.5f, iconStroke);
 
         SKRect mode = ModeButtonRect(width);
         canvas.DrawRoundRect(mode, 14f, 14f, _chipBgPaint);
