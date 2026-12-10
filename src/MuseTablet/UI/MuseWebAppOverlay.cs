@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Text.Json;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
@@ -11,12 +12,16 @@ internal sealed record MuseWebAppRequest(string Title, string Html);
 /// <summary>
 /// Panneau plein écran WebView2 (Edge Chromium win-x86) créé à la demande et détruit dès la fermeture
 /// (0 Mo de RAM en veille sur les 2 Go de la Dell Venue 8 Pro) :
-/// - Barre supérieure tactile native toujours accessible (« ← Retour Patate » + « Parler »)
-/// - Sandbox enfant hors-ligne (navigation externe, popups et requêtes réseau bloquées)
+/// - Barre supérieure noire assortie au visage EVE avec boutons pilules bleu foncé arrondis (« ← Retour Patate » + « Parler »)
+/// - Sandbox enfant hors-ligne (navigation externe, popups et requêtes réseau bloquées, sauf Google Fonts)
 /// - Pont JS bidirectionnel : window.patate.send(texte) et window.patate.close().
 /// </summary>
 internal sealed class MuseWebAppOverlay : Panel
 {
+    private static readonly Color ChipNormal = Color.FromArgb(22, 32, 52);
+    private static readonly Color ChipListening = Color.FromArgb(22, 128, 155);
+    private static readonly Color ChipWorking = Color.FromArgb(62, 52, 108);
+
     private const string BridgeScript = """
         window.patate = {
           send: function(text) {
@@ -38,9 +43,9 @@ internal sealed class MuseWebAppOverlay : Panel
 
     private readonly string _userDataFolder;
     private readonly Panel _topBar;
-    private readonly Button _backButton;
+    private readonly RoundedChipButton _backButton;
     private readonly Label _titleLabel;
-    private readonly Button _talkButton;
+    private readonly RoundedChipButton _talkButton;
     private readonly Panel _hostPanel;
     private readonly Label _loadingLabel;
 
@@ -60,43 +65,39 @@ internal sealed class MuseWebAppOverlay : Panel
     {
         _userDataFolder = Path.Combine(stateDirectory, "webview2-cache");
         Dock = DockStyle.Fill;
-        BackColor = Color.FromArgb(14, 20, 34);
+        BackColor = Color.Black;
         Visible = false;
 
         _topBar = new Panel
         {
             Dock = DockStyle.Top,
-            Height = 60,
-            BackColor = Color.FromArgb(16, 24, 42),
-            Padding = new Padding(10, 8, 10, 8),
+            Height = 72,
+            BackColor = Color.Black,
+            Padding = new Padding(16, 10, 16, 10),
         };
 
-        _backButton = new Button
+        _backButton = new RoundedChipButton
         {
             Text = "← Retour Patate",
             Dock = DockStyle.Left,
-            Width = 195,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Color.FromArgb(32, 58, 96),
+            Width = 185,
+            ChipColor = ChipNormal,
+            CornerRadius = 14,
+            Font = new Font("Segoe UI", 11.5f, FontStyle.Regular),
             ForeColor = Color.White,
-            Font = new Font("Segoe UI", 12f, FontStyle.Bold),
-            Cursor = Cursors.Hand,
         };
-        _backButton.FlatAppearance.BorderSize = 0;
         _backButton.Click += (_, _) => CloseApp();
 
-        _talkButton = new Button
+        _talkButton = new RoundedChipButton
         {
             Text = "Parler",
             Dock = DockStyle.Right,
-            Width = 135,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Color.FromArgb(24, 96, 118),
+            Width = 128,
+            ChipColor = ChipNormal,
+            CornerRadius = 14,
+            Font = new Font("Segoe UI", 11.5f, FontStyle.Regular),
             ForeColor = Color.White,
-            Font = new Font("Segoe UI", 12f, FontStyle.Bold),
-            Cursor = Cursors.Hand,
         };
-        _talkButton.FlatAppearance.BorderSize = 0;
         _talkButton.Click += (_, _) => TalkRequested?.Invoke();
 
         _titleLabel = new Label
@@ -104,8 +105,9 @@ internal sealed class MuseWebAppOverlay : Panel
             Text = "Mini-app Patate",
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleCenter,
-            ForeColor = Color.FromArgb(225, 240, 255),
-            Font = new Font("Segoe UI", 13f, FontStyle.Bold),
+            BackColor = Color.Black,
+            ForeColor = Color.FromArgb(200, 220, 240),
+            Font = new Font("Segoe UI", 12.5f, FontStyle.Regular),
             AutoEllipsis = true,
         };
 
@@ -116,7 +118,7 @@ internal sealed class MuseWebAppOverlay : Panel
         _hostPanel = new Panel
         {
             Dock = DockStyle.Fill,
-            BackColor = Color.FromArgb(10, 14, 24),
+            BackColor = Color.Black,
         };
 
         _loadingLabel = new Label
@@ -124,6 +126,7 @@ internal sealed class MuseWebAppOverlay : Panel
             Text = "Chargement de la mini-app…",
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.MiddleCenter,
+            BackColor = Color.Black,
             ForeColor = Color.FromArgb(160, 210, 235),
             Font = new Font("Segoe UI", 14f, FontStyle.Regular),
         };
@@ -136,20 +139,12 @@ internal sealed class MuseWebAppOverlay : Panel
     public void SetTalkState(bool listening, bool working)
     {
         if (_disposed) return;
-        if (listening)
+        string nextText = listening ? "Écoute…" : (working ? "Patate…" : "Parler");
+        Color nextColor = listening ? ChipListening : (working ? ChipWorking : ChipNormal);
+        if (_talkButton.Text != nextText || _talkButton.ChipColor != nextColor)
         {
-            _talkButton.Text = "Écoute…";
-            _talkButton.BackColor = Color.FromArgb(22, 148, 175);
-        }
-        else if (working)
-        {
-            _talkButton.Text = "Patate…";
-            _talkButton.BackColor = Color.FromArgb(88, 72, 140);
-        }
-        else
-        {
-            _talkButton.Text = "Parler";
-            _talkButton.BackColor = Color.FromArgb(24, 96, 118);
+            _talkButton.Text = nextText;
+            _talkButton.ChipColor = nextColor;
         }
     }
 
@@ -207,7 +202,7 @@ internal sealed class MuseWebAppOverlay : Panel
         {
             Dock = DockStyle.Fill,
             Visible = false,
-            DefaultBackgroundColor = Color.FromArgb(14, 20, 34),
+            DefaultBackgroundColor = Color.Black,
         };
         _webView = wv;
         _hostPanel.Controls.Add(wv);
@@ -334,5 +329,76 @@ internal sealed class MuseWebAppOverlay : Panel
             DestroyWebView();
         }
         base.Dispose(disposing);
+    }
+
+    /// <summary>Bouton pilule arrondi bleu foncé assorti aux boutons SkiaSharp de DrawTopChrome.</summary>
+    private sealed class RoundedChipButton : Control
+    {
+        private Color _chipColor = Color.FromArgb(22, 32, 52);
+        private bool _pressed;
+
+        public Color ChipColor
+        {
+            get => _chipColor;
+            set { _chipColor = value; Invalidate(); }
+        }
+
+        public int CornerRadius { get; set; } = 14;
+
+        public RoundedChipButton()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = Color.Black;
+            ForeColor = Color.White;
+            Cursor = Cursors.Hand;
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) { _pressed = true; Invalidate(); }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (_pressed) { _pressed = false; Invalidate(); }
+            base.OnMouseUp(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.Black);
+
+            var rect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            float d = Math.Min(CornerRadius * 2f, Math.Min(rect.Width, rect.Height));
+            using var path = new GraphicsPath();
+            path.AddArc(rect.Left, rect.Top, d, d, 180, 90);
+            path.AddArc(rect.Right - d, rect.Top, d, d, 270, 90);
+            path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+            path.AddArc(rect.Left, rect.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+
+            Color fill = _pressed
+                ? Color.FromArgb(Math.Min(255, _chipColor.R + 18), Math.Min(255, _chipColor.G + 22), Math.Min(255, _chipColor.B + 28))
+                : _chipColor;
+            using var brush = new SolidBrush(fill);
+            g.FillPath(brush, path);
+
+            TextRenderer.DrawText(
+                g,
+                Text,
+                Font,
+                ClientRectangle,
+                ForeColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        }
     }
 }
