@@ -53,6 +53,9 @@ internal sealed class RobotFaceRenderer : UserControl
     /// <summary>Partie de Uno : table affichée à la place du visage. Mis par MainForm.</summary>
     public UnoTableState? UnoTable { get; set; }
 
+    /// <summary>Peintre d'overlay optionnel (Muse Charm : cloche, approbation, tiroir, HUD).</summary>
+    public Action<SkiaSharp.SKCanvas, int, int>? ExtraOverlayPainter { get; set; }
+
     private bool _wasSpeaking;
     private TimeSpan? _speakEdgeAt;
     private bool _wasConcentrated;
@@ -247,6 +250,7 @@ internal sealed class RobotFaceRenderer : UserControl
             _expression.Current, _expression.Previous, _expression.Progress,
             mouthOverride, _sleep.IsAwake,
             updateAvailable: UpdateAvailable, glow: Glow, busyDots: BusyDots);
+        ExtraOverlayPainter?.Invoke(e.Surface.Canvas, e.Info.Width, e.Info.Height);
     }
 
     private static float SpeakEase(double t)

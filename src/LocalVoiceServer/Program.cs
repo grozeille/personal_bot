@@ -1,6 +1,7 @@
 using System.Net.WebSockets;
 using LocalVoiceServer;
 using LocalVoiceServer.Audio;
+using LocalVoiceServer.Charm;
 using LocalVoiceServer.Llm;
 using LocalVoiceServer.Session;
 using LocalVoiceServer.Stt;
@@ -235,6 +236,7 @@ public static class VoiceServerHost
         configuration.GetSection("Stt").Bind(config.Stt);
         configuration.GetSection("Llm").Bind(config.Llm);
         configuration.GetSection("Tts").Bind(config.Tts);
+        configuration.GetSection("Charm").Bind(config.Charm);
         config.GeminiApiKey = GeminiApiKeyResolver.Resolve(configuration["Gemini:ApiKey"]);
         config.MetaApiKey = MetaApiKeyResolver.Resolve(configuration["Meta:ApiKey"]);
         return config;
@@ -243,6 +245,7 @@ public static class VoiceServerHost
     public static void ConfigureServices(IServiceCollection services, VoiceServerConfig config)
     {
         services.AddSingleton(config);
+        services.AddSingleton(config.Charm);
         services.AddSingleton(_ => new HttpClient
         {
             Timeout = TimeSpan.FromSeconds(Math.Max(10, config.Llm.TimeoutSeconds)),
@@ -279,6 +282,16 @@ public static class VoiceServerHost
             LlmFactory.Create(config.Llm, config.GeminiApiKey, config.MetaApiKey, sp.GetRequiredService<HttpClient>(), sp.GetService<ILoggerFactory>()));
         services.AddSingleton<ITtsEngine>(sp =>
             TtsFactory.Create(config.Tts, config.GeminiApiKey, sp.GetRequiredService<HttpClient>(), sp.GetService<ILoggerFactory>()));
+
+        // Muse Charm : cerveau proactif, tâches de fond, approbations et bus /charm/events.
+        services.AddSingleton<ICharmAvatarBridge, CharmAvatarBridge>();
+        services.AddSingleton<CharmTaskStore>();
+        services.AddSingleton<CharmEventsHub>();
+        services.AddSingleton<ApprovalManager>();
+        services.AddSingleton<CharmToolExecutor>();
+        services.AddSingleton<ProactiveTaskRunner>();
+        services.AddHostedService(sp => sp.GetRequiredService<ProactiveTaskRunner>());
+
         services.AddTransient<VoiceSessionHandler>();
     }
 
@@ -347,11 +360,122 @@ public static class VoiceServerHost
             return Results.File(wav, "audio/wav");
         });
 
-        // Accepte les connexions WebSocket sur /, /ws et le chemin Google BidiGenerateContent.
+        // Endpoints REST Muse Charm (/charm/tasks, /charm/profile, /charm/approvals, /charm/ping/test).
+        app.MapGet("/charm/tasks", (CharmTaskStore store, bool? activeOnly) =>
+            Results.Ok(new { tasks = store.ListTasks(activeOnly ?? false) }));
+
+        app.MapPost("/charm/tasks", async (HttpContext ctx, CharmTaskStore store, CharmEventsHub hub) =>
+        {
+            using var doc = await System.Text.Json.JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ctx.RequestAborted).ConfigureAwait(false);
+            var root = doc.RootElement;
+            string kind = root.TryGetProperty("kind", out var kEl) ? (kEl.GetString() ?? "reminder") : "reminder";
+            string title = root.TryGetProperty("title", out var tEl) ? (tEl.GetString() ?? "Rappel") : "Rappel";
+            string spoken = root.TryGetProperty("spoken_message", out var sEl) ? (sEl.GetString() ?? "") : "";
+            string query = root.TryGetProperty("query", out var qEl) ? (qEl.GetString() ?? "") : "";
+            string city = root.TryGetProperty("city", out var cEl) ? (cEl.GetString() ?? "") : "";
+            DateTime dueUtc = DateTime.UtcNow;
+            if (root.TryGetProperty("delay_minutes", out var dmEl) && dmEl.TryGetDouble(out double mins) && mins > 0)
+            {
+                dueUtc = DateTime.UtcNow.AddMinutes(mins);
+            }
+            else if (root.TryGetProperty("at_iso", out var isoEl)
+                && DateTimeOffset.TryParse(isoEl.GetString(), out DateTimeOffset parsed))
+            {
+                dueUtc = parsed.UtcDateTime;
+            }
+            try
+            {
+                CharmTask created = store.AddTask(new CharmTask
+                {
+                    Kind = kind,
+                    Title = title,
+                    SpokenMessage = spoken,
+                    Query = query,
+                    City = city,
+                    DueAtUtc = dueUtc,
+                });
+                await hub.BroadcastTasksUpdatedAsync(store.ListTasks(activeOnly: true), ctx.RequestAborted).ConfigureAwait(false);
+                return Results.Created($"/charm/tasks/{created.Id}", created);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+        });
+
+        app.MapDelete("/charm/tasks/{id}", async (string id, CharmTaskStore store, CharmEventsHub hub, CancellationToken ct) =>
+        {
+            CharmTask? cancelled = store.CancelTask(id);
+            if (cancelled is null)
+            {
+                return Results.NotFound(new { error = "tâche introuvable" });
+            }
+            await hub.BroadcastTasksUpdatedAsync(store.ListTasks(activeOnly: true), ct).ConfigureAwait(false);
+            return Results.Ok(cancelled);
+        });
+
+        app.MapGet("/charm/profile", (CharmTaskStore store) => Results.Ok(store.GetProfile()));
+
+        app.MapPost("/charm/profile", async (HttpContext ctx, CharmTaskStore store, ICharmAvatarBridge bridge) =>
+        {
+            using var doc = await System.Text.Json.JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ctx.RequestAborted).ConfigureAwait(false);
+            var root = doc.RootElement;
+            string? avatar = root.TryGetProperty("avatar", out var aEl) ? aEl.GetString() : null;
+            string? outfit = root.TryGetProperty("outfit", out var oEl) ? oEl.GetString() : null;
+            string? theme = root.TryGetProperty("theme", out var thEl) ? thEl.GetString() : null;
+            string? name = root.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
+            string? voice = root.TryGetProperty("voice", out var vEl) ? vEl.GetString() : null;
+            CharmProfile updated = store.UpdateProfile(avatar, outfit, theme, name, voice);
+            await bridge.SendCustomizeAsync(avatar, outfit, theme, ctx.RequestAborted).ConfigureAwait(false);
+            return Results.Ok(updated);
+        });
+
+        app.MapGet("/charm/approvals", (ApprovalManager mgr) =>
+            Results.Ok(new { pending = mgr.GetPendingApprovals() }));
+
+        app.MapPost("/charm/approvals/{id}/respond", async (string id, HttpContext ctx, ApprovalManager mgr) =>
+        {
+            using var doc = await System.Text.Json.JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ctx.RequestAborted).ConfigureAwait(false);
+            bool approved = doc.RootElement.TryGetProperty("approved", out var apEl) && apEl.ValueKind == System.Text.Json.JsonValueKind.True;
+            bool ok = mgr.TryResolve(id, approved);
+            return ok ? Results.Ok(new { ok = true, id, approved }) : Results.NotFound(new { ok = false, error = "approbation introuvable ou expirée" });
+        });
+
+        app.MapPost("/charm/ping/test", async (HttpContext ctx, CharmEventsHub hub, ICharmAvatarBridge bridge) =>
+        {
+            string title = "Coucou proactif !";
+            string spoken = "Coucou ! Tout fonctionne bien, ton compagnon Muse Charm est bien connecté !";
+            using (var reader = new StreamReader(ctx.Request.Body))
+            {
+                string body = await reader.ReadToEndAsync(ctx.RequestAborted).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(body))
+                {
+                    using var doc = System.Text.Json.JsonDocument.Parse(body);
+                    if (doc.RootElement.TryGetProperty("title", out var tEl) && !string.IsNullOrWhiteSpace(tEl.GetString()))
+                        title = tEl.GetString()!;
+                    if (doc.RootElement.TryGetProperty("spoken_summary", out var sEl) && !string.IsNullOrWhiteSpace(sEl.GetString()))
+                        spoken = sEl.GetString()!;
+                }
+            }
+            string id = $"evt_{Guid.NewGuid():N}"[..10];
+            await hub.BroadcastProactivePingAsync(id, "reminder", title, spoken, "happy", "giggle", autoSpeak: false, ctx.RequestAborted).ConfigureAwait(false);
+            await bridge.SendAlertAsync(true, "reminder", "normal", ctx.RequestAborted).ConfigureAwait(false);
+            return Results.Ok(new { ok = true, id, clients = hub.ConnectedClients });
+        });
+
+        // WebSocket dédié /charm/events (bus proactif & approbations) + WebSocket voix sur /, /ws et BidiGenerateContent.
         app.Use(async (context, next) =>
         {
             if (context.WebSockets.IsWebSocketRequest)
             {
+                if (context.Request.Path.StartsWithSegments("/charm/events", StringComparison.OrdinalIgnoreCase))
+                {
+                    using WebSocket charmSocket = await context.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
+                    CharmEventsHub hub = context.RequestServices.GetRequiredService<CharmEventsHub>();
+                    await hub.HandleConnectionAsync(charmSocket, context.RequestAborted).ConfigureAwait(false);
+                    return;
+                }
+
                 using WebSocket socket = await context.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
                 VoiceSessionHandler handler = context.RequestServices.GetRequiredService<VoiceSessionHandler>();
                 await handler.RunAsync(socket, context.RequestAborted).ConfigureAwait(false);

@@ -1,0 +1,19 @@
+; Muse Charm — Serveur Avatar 3D Personnalisable (Godot 4.4 + RTX NVENC)
+config_version=5
+
+[application]
+
+config/name="CharmAvatarServer"
+run/main_scene="res://scenes/Main.tscn"
+config/features=PackedStringArray("4.4", "Forward Plus")
+
+[display]
+
+window/size/viewport_width=960
+window/size/viewport_height=600
+window/size/resizable=true
+window/vsync/vsync_mode=0
+
+[rendering]
+
+anti_aliasing/quality/msaa_3d=2

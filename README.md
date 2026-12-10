@@ -7,10 +7,29 @@ La spécification complète est dans [spec.md](spec.md).
 
 ## Structure
 
-- `src/TabletApp/` — application C# .NET 8 (`win-x86`) : yeux SkiaSharp, wake word, Gemini Live, suivi visage, cinématique.
-- `src/LocalVoiceServer/` — serveur vocal local .NET 8 (ASP.NET Core WebSockets, VAD + STT + Ollama/hybride + TTS) compatible `BidiGenerateContent` (voir `src/LocalVoiceServer/README.md`).
+- `src/TabletApp/` — application C# .NET 8 (`win-x86`) : yeux SkiaSharp, wake word, Gemini Live, suivi visage, cinématique, client vidéo 3D D3D11VA + capteurs/tactile Muse Charm.
+- `src/LocalVoiceServer/` — serveur vocal local .NET 8 (ASP.NET Core WebSockets, VAD + STT + Ollama/hybride + TTS + cerveau proactif Muse Charm `/charm/events` & `/charm/tasks`).
+- `src/CharmAvatarServer/` — serveur d'avatar 3D Godot 4.4 (Carapuce + Robot 3D, accessoires modulaires, 14 états émotionnels, lip-sync RMS, streaming H.264 NVENC plein cadre sur UDP `:9061`, contrôle TCP JSON `:9060`).
 - `src/PiServoServer/` — serveur Python du Raspberry Pi 1 (pilotage PCA9685).
 - `src/Simulator3D/` — projet Godot 4, jumeau numérique 3-DOF.
+
+## Mode Muse Charm (Avatar 3D + Cerveau Proactif)
+
+Voir la spécification complète dans [docs/spec-muse-charm.md](docs/spec-muse-charm.md).
+
+Pour tester toute la boucle en local (`127.0.0.1`) en une commande (PC fixe RTX + Godot 4.4 + `LocalVoiceServer` + `TabletApp`) :
+
+```powershell
+.\Lancer-CharmLocal.ps1
+```
+
+Raccourcis dev dans `TabletApp` :
+- `F3` : HUD debug (FPS écran/vidéo, latence décode D3D11VA, capteurs, état TCP/WS).
+- `F6` : simuler une secousse (`shake` → `dizzy`).
+- `F7` : simuler le retournement face contre table (`flip` → veille 10 FPS).
+- `F8` : simuler branchement / débranchement chargeur.
+- `F9` : déclencher un ping proactif (badge cloche + lecture vocale au tap).
+- Gestes tactiles *fidget* : tap court (voix / ouvrir ping), caresse glissée (`pet` → amour), 3 taps rapides (`tickle` → rire), swipe bord droit (personnalisation avatar/tenue/thème + tâches actives), swipe bas ou bouton caméra (photo rapide vers la discussion).
 
 ## Build (PC de dev)
 

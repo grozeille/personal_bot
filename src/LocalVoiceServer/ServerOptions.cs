@@ -186,6 +186,26 @@ public sealed class TtsOptions
     public GeminiTtsOptions Gemini { get; set; } = new();
 }
 
+public sealed class CharmServerOptions
+{
+    public string AvatarControlHost { get; set; } = "127.0.0.1";
+    public int AvatarControlPort { get; set; } = 9060;
+    public string QuietHoursStart { get; set; } = "21:00";
+    public string QuietHoursEnd { get; set; } = "07:30";
+    public int ApprovalTimeoutSeconds { get; set; } = 30;
+    public int MaxActiveTasks { get; set; } = 20;
+    public int PollIntervalSeconds { get; set; } = 10;
+    /// <summary>Dossier de persistance JSON (vide = %LOCALAPPDATA%\LocalVoiceServer).</summary>
+    public string DataDirectory { get; set; } = "";
+    /// <summary>Catégories d'actions sensibles exigeant une confirmation tactile ✗ / ✓.</summary>
+    public List<string> RequireApprovalFor { get; set; } = new()
+    {
+        "webhook",
+        "delete_all_tasks",
+        "external_action",
+    };
+}
+
 public sealed class VoiceServerConfig
 {
     public ServerOptions Server { get; set; } = new();
@@ -197,6 +217,7 @@ public sealed class VoiceServerConfig
     public SttOptions Stt { get; set; } = new();
     public LlmOptions Llm { get; set; } = new();
     public TtsOptions Tts { get; set; } = new();
+    public CharmServerOptions Charm { get; set; } = new();
     public string? GeminiApiKey { get; set; }
     public string? MetaApiKey { get; set; }
 }

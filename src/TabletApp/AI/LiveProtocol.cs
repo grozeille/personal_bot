@@ -2,11 +2,12 @@ using System.Text.Json;
 
 namespace TabletApp.AI;
 
-/// <summary>Appel d'outil reçu (set_emotion : Emotion renseigné ; move_head : Yaw/Pitch/Roll ; uno_* : Cards/Top/Color/Stack/Count/Players/Retry ; get_weather : City/Day).</summary>
+/// <summary>Appel d'outil reçu (set_emotion : Emotion renseigné ; move_head : Yaw/Pitch/Roll ; uno_* : Cards/Top/Color/Stack/Count/Players/Retry ; get_weather : City/Day ; charm : Facing/Question/Title/Avatar/Outfit/Theme).</summary>
 internal sealed record LiveToolCall(string Id, string Name, string? Emotion, string? Sound, string? Gesture,
     double? Yaw = null, double? Pitch = null, double? Roll = null, string? Query = null, string? Camera = null,
     string? Cards = null, string? Top = null, string? Color = null, double? Stack = null, double? Count = null,
-    double? Players = null, bool? Retry = null, string? City = null, string? Day = null);
+    double? Players = null, bool? Retry = null, string? City = null, string? Day = null,
+    string? Facing = null, string? Question = null, string? Avatar = null, string? Outfit = null, string? Theme = null);
 
 /// <summary>Mise à jour serveur décodée (plusieurs aspects peuvent coexister).</summary>
 internal sealed record LiveServerUpdate(
@@ -386,6 +387,103 @@ internal static class LiveProtocol
                                 name = "uno_end_game",
                                 description = "Termine la partie de Uno, range les cartes et réaffiche le visage du robot. Appelle-le dès que l'enfant veut arrêter le Uno, enlever les cartes ou changer de jeu (sans couper la discussion).",
                                 behavior = "NON_BLOCKING",
+                            },
+                            new
+                            {
+                                name = "schedule_reminder",
+                                description = "Programme un rappel proactif ou un minuteur (ex. 'rappelle-moi dans 15 minutes de sortir le gâteau').",
+                                parameters = new
+                                {
+                                    type = "OBJECT",
+                                    properties = new
+                                    {
+                                        title = new { type = "STRING", description = "Titre court du rappel.", },
+                                        delay_minutes = new { type = "NUMBER", description = "Délai en minutes à partir de maintenant (ex. 5, 15).", },
+                                        at_iso = new { type = "STRING", description = "Date/heure ISO-8601 locale si une heure précise est demandée (ex. '2026-12-10T08:00:00').", },
+                                        spoken_message = new { type = "STRING", description = "Phrase amicale que l'avatar dira quand le rappel sonnera.", },
+                                    },
+                                    required = new[] { "title" },
+                                },
+                            },
+                            new
+                            {
+                                name = "create_research_task",
+                                description = "Lance une recherche asynchrone en arrière-plan (ex. 'cherche-moi des infos sur les volcans et préviens-moi quand c'est prêt').",
+                                parameters = new
+                                {
+                                    type = "OBJECT",
+                                    properties = new
+                                    {
+                                        query = new { type = "STRING", description = "Sujet de recherche.", },
+                                        title = new { type = "STRING", description = "Titre court affiché sur la notification.", },
+                                    },
+                                    required = new[] { "query" },
+                                },
+                            },
+                            new
+                            {
+                                name = "list_tasks",
+                                description = "Liste les rappels et tâches proactives en cours.",
+                            },
+                            new
+                            {
+                                name = "cancel_task",
+                                description = "Annule un rappel ou une tâche proactive par son identifiant ou son titre.",
+                                parameters = new
+                                {
+                                    type = "OBJECT",
+                                    properties = new
+                                    {
+                                        id_or_title = new { type = "STRING", description = "Identifiant ou mot-clé du titre de la tâche à annuler.", },
+                                    },
+                                    required = new[] { "id_or_title" },
+                                },
+                            },
+                            new
+                            {
+                                name = "customize_avatar",
+                                description = "Change l'apparence de l'avatar 3D Muse Charm (personnage, accessoire/tenue ou ambiance jour/nuit).",
+                                parameters = new
+                                {
+                                    type = "OBJECT",
+                                    properties = new
+                                    {
+                                        avatar = new { type = "STRING", description = "Avatar 3D : 'squirtle' ou 'robot'.", @enum = new[] { "squirtle", "robot" }, },
+                                        outfit = new { type = "STRING", description = "Accessoire : 'none', 'cap_red', 'glasses', 'crown', 'headphones'.", @enum = new[] { "none", "cap_red", "glasses", "crown", "headphones" }, },
+                                        theme = new { type = "STRING", description = "Ambiance lumineuse : 'auto_time', 'morning', 'day', 'evening', 'night'.", @enum = new[] { "auto_time", "morning", "day", "evening", "night" }, },
+                                    },
+                                },
+                            },
+                            new
+                            {
+                                name = "capture_camera",
+                                description = "Capture une photo avec la caméra frontale ou arrière de la tablette pour voir un objet ou un dessin et répondre à une question.",
+                                parameters = new
+                                {
+                                    type = "OBJECT",
+                                    properties = new
+                                    {
+                                        facing = new { type = "STRING", description = "Caméra : 'front' ou 'back' (par défaut 'back' pour montrer un objet).", @enum = new[] { "front", "back" }, },
+                                        question = new { type = "STRING", description = "Question ou élément à observer sur la photo.", },
+                                    },
+                                    required = new[] { "facing" },
+                                },
+                            },
+                            new
+                            {
+                                name = "request_user_approval",
+                                description = "Demande une confirmation tactile explicite ✗ / ✓ à l'utilisateur sur la tablette avant toute action sensible (expire automatiquement au bout de 30 s).",
+                                parameters = new
+                                {
+                                    type = "OBJECT",
+                                    properties = new
+                                    {
+                                        title = new { type = "STRING", description = "Titre court de la demande.", },
+                                        summary = new { type = "STRING", description = "Explication claire de l'action proposée.", },
+                                        action_payload = new { type = "STRING", description = "Détail technique optionnel de l'action à exécuter si approuvée.", },
+                                    },
+                                    required = new[] { "title", "summary" },
+                                },
                             }
                         },
                     },
@@ -523,7 +621,8 @@ internal static class LiveProtocol
                 list.Add(new LiveToolCall(id, name, ReadEmotion(call), ReadSound(call), ReadGesture(call),
                     ReadAxis(call, "yaw"), ReadAxis(call, "pitch"), ReadAxis(call, "roll"), ReadArg(call, "query"), ReadArg(call, "camera"),
                     ReadArg(call, "cards"), ReadArg(call, "top"), ReadArg(call, "color"), ReadAxis(call, "stack"), ReadAxis(call, "count"),
-                    ReadAxis(call, "players"), ReadBool(call, "retry"), ReadArg(call, "city"), ReadArg(call, "day")));
+                    ReadAxis(call, "players"), ReadBool(call, "retry"), ReadArg(call, "city"), ReadArg(call, "day"),
+                    ReadArg(call, "facing"), ReadArg(call, "question"), ReadArg(call, "avatar"), ReadArg(call, "outfit"), ReadArg(call, "theme")));
             }
             return LiveServerUpdate.Empty with { ToolCalls = list };
         }

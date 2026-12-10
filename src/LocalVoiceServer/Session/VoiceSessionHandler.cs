@@ -3,6 +3,7 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using LocalVoiceServer.Audio;
+using LocalVoiceServer.Charm;
 using LocalVoiceServer.Llm;
 using LocalVoiceServer.Protocol;
 using LocalVoiceServer.Stt;
@@ -25,7 +26,7 @@ public sealed class VoiceSessionHandler
 
     private const string ToolCallReminderSuffix =
         "\n\n[RÈGLE OUTILS]\n" +
-        "Quand une demande nécessite un outil (run_calibration, end_conversation, pause_conversation, take_photo, play_fart, get_datetime, get_location, get_weather, uno_new_game, uno_set_players, uno_play_turn, uno_undo_turn, uno_end_game, etc.), tu DOIS émettre l'appel d'outil (tool_calls) dans CETTE MÊME réponse (ne te contente jamais de dire que tu le fais sans appeler l'outil).";
+        "Quand une demande nécessite un outil (run_calibration, end_conversation, pause_conversation, take_photo, capture_camera, play_fart, get_datetime, get_location, get_weather, schedule_reminder, create_research_task, list_tasks, cancel_task, customize_avatar, request_user_approval, uno_new_game, uno_set_players, uno_play_turn, uno_undo_turn, uno_end_game, etc.), tu DOIS émettre l'appel d'outil (tool_calls) dans CETTE MÊME réponse (ne te contente jamais de dire que tu le fais sans appeler l'outil).";
 
     private const string IgnoreInstructionSuffix =
         "\n\n[RÈGLE DE FILTRAGE PIÈCE ANIMÉE]\n" +
@@ -65,6 +66,7 @@ public sealed class VoiceSessionHandler
     private readonly ILogger<VoiceSessionHandler> _logger;
     private readonly SessionSpeakerGuard _speakerGuard;
     private readonly ISessionAudioEnhancer? _enhancer;
+    private readonly CharmToolExecutor? _charmTools;
     private SessionRecorder? _recorder;
 
     private readonly SemaphoreSlim _sendLock = new(1, 1);
@@ -94,7 +96,8 @@ public sealed class VoiceSessionHandler
         VoiceServerConfig config,
         ILogger<VoiceSessionHandler> logger,
         ISpeakerEmbeddingExtractor? speakerExtractor = null,
-        ISessionAudioEnhancer? enhancer = null)
+        ISessionAudioEnhancer? enhancer = null,
+        CharmToolExecutor? charmTools = null)
     {
         _vad = vad;
         _stt = stt;
@@ -104,6 +107,7 @@ public sealed class VoiceSessionHandler
         _logger = logger;
         _speakerGuard = new SessionSpeakerGuard(speakerExtractor, config.SpeakerLock);
         _enhancer = enhancer;
+        _charmTools = charmTools;
     }
 
     public async Task RunAsync(WebSocket socket, CancellationToken ct)
@@ -895,32 +899,64 @@ public sealed class VoiceSessionHandler
         IReadOnlyList<LlmToolCall> calls,
         CancellationToken ct)
     {
-        var waiters = new List<(LlmToolCall Call, TaskCompletionSource<ClientToolResponse> Tcs)>(calls.Count);
+        var serverCalls = new List<LlmToolCall>();
+        var clientCalls = new List<LlmToolCall>();
         foreach (LlmToolCall call in calls)
         {
-            var tcs = new TaskCompletionSource<ClientToolResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _pendingTools[call.Id] = tcs;
-            waiters.Add((call, tcs));
+            if (_charmTools is not null && _charmTools.IsServerTool(call.Name))
+            {
+                serverCalls.Add(call);
+            }
+            else
+            {
+                clientCalls.Add(call);
+            }
         }
 
-        await SendJsonAsync(socket, LiveProtocolCodec.BuildToolCall(calls), ct).ConfigureAwait(false);
+        var responseMap = new Dictionary<string, ClientToolResponse>(calls.Count, StringComparer.Ordinal);
+        foreach (LlmToolCall sCall in serverCalls)
+        {
+            ClientToolResponse sResp = await _charmTools!.ExecuteAsync(sCall, ct).ConfigureAwait(false);
+            responseMap[sCall.Id] = sResp;
+        }
+
+        if (clientCalls.Count > 0)
+        {
+            var waiters = new List<(LlmToolCall Call, TaskCompletionSource<ClientToolResponse> Tcs)>(clientCalls.Count);
+            foreach (LlmToolCall call in clientCalls)
+            {
+                var tcs = new TaskCompletionSource<ClientToolResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _pendingTools[call.Id] = tcs;
+                waiters.Add((call, tcs));
+            }
+
+            await SendJsonAsync(socket, LiveProtocolCodec.BuildToolCall(clientCalls), ct).ConfigureAwait(false);
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+
+            foreach ((LlmToolCall call, TaskCompletionSource<ClientToolResponse> tcs) in waiters)
+            {
+                try
+                {
+                    ClientToolResponse resp = await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                    responseMap[call.Id] = resp;
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    _pendingTools.TryRemove(call.Id, out _);
+                    _logger.LogWarning("Timeout toolResponse pour {Name} ({Id}).", call.Name, call.Id);
+                    responseMap[call.Id] = new ClientToolResponse(call.Id, call.Name, "timeout", Array.Empty<byte[]>());
+                }
+            }
+        }
 
         var results = new List<ClientToolResponse>(calls.Count);
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
-
-        foreach ((LlmToolCall call, TaskCompletionSource<ClientToolResponse> tcs) in waiters)
+        foreach (LlmToolCall call in calls)
         {
-            try
+            if (responseMap.TryGetValue(call.Id, out ClientToolResponse? r))
             {
-                ClientToolResponse resp = await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
-                results.Add(resp);
-            }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            {
-                _pendingTools.TryRemove(call.Id, out _);
-                _logger.LogWarning("Timeout toolResponse pour {Name} ({Id}).", call.Name, call.Id);
-                results.Add(new ClientToolResponse(call.Id, call.Name, "timeout", Array.Empty<byte[]>()));
+                results.Add(r);
             }
         }
         return results;

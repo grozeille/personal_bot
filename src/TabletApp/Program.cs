@@ -26,6 +26,15 @@ internal static class Program
     /// <summary>Flag --record-debug : enregistre les tours (WAV + sidecar) en local.</summary>
     internal static bool RecordDebug { get; private set; }
 
+    /// <summary>Flag --charm [host] : force l'activation du mode Muse Charm (avec surcharge d'hôte optionnelle, ex. 127.0.0.1).</summary>
+    internal static string? CharmHostOverride { get; private set; }
+
+    /// <summary>Flag --no-charm : désactive le flux 3D Charm (force le visage 2D SkiaSharp).</summary>
+    internal static bool CharmDisabled { get; private set; }
+
+    /// <summary>Flag --debug-hud : affiche le HUD debug Charm dès le démarrage.</summary>
+    internal static bool CharmDebugHud { get; private set; }
+
     [STAThread]
     private static void Main(string[] args)
     {
@@ -442,6 +451,15 @@ internal static class Program
         AutoVoiceTest = args.Contains("--voice-test");
         AutoDiscuss = args.Contains("--discuter");
         RecordDebug = args.Contains("--record-debug");
+        CharmDisabled = args.Contains("--no-charm");
+        CharmDebugHud = args.Contains("--debug-hud");
+        int charmIdx = Array.IndexOf(args, "--charm");
+        if (charmIdx >= 0)
+        {
+            CharmHostOverride = charmIdx + 1 < args.Length && !args[charmIdx + 1].StartsWith("--")
+                ? args[charmIdx + 1]
+                : "127.0.0.1";
+        }
 
         ApplicationConfiguration.Initialize();
         Application.Run(new MainForm());

@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using TabletApp.AI;
+using TabletApp.Charm;
 using TabletApp.Gestures;
 using TabletApp.UI;
 using TabletApp.Update;
@@ -26,8 +28,16 @@ internal sealed class MainForm : Form
     };
 
     private readonly RobotFaceRenderer _face;
+    private readonly CharmOptions _charmOptions;
+    private readonly CharmAvatarView _charmView;
+    private readonly CharmEventsClient _charmEvents;
+    private readonly DeviceSensors _sensors;
+    private readonly TouchGestureClassifier _touchClassifier = new();
+    private readonly Stopwatch _uiClock = Stopwatch.StartNew();
     private readonly System.Windows.Forms.Timer _titleTimer;
     private readonly System.Windows.Forms.Timer _updateTimer;
+    private readonly System.Windows.Forms.Timer _approvalTimer;
+    private DateTime _conversationStartedAtUtc = DateTime.MinValue;
     private readonly ConfirmDialog _confirm = new();
     private readonly RobotUpdater _updater;
     private readonly TapMessageFilter _tapFilter;
@@ -86,9 +96,60 @@ internal sealed class MainForm : Form
         }
 
         _face = new RobotFaceRenderer { Dock = DockStyle.Fill };
-        Controls.Add(_face);
-        _face.YawnStarted += () => _ = PlaySoundAsync("baillement");
-        _face.WokeUp += () => _ = PlaySoundAsync("reveil");
+        _charmOptions = CharmOptions.Load(
+            cliHostOverride: Program.CharmHostOverride,
+            cliDisabled: Program.CharmDisabled);
+        if (Program.CharmDebugHud)
+        {
+            _charmOptions = _charmOptions with { DebugHud = true };
+        }
+        _charmView = new CharmAvatarView(_charmOptions, _face);
+        Controls.Add(_charmView);
+
+        _face.YawnStarted += () =>
+        {
+            _ = PlaySoundAsync("baillement");
+            _charmView.NotifyExpression(RobotExpression.Tired);
+        };
+        _face.WokeUp += () =>
+        {
+            _ = PlaySoundAsync("reveil");
+            _charmView.NotifyExpression(RobotExpression.Neutral);
+        };
+
+        _charmEvents = new CharmEventsClient(_charmOptions);
+        _charmEvents.ConnectionChanged += connected => Ui(() => _charmView.SetEventsConnected(connected));
+        _charmEvents.ProactivePingReceived += ping => Ui(() => OnProactivePingReceived(ping));
+        _charmEvents.ApprovalRequestReceived += req => Ui(() => OnApprovalRequestReceived(req));
+        _charmEvents.TasksUpdated += tasks => Ui(() =>
+        {
+            _charmView.Overlay.SetTasks(tasks);
+            _charmView.RefreshOverlay();
+        });
+        _charmEvents.AvatarStateReceived += (emotion, speaking, rms) => Ui(() =>
+        {
+            _charmView.NotifyEmotion(emotion);
+            _charmView.NotifySpeech(speaking, rms);
+        });
+        if (_charmOptions.Enabled)
+        {
+            _charmEvents.Start();
+        }
+
+        _sensors = new DeviceSensors(_charmOptions.ShakeThresholdG);
+        _sensors.Shaken += intensity => Ui(() => OnDeviceShaken(intensity));
+        _sensors.FlipChanged += faceDown => Ui(() => OnDeviceFlipChanged(faceDown));
+        _sensors.OrientationChanged += angle => Ui(() => OnDeviceOrientationChanged(angle));
+        _sensors.PowerChanged += (plugged, pct, lowAlert) => Ui(() => OnDevicePowerChanged(plugged, pct, lowAlert));
+        if (_charmOptions.SensorsEnabled)
+        {
+            _sensors.Start();
+        }
+        _charmView.SetSensorHudSummary(_sensors.BuildHudSummary());
+
+        _approvalTimer = new System.Windows.Forms.Timer { Interval = 250 };
+        _approvalTimer.Tick += (_, _) => CheckApprovalExpiration();
+        _approvalTimer.Start();
 
         UpdateOptions options = UpdateOptions.Load();
         _updater = new RobotUpdater(new VelopackUpdateSource(options.Source));
@@ -111,20 +172,42 @@ internal sealed class MainForm : Form
             {
                 _face.NotifyActivity(wake: false);
                 _face.FallAsleep();
+                _charmView.NotifyExpression(RobotExpression.Sleep);
             }
             else if (e.KeyCode == Keys.W)
             {
                 _face.WakeUp();
+                _charmView.NotifyExpression(RobotExpression.Neutral);
+            }
+            else if (e.KeyCode == Keys.F3)
+            {
+                _charmView.ToggleDebugHud();
+            }
+            else if (e.KeyCode == Keys.F6)
+            {
+                _sensors.SimulateShake(1.8);
+            }
+            else if (e.KeyCode == Keys.F7)
+            {
+                _sensors.SimulateFlipToggle();
+            }
+            else if (e.KeyCode == Keys.F8)
+            {
+                _sensors.SimulatePowerToggle();
+            }
+            else if (e.KeyCode == Keys.F9)
+            {
+                _ = TriggerDevProactivePingAsync();
             }
             else if (e.KeyCode == Keys.F11)
             {
                 _confirm.Cancel();
-                _face.SetExpression(RobotExpression.Thinking);
+                SetFaceAndCharmExpression(RobotExpression.Thinking);
             }
             else if (e.KeyCode == Keys.F12)
             {
                 _confirm.Cancel();
-                _face.SetExpression(RobotExpression.Shocked);
+                SetFaceAndCharmExpression(RobotExpression.Shocked);
             }
             else if (e.KeyCode == Keys.U)
             {
@@ -139,13 +222,13 @@ internal sealed class MainForm : Form
             else if (e.KeyCode == Keys.C)
             {
                 _confirm.Cancel();
-                _face.SetExpression(RobotExpression.Confirm);
+                SetFaceAndCharmExpression(RobotExpression.Confirm);
             }
             else if (e.KeyCode == Keys.B)
             {
                 // Dev : aperçu du visage occupé (l'enrôlement l'affiche seul).
                 _confirm.Cancel();
-                _face.SetExpression(RobotExpression.Busy);
+                SetFaceAndCharmExpression(RobotExpression.Busy);
             }
             else if (e.KeyCode == Keys.I)
             {
@@ -170,14 +253,17 @@ internal sealed class MainForm : Form
             else if (Digit(e.KeyCode) is { } digit)
             {
                 _confirm.Cancel();
-                _face.SetExpression(ExpressionKeys[digit]);
+                SetFaceAndCharmExpression(ExpressionKeys[digit]);
             }
         };
 
         _titleTimer = new System.Windows.Forms.Timer { Interval = 1000 };
         _titleTimer.Tick += (_, _) =>
         {
-            Text = $"Robot Companion — {_face.Fps} FPS"
+            string charmTag = _charmOptions.Enabled
+                ? (_charmView.Is3DActive ? $"3D {_charmView.DisplayFps:F0} FPS (vid {_charmView.VideoFps:F0})" : $"2D Repli {_face.Fps} FPS")
+                : $"{_face.Fps} FPS";
+            Text = $"Muse Charm — {charmTag}"
                 + (_updater.UpdateAvailable ? " — MAJ !" : "")
                 + (_iconPreview ? " — APERÇU" : "");
             if (!_chatRunning && _face.UnoTable is not null && !_unoSession.ShouldKeepTableVisible(_uno, DateTime.Now))
@@ -248,6 +334,10 @@ internal sealed class MainForm : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        _approvalTimer.Stop();
+        _approvalTimer.Dispose();
+        _sensors.Dispose();
+        _charmEvents.Dispose();
         _wake?.Dispose();
         _wake = null;
         Application.RemoveMessageFilter(_tapFilter);
@@ -625,6 +715,7 @@ internal sealed class MainForm : Form
                     {
                         _face.SetExpression(parsed);
                     }
+                    _charmView.NotifyEmotion(emotion);
                     VoiceLog.Info($"Emotion : {emotion}.");
                 }),
                 OnGesture: gesture => { _ = RunHeadTestAsync(gesture); },
@@ -650,8 +741,20 @@ internal sealed class MainForm : Form
                     _memory.AppendRobot(text);
                     VoiceLog.Info($"Robot : {text}");
                 },
-                OnSpeaking: speaking => Ui(() => _face.Speaking = speaking),
-                OnGlow: glow => Ui(() => _face.Glow = glow),
+                OnSpeaking: speaking => Ui(() =>
+                {
+                    _face.Speaking = speaking;
+                    _charmView.NotifySpeech(speaking, speaking ? 0.25 : 0.0);
+                }),
+                OnGlow: glow => Ui(() =>
+                {
+                    _face.Glow = glow;
+                    _charmView.NotifyListening(glow == VoiceGlow.Listening);
+                    if (glow == VoiceGlow.Thinking)
+                    {
+                        _charmView.NotifyEmotion("thinking");
+                    }
+                }),
                 OnUserSpeech: () => Ui(() => _face.NotifyActivity()),
                 OnLog: VoiceLog.Info,
                 OnTakePhoto: async (camera, ct) =>
@@ -1066,7 +1169,13 @@ internal sealed class MainForm : Form
                 {
                     EndUnoGame("demandé par l'enfant");
                     return "Les cartes de Uno sont rangées et ton visage est de nouveau affiché.";
-                }),
+                },
+                OnSpeechRms: rms => _charmView.NotifySpeech(true, rms),
+                OnCustomizeAvatar: (avatar, outfit, theme) => Ui(() =>
+                {
+                    _charmView.Client.SendCustomize(avatar, outfit, theme);
+                    _ = _charmEvents.UpdateProfileAsync(avatar, outfit, theme);
+                })),
             voiceName: LiveProtocol.ResolveVoice());
         _liveSession = session;
         session.Greeting = LiveSession.SelectGreeting(resume, resumingUno);
@@ -1221,6 +1330,9 @@ internal sealed class MainForm : Form
             return;
         }
         _chatRunning = true;
+        _conversationStartedAtUtc = DateTime.UtcNow;
+        _charmView.Overlay.SetInConversation(true);
+        _charmView.RefreshOverlay();
         _chatCts = new CancellationTokenSource();
         _confirm.Cancel();
         _face.Concentrated = true;
@@ -1287,6 +1399,10 @@ internal sealed class MainForm : Form
             }
             _wake?.Start();
             _chatRunning = false;
+            _charmView.Overlay.SetInConversation(false);
+            _charmView.NotifyListening(false);
+            _charmView.NotifySpeech(false, 0.0);
+            _charmView.RefreshOverlay();
             _chatCts?.Dispose();
             _chatCts = null;
             if (_pendingCalibration)
@@ -1407,14 +1523,256 @@ internal sealed class MainForm : Form
         }
     }
 
-    private void OnTapDown()
+    private void SetFaceAndCharmExpression(RobotExpression expr)
     {
-        // Tout toucher est une activité (réveille sur tablette sans clavier).
+        _face.SetExpression(expr);
+        _charmView.NotifyExpression(expr);
+    }
+
+    private void OnDeviceShaken(double intensity)
+    {
+        VoiceLog.Info($"Capteur : secousse détectée ({intensity:F2} G).");
         _face.NotifyActivity();
-        // Que des taps simples : pas d'appui long (Windows le promeut en
-        // clic droit sur la tablette). Coin haut-gauche = sortir (toujours),
-        // icône haut-droite = maj (si affichée).
-        Point location = PointToClient(MousePosition);
+        SetFaceAndCharmExpression(RobotExpression.Dizzy);
+        _charmView.Client.SendShake(intensity);
+        _charmView.SetSensorHudSummary(_sensors.BuildHudSummary());
+        _ = PlaySoundAsync("oops");
+    }
+
+    private void OnDeviceFlipChanged(bool faceDown)
+    {
+        VoiceLog.Info(faceDown ? "Capteur : tablette retournée face contre table (mode silencieux/veille)." : "Capteur : tablette relevée.");
+        _charmView.Client.SendFlip(faceDown);
+        _charmView.SetSensorHudSummary(_sensors.BuildHudSummary());
+        _ = _charmEvents.SendContextUpdateAsync(_sensors.BatteryPercent, _sensors.IsPlugged, faceDown ? "face_down" : "awake");
+        if (faceDown)
+        {
+            _face.FallAsleep();
+            _charmView.Client.SendSleepMode(true);
+            if (_chatRunning && _chatCts is not null)
+            {
+                _chatCts.Cancel();
+            }
+        }
+        else
+        {
+            _face.WakeUp();
+            _charmView.Client.SendSleepMode(false);
+        }
+    }
+
+    private void OnDeviceOrientationChanged(int angle)
+    {
+        VoiceLog.Info($"Capteur : orientation {angle}°.");
+        _charmView.Client.SendOrientation(angle);
+        _charmView.SetSensorHudSummary(_sensors.BuildHudSummary());
+        if (angle == 180)
+        {
+            SetFaceAndCharmExpression(RobotExpression.Shocked);
+            _ = PlaySoundAsync("oops");
+        }
+    }
+
+    private void OnDevicePowerChanged(bool plugged, int batteryPct, bool lowBatteryAlert)
+    {
+        VoiceLog.Info($"Capteur : chargeur={(plugged ? "branché" : "débranché")}, batterie={batteryPct}%.");
+        _charmView.Client.SendPower(plugged, batteryPct);
+        _charmView.SetSensorHudSummary(_sensors.BuildHudSummary());
+        _ = _charmEvents.SendContextUpdateAsync(batteryPct, plugged, _sensors.IsFaceDown ? "face_down" : "awake");
+        if (plugged)
+        {
+            _face.NotifyActivity();
+            SetFaceAndCharmExpression(RobotExpression.Happy);
+            _charmView.NotifyEmotion("charging", 3200);
+            _ = PlaySoundAsync("giggle");
+        }
+        else if (lowBatteryAlert)
+        {
+            SetFaceAndCharmExpression(RobotExpression.Tired);
+            _ = PlaySoundAsync("sad");
+            _ = SpeakCharmTextAsync("Oups, ma batterie est un peu fatiguée. Tu peux me brancher ?");
+        }
+    }
+
+    private void OnProactivePingReceived(CharmProactivePing ping)
+    {
+        VoiceLog.Info($"Charm ping proactif [{ping.Kind}] : {ping.Title}");
+        _face.NotifyActivity();
+        _charmView.Overlay.SetPendingPing(ping);
+        _charmView.RefreshOverlay();
+        _charmView.NotifyEmotion(ping.Emotion, 4000);
+        _charmView.Client.SendAlert(true, ping.Kind);
+        if (ExpressionController.TryParse(ping.Emotion, out RobotExpression parsed))
+        {
+            _face.SetExpression(parsed);
+        }
+        if (!string.IsNullOrWhiteSpace(ping.Sound))
+        {
+            _ = PlaySoundAsync(ping.Sound);
+        }
+        if (ping.AutoSpeak && !_chatRunning && !_voiceRunning && !string.IsNullOrWhiteSpace(ping.SpokenSummary))
+        {
+            _ = OpenPendingPingAsync(ping);
+        }
+    }
+
+    private async Task OpenPendingPingAsync(CharmProactivePing ping)
+    {
+        _charmView.Overlay.SetPendingPing(null);
+        _charmView.RefreshOverlay();
+        _charmView.Client.SendAlert(false, ping.Kind);
+        _ = _charmEvents.SendPingAckAsync(ping.Id, "opened");
+        if (!string.IsNullOrWhiteSpace(ping.SpokenSummary))
+        {
+            await SpeakCharmTextAsync(ping.SpokenSummary).ConfigureAwait(false);
+        }
+    }
+
+    private void OnApprovalRequestReceived(CharmApprovalRequest req)
+    {
+        VoiceLog.Info($"Charm approbation demandée [{req.Id}] : {req.Title} ({req.TimeoutSeconds}s)");
+        _face.NotifyActivity();
+        _charmView.Overlay.SetActiveApproval(req);
+        _charmView.RefreshOverlay();
+        SetFaceAndCharmExpression(RobotExpression.Confirm);
+        _ = PlaySoundAsync("curious");
+        if (!_chatRunning && !_voiceRunning && !string.IsNullOrWhiteSpace(req.Summary))
+        {
+            _ = SpeakCharmTextAsync(req.Summary);
+        }
+    }
+
+    private void ResolveActiveApproval(bool approved)
+    {
+        CharmApprovalRequest? active = _charmView.Overlay.Capture().ActiveApproval;
+        if (active is null)
+        {
+            return;
+        }
+        _charmView.Overlay.SetActiveApproval(null);
+        _charmView.RefreshOverlay();
+        _ = _charmEvents.SendApprovalResponseAsync(active.Id, approved);
+        SetFaceAndCharmExpression(approved ? RobotExpression.Happy : RobotExpression.Neutral);
+        _ = PlaySoundAsync(approved ? "giggle" : "sad");
+        VoiceLog.Info($"Charm approbation [{active.Id}] : {(approved ? "APPROUVÉE" : "REFUSÉE")}.");
+    }
+
+    private void CheckApprovalExpiration()
+    {
+        CharmApprovalRequest? active = _charmView.Overlay.Capture().ActiveApproval;
+        if (active is not null && active.IsExpired(DateTime.UtcNow))
+        {
+            _charmView.Overlay.SetActiveApproval(null);
+            _charmView.RefreshOverlay();
+            SetFaceAndCharmExpression(RobotExpression.Neutral);
+            VoiceLog.Info($"Charm approbation [{active.Id}] expirée (fail-safe 30 s).");
+        }
+    }
+
+    private async Task TriggerDevProactivePingAsync()
+    {
+        bool sentViaServer = await _charmEvents.TriggerTestPingAsync().ConfigureAwait(true);
+        if (!sentViaServer)
+        {
+            // Mode hors-ligne : simule localement un ping proactif pour tester le badge cloche & la lecture au tap.
+            OnProactivePingReceived(new CharmProactivePing(
+                Id: $"dev_{Guid.NewGuid():N}"[..10],
+                Kind: "reminder",
+                Title: "Goûter dans 5 minutes",
+                SpokenSummary: "Coucou ! Il est l'heure du goûter dans cinq minutes.",
+                Emotion: "happy",
+                Sound: "giggle",
+                AutoSpeak: false,
+                ReceivedAtUtc: DateTime.UtcNow));
+        }
+    }
+
+    private async Task SpeakCharmTextAsync(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+        try
+        {
+            byte[]? wav = await TrySpeakViaLocalServerAsync(text, CancellationToken.None).ConfigureAwait(false);
+            if (wav is null && GeminiKey.Resolve() is { Length: > 0 } key)
+            {
+                wav = await new GeminiSpeech(key).SpeakAsync(text, CancellationToken.None).ConfigureAwait(false);
+            }
+            if (wav is { Length: > 44 })
+            {
+                Ui(() =>
+                {
+                    _face.Speaking = true;
+                    _charmView.NotifySpeech(true, 0.45);
+                });
+                try
+                {
+                    await NAudioVoice.PlayAsync(wav, CancellationToken.None).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Ui(() =>
+                    {
+                        _face.Speaking = false;
+                        _charmView.NotifySpeech(false, 0.0);
+                    });
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            VoiceLog.Info($"Synthèse proactive impossible : {ex.Message}");
+        }
+    }
+
+    private async Task CaptureQuickPhotoAsync()
+    {
+        try
+        {
+            VoiceLog.Info("Photo rapide : capture caméra arrière (Back)...");
+            _ = PlaySoundAsync("curious");
+            var photo = await TabletApp.Vision.CameraCapture.CaptureJpegWithInfoAsync(
+                TabletApp.Vision.CameraFacing.Back, ct: CancellationToken.None).ConfigureAwait(false);
+            VoiceLog.Info($"Photo rapide capturée ({photo.DeviceName}) : {photo.Jpeg.Length / 1024} Ko.");
+            if (_liveSession is { } live)
+            {
+                await live.SendQuickPhotoAsync(photo.Jpeg, "Regarde ce que je viens de te montrer en photo !").ConfigureAwait(false);
+            }
+            else if (!_chatRunning && !_voiceRunning)
+            {
+                // Lance une session vocale si aucune n'était active.
+                Ui(() => _ = RunConversationAsync());
+            }
+        }
+        catch (Exception ex)
+        {
+            VoiceLog.Info($"Photo rapide impossible : {ex.Message}");
+            _ = PlaySoundAsync("oops");
+        }
+    }
+
+    private void OnPointerDown(Point location)
+    {
+        _face.NotifyActivity();
+
+        // 1. Overlays prioritaires (approbation ✗ / ✓, tiroir personnalisation, cloche, caméra rapide)
+        CharmOverlayHit hit = CharmOverlayPainter.HitTest(_charmView.Overlay, location.X, location.Y, ClientSize.Width, ClientSize.Height);
+        if (hit.Kind != CharmOverlayHitKind.None)
+        {
+            HandleOverlayHit(hit);
+            _touchClassifier.Reset();
+            return;
+        }
+        if (_charmView.Overlay.Capture().ActiveApproval is not null)
+        {
+            // Bloque les autres taps tant qu'une approbation modale est affichée.
+            _touchClassifier.Reset();
+            return;
+        }
+
+        // 2. Dialogue de confirmation système existant (Quitter / MAJ) + zones coins
         if (_confirm.Active)
         {
             (float vx, float vy) = FacePainter.ToView(
@@ -1422,7 +1780,7 @@ internal sealed class MainForm : Form
             switch (_confirm.Tap(vx, vy))
             {
                 case ConfirmTap.Cancelled:
-                    _face.SetExpression(_confirm.Previous);
+                    SetFaceAndCharmExpression(_confirm.Previous);
                     break;
                 case ConfirmTap.Confirmed:
                     if (_confirm.Purpose == ConfirmPurpose.Quit)
@@ -1431,7 +1789,7 @@ internal sealed class MainForm : Form
                     }
                     else
                     {
-                        _face.SetExpression(_confirm.Previous);
+                        SetFaceAndCharmExpression(_confirm.Previous);
                         if (!_applying)
                         {
                             _ = DownloadAndApplyAsync();
@@ -1441,40 +1799,173 @@ internal sealed class MainForm : Form
                 case ConfirmTap.Ignored:
                     break;
             }
+            _touchClassifier.Reset();
             return;
         }
+
         if (ConfirmDialog.QuitHit(location))
         {
             _confirm.Show(_face.CurrentExpression, ConfirmPurpose.Quit);
-            _face.SetExpression(RobotExpression.Confirm);
+            SetFaceAndCharmExpression(RobotExpression.Confirm);
+            _touchClassifier.Reset();
+            return;
         }
-        else if (_face.UpdateAvailable && !_applying
-            && ConfirmDialog.IconHit(location, ClientSize.Width))
+        if (_face.UpdateAvailable && !_applying && ConfirmDialog.IconHit(location, ClientSize.Width))
         {
             _confirm.Show(_face.CurrentExpression, ConfirmPurpose.Update);
-            _face.SetExpression(RobotExpression.Confirm);
+            SetFaceAndCharmExpression(RobotExpression.Confirm);
+            _touchClassifier.Reset();
+            return;
         }
-        else if (_chatRunning)
+
+        _touchClassifier.OnPointerDown(location.X, location.Y, _uiClock.Elapsed);
+    }
+
+    private void OnPointerMove(Point location)
+    {
+        TouchGestureResult res = _touchClassifier.OnPointerMove(location.X, location.Y, ClientSize.Width, ClientSize.Height, _uiClock.Elapsed);
+        if (res.Kind != TouchGestureKind.None)
         {
-            // Tap pendant une discussion : réflexion/parole -> retour écoute,
-            // écoute -> fin de discussion.
-            TapConversation();
-        }
-        else if (!_voiceRunning && !_applying)
-        {
-            // Tap sur le visage (pas de clavier sur tablette) : discuter.
-            _ = RunConversationAsync();
+            HandleTouchGesture(res);
         }
     }
 
+    private void OnPointerUp(Point location)
+    {
+        TouchGestureResult res = _touchClassifier.OnPointerUp(location.X, location.Y, ClientSize.Width, ClientSize.Height, _uiClock.Elapsed);
+        if (res.Kind != TouchGestureKind.None)
+        {
+            HandleTouchGesture(res);
+        }
+    }
+
+    private void HandleOverlayHit(CharmOverlayHit hit)
+    {
+        switch (hit.Kind)
+        {
+            case CharmOverlayHitKind.ApprovalReject:
+                ResolveActiveApproval(false);
+                break;
+            case CharmOverlayHitKind.ApprovalConfirm:
+                ResolveActiveApproval(true);
+                break;
+            case CharmOverlayHitKind.BellBadge:
+                if (_charmView.Overlay.Capture().PendingPing is { } ping)
+                {
+                    _ = OpenPendingPingAsync(ping);
+                }
+                break;
+            case CharmOverlayHitKind.QuickPhotoButton:
+                _ = CaptureQuickPhotoAsync();
+                break;
+            case CharmOverlayHitKind.DrawerClose:
+                _charmView.Overlay.SetDrawerOpen(false);
+                _charmView.RefreshOverlay();
+                break;
+            case CharmOverlayHitKind.SelectAvatar when !string.IsNullOrWhiteSpace(hit.Value):
+                _charmView.Overlay.SetCustomization(hit.Value, "", "");
+                _charmView.Client.SendCustomize(avatar: hit.Value);
+                _ = _charmEvents.UpdateProfileAsync(avatar: hit.Value);
+                _charmView.RefreshOverlay();
+                break;
+            case CharmOverlayHitKind.SelectOutfit when !string.IsNullOrWhiteSpace(hit.Value):
+                _charmView.Overlay.SetCustomization("", hit.Value, "");
+                _charmView.Client.SendCustomize(outfit: hit.Value);
+                _ = _charmEvents.UpdateProfileAsync(outfit: hit.Value);
+                _charmView.RefreshOverlay();
+                break;
+            case CharmOverlayHitKind.SelectTheme when !string.IsNullOrWhiteSpace(hit.Value):
+                _charmView.Overlay.SetCustomization("", "", hit.Value);
+                _charmView.Client.SendCustomize(theme: hit.Value);
+                _ = _charmEvents.UpdateProfileAsync(theme: hit.Value);
+                _charmView.RefreshOverlay();
+                break;
+            case CharmOverlayHitKind.CancelTask when !string.IsNullOrWhiteSpace(hit.Value):
+                _ = CancelDrawerTaskAsync(hit.Value);
+                break;
+        }
+    }
+
+    private async Task CancelDrawerTaskAsync(string taskId)
+    {
+        await _charmEvents.CancelTaskAsync(taskId).ConfigureAwait(true);
+        IReadOnlyList<CharmTaskCard> refreshed = await _charmEvents.FetchTasksAsync().ConfigureAwait(true);
+        _charmView.Overlay.SetTasks(refreshed);
+        _charmView.RefreshOverlay();
+    }
+
+    private void HandleTouchGesture(TouchGestureResult gesture)
+    {
+        switch (gesture.Kind)
+        {
+            case TouchGestureKind.SwipeFromRightEdge:
+                bool nextOpen = !_charmView.Overlay.Capture().DrawerOpen;
+                _charmView.Overlay.SetDrawerOpen(nextOpen);
+                _charmView.RefreshOverlay();
+                if (nextOpen)
+                {
+                    _ = RefreshDrawerTasksAsync();
+                }
+                break;
+
+            case TouchGestureKind.SwipeDown:
+                _ = CaptureQuickPhotoAsync();
+                break;
+
+            case TouchGestureKind.Pet:
+                VoiceLog.Info($"Fidget : caresse ({gesture.NormX:F2}, {gesture.NormY:F2}).");
+                _charmView.Client.SendTouch("pet", gesture.NormX, gesture.NormY);
+                SetFaceAndCharmExpression(RobotExpression.Love);
+                _ = PlaySoundAsync("giggle");
+                break;
+
+            case TouchGestureKind.Tickle:
+                VoiceLog.Info($"Fidget : chatouille ({gesture.NormX:F2}, {gesture.NormY:F2}).");
+                // Si le premier tap vient à peine de lancer la voix (< 900 ms), on l'annule pour rester en mode jeu/fidget.
+                if (_chatRunning && (DateTime.UtcNow - _conversationStartedAtUtc).TotalMilliseconds < 1100 && _chatCts is not null)
+                {
+                    _chatCts.Cancel();
+                }
+                _charmView.Client.SendTouch("tickle", gesture.NormX, gesture.NormY);
+                SetFaceAndCharmExpression(RobotExpression.Laugh);
+                _ = PlaySoundAsync("giggle");
+                break;
+
+            case TouchGestureKind.Tap:
+                if (_charmView.Overlay.Capture().PendingPing is { } ping)
+                {
+                    _ = OpenPendingPingAsync(ping);
+                    return;
+                }
+                if (_chatRunning)
+                {
+                    TapConversation();
+                }
+                else if (!_voiceRunning && !_applying)
+                {
+                    _ = RunConversationAsync();
+                }
+                break;
+        }
+    }
+
+    private async Task RefreshDrawerTasksAsync()
+    {
+        IReadOnlyList<CharmTaskCard> tasks = await _charmEvents.FetchTasksAsync().ConfigureAwait(true);
+        _charmView.Overlay.SetTasks(tasks);
+        _charmView.RefreshOverlay();
+    }
+
     /// <summary>
-    /// Les touchers/clics arrivent au contrôle sous le doigt (le canvas), pas au
-    /// formulaire : ce filtre les intercepte au niveau applicatif pour les
-    /// taps (sortie en haut-gauche, maj en haut-droite puis yeux).
+    /// Les touchers/clics arrivent au contrôle sous le doigt (canvas 2D ou D3D11), pas au
+    /// formulaire : ce filtre intercepte DOWN/MOVE/UP au niveau applicatif pour les gestes Fidget,
+    /// overlays tactiles et coins système.
     /// </summary>
     private sealed class TapMessageFilter : IMessageFilter
     {
         private const int WM_LBUTTONDOWN = 0x0201;
+        private const int WM_MOUSEMOVE = 0x0200;
+        private const int WM_LBUTTONUP = 0x0202;
 
         private readonly MainForm _form;
 
@@ -1485,9 +1976,26 @@ internal sealed class MainForm : Form
 
         public bool PreFilterMessage(ref Message m)
         {
-            if (m.Msg == WM_LBUTTONDOWN)
+            if (m.Msg is WM_LBUTTONDOWN or WM_MOUSEMOVE or WM_LBUTTONUP)
             {
-                _form.OnTapDown();
+                Control? target = Control.FromHandle(m.HWnd);
+                if (target is null || (target != _form && !_form.Contains(target)))
+                {
+                    return false;
+                }
+                Point location = _form.PointToClient(MousePosition);
+                if (m.Msg == WM_LBUTTONDOWN)
+                {
+                    _form.OnPointerDown(location);
+                }
+                else if (m.Msg == WM_MOUSEMOVE)
+                {
+                    _form.OnPointerMove(location);
+                }
+                else if (m.Msg == WM_LBUTTONUP)
+                {
+                    _form.OnPointerUp(location);
+                }
             }
             return false;
         }

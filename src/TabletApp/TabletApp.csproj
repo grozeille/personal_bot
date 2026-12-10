@@ -64,6 +64,9 @@
     <EmbeddedResource Include="..\..\docs\uno-atlas\atlas.json">
       <LogicalName>TabletApp.UnoAtlas.atlas.json</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Include="Charm\Shaders\CharmDisplay.hlsl">
+      <LogicalName>TabletApp.Charm.Shaders.CharmDisplay.hlsl</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
 
   <ItemGroup>
@@ -74,6 +77,10 @@
     <PackageReference Include="NAudio" Version="2.3.0" />
     <PackageReference Include="org.k2fsa.sherpa.onnx" Version="2.0.2" />
     <PackageReference Include="org.k2fsa.sherpa.onnx.runtime.win-x86" Version="2.0.2" />
+    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
+    <PackageReference Include="Vortice.D3DCompiler" Version="3.8.3" />
+    <PackageReference Include="Vortice.MediaFoundation" Version="3.8.3" />
   </ItemGroup>
 
 </Project>

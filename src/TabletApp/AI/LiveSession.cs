@@ -66,7 +66,9 @@ internal sealed record LiveCallbacks(
     Func<string>? OnUnoEndGame = null,
     Func<string>? OnGetDateTime = null,
     Func<CancellationToken, Task<string>>? OnGetLocation = null,
-    Func<string?, string?, CancellationToken, Task<string>>? OnGetWeather = null);
+    Func<string?, string?, CancellationToken, Task<string>>? OnGetWeather = null,
+    Action<double>? OnSpeechRms = null,
+    Action<string?, string?, string?>? OnCustomizeAvatar = null);
 
 /// <summary>
 /// Session vocale Live : micro streamé, audio modèle joué, tools exécutés,
@@ -365,6 +367,7 @@ internal sealed class LiveSession
                 {
                     _player.PlayChunk(pcm);
                     Recorder?.AppendRobot(pcm);
+                    _events.OnSpeechRms?.Invoke(ComputeNormalizedRms(pcm));
                 }
             }
             if (update.InputTranscript is { } heard)
@@ -611,9 +614,12 @@ internal sealed class LiveSession
                         stop.Token).ConfigureAwait(false);
                     continue;
                 }
-                if (call.Name == "take_photo")
+                if (call.Name is "take_photo" or "capture_camera")
                 {
-                    string camera = string.Equals(call.Camera, "back", StringComparison.OrdinalIgnoreCase)
+                    string requestedCam = call.Name == "capture_camera"
+                        ? (call.Facing ?? "back")
+                        : (call.Camera ?? "front");
+                    string camera = string.Equals(requestedCam, "back", StringComparison.OrdinalIgnoreCase)
                         ? "back"
                         : "front";
                     string answer;
@@ -624,10 +630,13 @@ internal sealed class LiveSession
                         try
                         {
                             byte[] jpeg = await takePhoto(camera, timeout.Token).ConfigureAwait(false);
+                            string promptNote = string.IsNullOrWhiteSpace(call.Question)
+                                ? "Voici la photo prise à l'instant. Décris ce que tu vois directement."
+                                : $"Voici la photo prise à l'instant. Réponds directement à : {call.Question}";
                             await _socket.SendAsync(
                                 LiveProtocol.BuildToolResponse(
                                     call.Id, call.Name,
-                                    "Voici la photo prise à l'instant. Décris ce que tu vois directement.",
+                                    promptNote,
                                     jpeg),
                                 stop.Token).ConfigureAwait(false);
                             continue;
@@ -648,6 +657,14 @@ internal sealed class LiveSession
                     }
                     await _socket.SendAsync(
                         LiveProtocol.BuildToolResponse(call.Id, call.Name, answer),
+                        stop.Token).ConfigureAwait(false);
+                    continue;
+                }
+                if (call.Name == "customize_avatar")
+                {
+                    _events.OnCustomizeAvatar?.Invoke(call.Avatar, call.Outfit, call.Theme);
+                    await _socket.SendAsync(
+                        LiveProtocol.BuildToolResponse(call.Id, call.Name, "Avatar mis à jour !"),
                         stop.Token).ConfigureAwait(false);
                     continue;
                 }
@@ -973,6 +990,36 @@ internal sealed class LiveSession
             _events.OnGlow(TabletApp.UI.VoiceGlow.Listening);
             _events.OnLog("Live : réponse bloquée, micro rouvert.");
         }
+    }
+
+    /// <summary>Injecte une photo rapide (bouton caméra / swipe bas) directement dans la discussion vocale active.</summary>
+    public async Task SendQuickPhotoAsync(byte[] jpegBytes, string prompt = "Regarde ce que je te montre !")
+    {
+        if (jpegBytes is not { Length: > 0 })
+        {
+            return;
+        }
+        await SendAsync(LiveProtocol.BuildVideoFrame(jpegBytes)).ConfigureAwait(false);
+        await SendAsync(LiveProtocol.BuildClientTurn(prompt)).ConfigureAwait(false);
+    }
+
+    internal static double ComputeNormalizedRms(byte[] pcm16)
+    {
+        int samples = pcm16.Length / 2;
+        if (samples <= 0)
+        {
+            return 0.0;
+        }
+        double sumSq = 0.0;
+        for (int i = 0; i + 1 < pcm16.Length; i += 2)
+        {
+            short s = (short)(pcm16[i] | (pcm16[i + 1] << 8));
+            double norm = s / 32768.0;
+            sumSq += norm * norm;
+        }
+        double rms = Math.Sqrt(sumSq / samples);
+        // Normalise la voix parlée (~0.05..0.28) sur [0..1] pour un lip-sync vif et expressif.
+        return Math.Clamp(rms * 3.8, 0.0, 1.0);
     }
 
     private async Task SendAsync(string json)
