@@ -750,6 +750,8 @@ public sealed class MuseProtocolAndClientTests
         Assert.False(MuseTablet.UI.MuseTabletForm.LooksLikeFarewell("À plus tard, tu veux un dernier jeu ?"));
         Assert.False(MuseTablet.UI.MuseTabletForm.LooksLikeFarewell("Super, on joue au Uno !"));
         Assert.True(MuseTablet.UI.MuseTabletForm.IsNoiseOnlyReply("..."));
+        Assert.True(MuseTablet.UI.MuseTabletForm.IsNoiseOnlyReply("[SILENCE]"));
+        Assert.True(MuseTablet.UI.MuseTabletForm.IsNoiseOnlyReply(" [silence] "));
         Assert.False(MuseTablet.UI.MuseTabletForm.IsNoiseOnlyReply("Coucou !"));
     }
 

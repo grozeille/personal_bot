@@ -449,6 +449,22 @@ internal sealed class MuseTabletForm : Form
                 }
                 if (_recording) continue;
 
+                // Ignore silencieusement [SILENCE] (bruit de fond / hallucination Whisper) ou ponctuation seule
+                if (IsNoiseOnlyReply(reply.Text))
+                {
+                    AppendLog($"Ignored silent/noise reply: {reply.Text}");
+                    Ui(() =>
+                    {
+                        if (!_recording)
+                        {
+                            _renderer.CallState = MuseCallState.Idle;
+                            _renderer.StatusText = "En ligne — dis « Hey Patate » ou appuie";
+                        }
+                    });
+                    ResumeWakeWordIfIdle();
+                    continue;
+                }
+
                 // Intercepte le message anglais automatique de Meta ("Sorry, I can't chat in Icelandic yet...")
                 // provoqué par du bruit de fond ou une voix d'enfant mal transcrite : jamais de TTS anglais ni de boucle d'écoute !
                 if (IsUnsupportedLanguageReply(reply.Text))
@@ -743,8 +759,14 @@ internal sealed class MuseTabletForm : Form
     internal static bool IsNoiseOnlyReply(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return true;
+        string trimmed = text.Trim();
+        if (trimmed.Equals("[SILENCE]", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("SILENCE", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
         // Ex. "..." ou ponctuation seule générée sur du bruit de fond
-        return !text.Any(char.IsLetterOrDigit);
+        return !trimmed.Any(char.IsLetterOrDigit);
     }
 
     internal static bool LooksLikeFarewell(string? text)
