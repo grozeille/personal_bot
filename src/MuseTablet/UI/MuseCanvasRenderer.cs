@@ -198,6 +198,15 @@ internal sealed class MuseCanvasRenderer : IDisposable
         _emotionOverrideUntil = now + TimeSpan.FromSeconds(2.5);
     }
 
+    public void TriggerTickle(TimeSpan now)
+    {
+        _petPulse = 1.0;
+        _sleep.WakeUp(now);
+        _idle.NotifyActivity(now);
+        _expression.SetExpression(RobotExpression.Laugh, now);
+        _emotionOverrideUntil = now + TimeSpan.FromSeconds(2.8);
+    }
+
     public void TriggerShake(TimeSpan now)
     {
         _shakePulse = 1.0;

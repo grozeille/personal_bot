@@ -38,6 +38,7 @@ internal sealed class MuseDeviceTools
     private readonly string _appsDir;
     private readonly Func<string, CancellationToken, Task<byte[]?>> _imageFetcher;
     private readonly Func<string, CancellationToken, Task<MuseCameraCaptureResult>> _cameraCapturer;
+    private readonly MuseHeadController _head;
     private readonly object _unoLock = new();
 
     private static readonly Lazy<IReadOnlyList<byte[]>> EmbeddedProutSamples = new(LoadEmbeddedProutSamples);
@@ -60,7 +61,8 @@ internal sealed class MuseDeviceTools
         Func<DateTime>? now = null,
         string? appsDirectory = null,
         Func<string, CancellationToken, Task<byte[]?>>? imageFetcher = null,
-        Func<string, CancellationToken, Task<MuseCameraCaptureResult>>? cameraCapturer = null)
+        Func<string, CancellationToken, Task<MuseCameraCaptureResult>>? cameraCapturer = null,
+        MuseHeadController? headController = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -71,6 +73,7 @@ internal sealed class MuseDeviceTools
             : appsDirectory;
         _imageFetcher = imageFetcher ?? DefaultFetchImageAsync;
         _cameraCapturer = cameraCapturer ?? DefaultCaptureCameraAsync;
+        _head = headController ?? new MuseHeadController();
     }
 
     public bool IsUnoTableVisible
@@ -195,6 +198,12 @@ internal sealed class MuseDeviceTools
 
             case "camera.capture":
                 return await HandleCameraCaptureAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "head.gesture":
+                return await HandleHeadGestureAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "head.move":
+                return await HandleHeadMoveAsync(paramsEl, ct).ConfigureAwait(false);
 
             case "conversation.stop":
                 StopConversationRequested?.Invoke();
@@ -930,6 +939,74 @@ internal sealed class MuseDeviceTools
             ["facing"] = captured.Facing,
             ["camera"] = captured.DeviceName,
             ["bytes"] = captured.JpegBytes.Length,
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleHeadGestureAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? rawName = ReadString(paramsEl, "gesture") ?? ReadString(paramsEl, "name");
+        if (!MuseHeadController.TryGetGesture(rawName, out MuseHeadGesture gesture))
+        {
+            string allowed = string.Join(", ", MuseHeadController.AvailableGestureNames);
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = $"Geste inconnu '{rawName}'. Gestes disponibles : {allowed}",
+            };
+        }
+
+        if (!string.IsNullOrWhiteSpace(gesture.Expression))
+        {
+            EmotionSuggested?.Invoke(gesture.Expression);
+        }
+        if (!string.IsNullOrWhiteSpace(gesture.Sound))
+        {
+            string soundAlias = gesture.Sound.ToLowerInvariant() switch
+            {
+                "reveil" => "wow",
+                "baillement" => "snore",
+                var other => other,
+            };
+            if (RobotSounds.Render(soundAlias) is { Length: > 0 } pcm)
+            {
+                SoundRequested?.Invoke(new MuseSoundEffectRequest(soundAlias, pcm));
+            }
+        }
+
+        MuseHeadCommandResult headRes = await _head.SendMovesAsync(gesture.MovesJson, ct).ConfigureAwait(false);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["gesture"] = gesture.Name,
+            ["expression"] = gesture.Expression,
+            ["head_connected"] = headRes.Connected,
+            ["target"] = headRes.Target,
+            ["detail"] = headRes.ReplyOrReason,
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleHeadMoveAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        double? yaw = ReadDouble(paramsEl, "yaw");
+        double? pitch = ReadDouble(paramsEl, "pitch");
+        double? roll = ReadDouble(paramsEl, "roll");
+        if (yaw is null && pitch is null && roll is null)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "Spécifie au moins un angle parmi yaw, pitch ou roll (en degrés).",
+            };
+        }
+
+        MuseHeadCommandResult headRes = await _head.SendPoseAsync(yaw, pitch, roll, ct).ConfigureAwait(false);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["yaw"] = yaw,
+            ["pitch"] = pitch,
+            ["roll"] = roll,
+            ["head_connected"] = headRes.Connected,
+            ["target"] = headRes.Target,
+            ["detail"] = headRes.ReplyOrReason,
         });
     }
 

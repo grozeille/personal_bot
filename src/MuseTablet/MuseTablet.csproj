@@ -39,6 +39,9 @@
     <EmbeddedResource Include="..\TabletApp\Models\audio\prout-*.wav">
       <LogicalName>MuseTablet.Sounds.%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Include="..\TabletApp\Gestures\gestures.json">
+      <LogicalName>MuseTablet.Gestures.gestures.json</LogicalName>
+    </EmbeddedResource>
     <EmbeddedResource Include="..\..\docs\faces\parts\*.svg">
       <LogicalName>TabletApp.Faces.Parts.%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>

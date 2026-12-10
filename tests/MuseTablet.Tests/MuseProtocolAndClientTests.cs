@@ -1153,7 +1153,10 @@ public sealed class MuseProtocolAndClientTests
         // Verify conversation.stop tool is registered, documented in guide, and fires event
         Assert.Contains("\"conversation.stop\"", regJson);
         Assert.Contains("\"camera.capture\"", regJson);
+        Assert.Contains("\"head.gesture\"", regJson);
+        Assert.Contains("\"head.move\"", regJson);
         Assert.Contains("camera.capture", MuseCredentialStore.DefaultGuideMarkdown);
+        Assert.Contains("head.gesture", MuseCredentialStore.DefaultGuideMarkdown);
         Assert.Contains("uno.new_game", MuseCredentialStore.DefaultGuideMarkdown);
         Assert.Contains("JAMAIS de webapp", MuseCredentialStore.DefaultGuideMarkdown);
         Assert.Contains("conversation.stop", MuseCredentialStore.DefaultGuideMarkdown);
@@ -1206,6 +1209,73 @@ public sealed class MuseProtocolAndClientTests
         Assert.Equal(new[] { "front", "back" }, requestedFacings);
         Assert.Single(previews); // No second preview because show_preview=false
         Assert.Equal(2, capturedEvents.Count);
+    }
+
+    [Fact]
+    public async Task MuseDeviceTools_HeadGestureAndMove_LoadsEmbeddedGestures_And_SendsTcpJsonLines()
+    {
+        Assert.True(MuseHeadController.AvailableGestureNames.Count >= 6);
+        Assert.True(MuseHeadController.TryGetGesture("nod_yes", out _));
+        Assert.True(MuseHeadController.TryGetGesture("oui", out var nodAlias));
+        Assert.Equal("nod_yes", nodAlias.Name);
+
+        var sentLines = new List<string>();
+        var head = new MuseHeadController(
+            tcpSender: (_, _, line, _) => { sentLines.Add(line); return Task.FromResult("{\"ok\":true}"); },
+            endpointResolver: () => ("192.168.0.99", 9080));
+        var tools = new MuseDeviceTools(headController: head);
+
+        var emotions = new List<string>();
+        tools.EmotionSuggested += e => emotions.Add(e);
+
+        using JsonDocument gParams = JsonDocument.Parse("""{"gesture":"excited_wiggle"}""");
+        var gRes = await tools.TryExecuteAsync("head.gesture", gParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, gRes!["ok"]);
+        var gPayload = Assert.IsType<Dictionary<string, object?>>(gRes["payload"]);
+        Assert.Equal(true, gPayload["head_connected"]);
+        Assert.Contains("laugh", emotions);
+        Assert.Single(sentLines);
+        Assert.StartsWith("{\"moves\":[", sentLines[0]);
+        Assert.EndsWith("\n", sentLines[0]);
+
+        using JsonDocument mParams = JsonDocument.Parse("""{"yaw":-15,"pitch":10}""");
+        var mRes = await tools.TryExecuteAsync("head.move", mParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, mRes!["ok"]);
+        Assert.Equal(2, sentLines.Count);
+        Assert.Contains("\"yaw\":-15", sentLines[1]);
+        Assert.Contains("\"pitch\":10", sentLines[1]);
+    }
+
+    [Fact]
+    public void MuseLiveLink_DeduplicatesIdenticalAssistantReplyTextAcrossDifferentMessageIds()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "musetablet-dedup-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new MuseCredentialStore(tmpDir);
+            using var api = new MuseApiClient();
+            string sideUuid = MuseLiveLink.NormalizeSideChatUuid("muse-tablet", "gadget-540d1e");
+            var link = new MuseLiveLink(store, api, new MuseAvatarSync(store), sideChatSessionId: sideUuid);
+            var replies = new List<MuseAssistantReply>();
+            link.AssistantReplyCompleted += r => replies.Add(r);
+
+            var buffers = new System.Collections.Concurrent.ConcurrentDictionary<string, StringBuilder>();
+            string ev1 = JsonSerializer.Serialize(new { type = "event", @event = "delta.message_done", payload = new { session_id = sideUuid, message_id = "m1", display_text = "Coucou ! On joue ensemble ?" } });
+            string ev2 = JsonSerializer.Serialize(new { type = "event", @event = "message.assistant", payload = new { session_id = sideUuid, message_id = "m2", display_text = "  Coucou ! On joue ensemble ?  " } });
+            string ev3 = JsonSerializer.Serialize(new { type = "event", @event = "delta.message_done", payload = new { session_id = sideUuid, message_id = "m3", display_text = "Trop stylé !" } });
+
+            link.ProcessChatEventLine(ev1, buffers);
+            link.ProcessChatEventLine(ev2, buffers);
+            link.ProcessChatEventLine(ev3, buffers);
+
+            Assert.Equal(2, replies.Count);
+            Assert.Equal("m1", replies[0].MessageId);
+            Assert.Equal("m3", replies[1].MessageId);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        }
     }
 
     [Fact]

@@ -38,6 +38,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
 
     private readonly HashSet<string> _completedMessageIds = new(StringComparer.Ordinal);
     private readonly Queue<string> _completedOrder = new();
+    private readonly Queue<(string NormText, DateTime Utc)> _recentReplyTexts = new();
     private readonly ConcurrentDictionary<string, DateTime> _spaceFallbackRequested = new(StringComparer.OrdinalIgnoreCase);
     private readonly Func<string, CancellationToken, Task>? _textSenderOverride;
     private readonly object _seenLock = new();
@@ -824,6 +825,11 @@ internal sealed class MuseLiveLink : IAsyncDisposable
 
                 if (string.IsNullOrWhiteSpace(finalText)) return;
                 if (!TryMarkCompleted(msgId)) return;
+                if (IsRecentDuplicateReplyText(finalText))
+                {
+                    Log($"Ignored duplicate assistant reply text (msgId={msgId}): {finalText}");
+                    return;
+                }
 
                 TryDispatchAttachedImages(payload);
                 TranscriptUpdated?.Invoke(msgId, finalText, true);
@@ -1096,6 +1102,49 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         }
     }
 
+    internal static string NormalizeForDedup(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        bool prevSpace = false;
+        foreach (char c in text.Trim().ToLowerInvariant())
+        {
+            if (char.IsLetterOrDigit(c))
+            {
+                sb.Append(c);
+                prevSpace = false;
+            }
+            else if (!prevSpace && sb.Length > 0)
+            {
+                sb.Append(' ');
+                prevSpace = true;
+            }
+        }
+        return sb.ToString().Trim();
+    }
+
+    private bool IsRecentDuplicateReplyText(string text)
+    {
+        string norm = NormalizeForDedup(text);
+        if (norm.Length < 4) return false;
+        DateTime now = DateTime.UtcNow;
+        lock (_seenLock)
+        {
+            while (_recentReplyTexts.Count > 0 && (now - _recentReplyTexts.Peek().Utc).TotalSeconds > 22.0)
+            {
+                _recentReplyTexts.Dequeue();
+            }
+            foreach (var item in _recentReplyTexts)
+            {
+                if (string.Equals(item.NormText, norm, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            _recentReplyTexts.Enqueue((norm, now));
+            return false;
+        }
+    }
+
     internal static Dictionary<string, object?> BuildRegisterMessage(string requestId, string nodeId, string displayName) =>
         new()
         {
@@ -1313,6 +1362,28 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                             ["show_preview"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Briefly show the captured photo on the tablet screen (default true)." },
                         },
                         ["timeout_ms"] = 30000,
+                    },
+                    ["head.gesture"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Play an expressive 3-DOF gesture on the motorized robot head (Raspberry Pi / Godot sim) coupled with the matching EVE face expression: nod_yes, shake_no, tilt_curious, greet_wake, look_away_shy, excited_wiggle, sleepy_bow, listening.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["gesture"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Gesture name (nod_yes, shake_no, tilt_curious, greet_wake, look_away_shy, excited_wiggle, sleepy_bow, listening)." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["head.move"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Move the motorized robot head directly to a target angle in degrees (yaw left/right, pitch up/down, roll tilt).",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["yaw"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Horizontal turn in degrees (negative=left, positive=right)." },
+                            ["pitch"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Vertical nod in degrees (positive=down, negative=up)." },
+                            ["roll"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Side head tilt in degrees." },
+                        },
+                        ["timeout_ms"] = 5000,
                     },
                     ["conversation.stop"] = new Dictionary<string, object?>
                     {

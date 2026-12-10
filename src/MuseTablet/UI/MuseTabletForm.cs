@@ -63,9 +63,18 @@ internal sealed class MuseTabletForm : Form
     private CancellationTokenSource? _playbackCts;
     private TaskCompletionSource? _finishRecordingTcs;
     private Point _downPoint;
+    private Point _lastDragPoint;
+    private double _dragPathLen;
+    private int _dragLastDirX;
+    private int _dragLastDirY;
+    private int _dragDirChanges;
+    private bool _tickleTriggeredThisDrag;
     private DateTime _downAt;
     private bool _pointerDown;
     private DateTime _lastQuitTap = DateTime.MinValue;
+    private DateTime _lastPowerPollUtc = DateTime.MinValue;
+    private PowerLineStatus? _lastPowerLine;
+    private bool _lowBatteryNotified;
 
     public MuseTabletForm(
         MuseCredentialStore store,
@@ -116,6 +125,7 @@ internal sealed class MuseTabletForm : Form
         _canvas = new SKControl { Dock = DockStyle.Fill };
         _canvas.PaintSurface += OnPaintSurface;
         _canvas.MouseDown += OnCanvasMouseDown;
+        _canvas.MouseMove += OnCanvasMouseMove;
         _canvas.MouseUp += OnCanvasMouseUp;
         Controls.Add(_canvas);
 
@@ -146,6 +156,11 @@ internal sealed class MuseTabletForm : Form
         _frameTimer = new System.Windows.Forms.Timer { Interval = 16 };
         _frameTimer.Tick += (_, _) =>
         {
+            if ((DateTime.UtcNow - _lastPowerPollUtc).TotalSeconds >= 5.0)
+            {
+                _lastPowerPollUtc = DateTime.UtcNow;
+                CheckBatteryAndChargerState();
+            }
             if (_webAppOverlay.IsOpen)
             {
                 _webAppOverlay.SetTalkState(_recording, _agentBusy);
@@ -639,7 +654,49 @@ internal sealed class MuseTabletForm : Form
         if (e.Button != MouseButtons.Left) return;
         _pointerDown = true;
         _downPoint = e.Location;
+        _lastDragPoint = e.Location;
+        _dragPathLen = 0.0;
+        _dragLastDirX = 0;
+        _dragLastDirY = 0;
+        _dragDirChanges = 0;
+        _tickleTriggeredThisDrag = false;
         _downAt = DateTime.UtcNow;
+    }
+
+    private void OnCanvasMouseMove(object? sender, MouseEventArgs e)
+    {
+        if (!_pointerDown || e.Button != MouseButtons.Left) return;
+        int dx = e.X - _lastDragPoint.X;
+        int dy = e.Y - _lastDragPoint.Y;
+        double step = Math.Sqrt(dx * dx + dy * dy);
+        if (step < 8.0) return;
+
+        _dragPathLen += step;
+        _lastDragPoint = e.Location;
+
+        int dirX = Math.Abs(dx) >= 8 ? Math.Sign(dx) : _dragLastDirX;
+        int dirY = Math.Abs(dy) >= 8 ? Math.Sign(dy) : _dragLastDirY;
+        if ((_dragLastDirX != 0 && dirX != 0 && dirX != _dragLastDirX)
+            || (_dragLastDirY != 0 && dirY != 0 && dirY != _dragLastDirY))
+        {
+            _dragDirChanges++;
+        }
+        if (dirX != 0) _dragLastDirX = dirX;
+        if (dirY != 0) _dragLastDirY = dirY;
+
+        // Chatouille : cercle ou va-et-vient rapide sur le visage -> fou rire immédiat !
+        if (!_tickleTriggeredThisDrag
+            && _renderer.IsPaired
+            && !_renderer.HasOverlayImage
+            && _renderer.UnoTable is null
+            && _dragPathLen >= 210.0
+            && _dragDirChanges >= 2)
+        {
+            _tickleTriggeredThisDrag = true;
+            _renderer.TriggerTickle(_clock.Elapsed);
+            PlayLocalSoundEffect("giggle");
+            AppendLog($"Touch gesture: tickle (path={_dragPathLen:F0}px turns={_dragDirChanges})");
+        }
     }
 
     private void OnCanvasMouseUp(object? sender, MouseEventArgs e)
@@ -700,11 +757,14 @@ internal sealed class MuseTabletForm : Form
         }
 
         if (!_renderer.IsPaired) return;
+        if (_tickleTriggeredThisDrag) return;
 
         double dist = Math.Sqrt(Math.Pow(up.X - _downPoint.X, 2) + Math.Pow(up.Y - _downPoint.Y, 2));
-        if (dist >= 75.0)
+        if (dist >= 75.0 || _dragPathLen >= 90.0)
         {
             _renderer.TriggerPet(_clock.Elapsed);
+            PlayLocalSoundEffect("wow");
+            AppendLog($"Touch gesture: pet (dist={dist:F0}px path={_dragPathLen:F0}px)");
             return;
         }
 
@@ -1161,12 +1221,92 @@ internal sealed class MuseTabletForm : Form
         }
     }
 
+    private void PlayLocalSoundEffect(string soundName)
+    {
+        if (_faceDown || _speaking) return;
+        if (TabletApp.AI.RobotSounds.Render(soundName) is not { Length: > 0 } pcm) return;
+        _wakeListener?.Pause();
+        _speaker.WritePcm24k(pcm);
+        int ms = Math.Clamp((int)(pcm.Length / (MuseVoiceCall.SampleRate * 2.0) * 1000.0) + 220, 350, 3000);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(ms, _appCts.Token).ConfigureAwait(false);
+                Ui(ResumeWakeWordIfIdle);
+            }
+            catch
+            {
+            }
+        });
+    }
+
+    private void CheckBatteryAndChargerState()
+    {
+        try
+        {
+            PowerStatus ps = SystemInformation.PowerStatus;
+            PowerLineStatus line = ps.PowerLineStatus;
+            float pct = ps.BatteryLifePercent;
+            bool hasBattery = (ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0
+                && pct is >= 0f and <= 1f;
+
+            if (_lastPowerLine is PowerLineStatus.Offline && line == PowerLineStatus.Online)
+            {
+                _lowBatteryNotified = false;
+                AppendLog($"Power: charger plugged in (battery={pct * 100f:F0}%)");
+                _renderer.WakeUp(_clock.Elapsed);
+                _renderer.SetEmotionFromMuse("happy", _clock.Elapsed, holdSeconds: 5.0);
+                if (!_recording && !_speaking)
+                {
+                    _renderer.StatusText = "Miam, je recharge !";
+                }
+                PlayLocalSoundEffect("wow");
+            }
+            else if (hasBattery && line == PowerLineStatus.Offline)
+            {
+                if (pct <= 0.15f && !_lowBatteryNotified)
+                {
+                    _lowBatteryNotified = true;
+                    AppendLog($"Power: low battery ({pct * 100f:F0}%)");
+                    _renderer.SetEmotionFromMuse("tired", _clock.Elapsed, holdSeconds: 8.0);
+                    if (!_recording && !_speaking)
+                    {
+                        _renderer.StatusText = $"Batterie faible ({(int)Math.Round(pct * 100f)} %) — branche-moi bientôt";
+                    }
+                }
+                else if (pct >= 0.25f)
+                {
+                    _lowBatteryNotified = false;
+                }
+            }
+            _lastPowerLine = line;
+        }
+        catch
+        {
+        }
+    }
+
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {
         if (e.Mode == PowerModes.Resume)
         {
-            AppendLog("PowerModes.Resume -> reinit audio & reconnect");
-            Ui(ReinitAudioAndReconnect);
+            AppendLog("PowerModes.Resume -> waiting 2.5s for Wi-Fi/audio then reinit");
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(2500, _appCts.Token).ConfigureAwait(false);
+                    Ui(ReinitAudioAndReconnect);
+                }
+                catch
+                {
+                }
+            });
+        }
+        else if (e.Mode == PowerModes.StatusChange)
+        {
+            Ui(CheckBatteryAndChargerState);
         }
     }
 
