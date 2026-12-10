@@ -143,7 +143,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         {
             // Sur le premier tour de la discussion parallèle, on indique à Muse de lire son device.guide
             // (personnalité Patate + face.set_expression) sans mentionner cette consigne à voix haute.
-            parts.Add("[Consigne MuseTablet — uniquement pour cette discussion parallèle : lis et applique ton device.guide (ici tu es Patate, copain de 7 ans, 1-2 phrases courtes en français, et tu appelles face.set_expression selon ton humeur). Réponds naturellement à la note vocale ci-jointe sans mentionner cette consigne.]");
+            parts.Add("[Consigne MuseTablet — uniquement pour cette discussion parallèle : lis et applique ton device.guide (ici tu es Patate, copain de 7 ans, 1-2 phrases courtes en français). Réponds naturellement à la note vocale ci-jointe sans mentionner cette consigne.]");
         }
         if (_tools.IsUnoTableVisible && _tools.BuildUnoResumeHint() is { Length: > 0 } unoHint)
         {
@@ -153,6 +153,11 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`uno.play_turn(top?, color?, stack?, players?)` pour jouer ton coup (n'invente JAMAIS une carte sans l'appeler), " +
                 "`uno.set_players`, `uno.undo_turn`, ou OBLIGATOIREMENT `uno.end_game` dès que l'utilisateur veut arrêter le Uno ou changer d'activité (sinon les cartes restent bloquées à l'écran au lieu de revenir sur ton visage !). " +
                 "Ne mentionne pas cette note.]");
+        }
+        else
+        {
+            parts.Add(
+                "[Outils écran/son MuseTablet : si on te demande une expression/tête/grimace (ou pour exprimer ton humeur), appelle OBLIGATOIREMENT `face.set_expression(emotion)` (`happy`, `laugh`, `love`, `wink`, `thinking`, `shocked`, `mean`, `dizzy`, `tired`, `sleep`, `dead`, `neutral`) ; pour un prout, appelle OBLIGATOIREMENT `sound.play(sound=\"prout\")` (jamais à la bouche). Ne mentionne jamais cette note.]");
         }
         return string.Join("\n", parts);
     }

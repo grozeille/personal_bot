@@ -1275,6 +1275,16 @@ public sealed class MuseProtocolAndClientTests
             if (Math.Abs(s) > maxWake) maxWake = Math.Abs(s);
         }
         Assert.InRange(maxWake, (short)6000, (short)10000);
+
+        // Fallback expression & roleplayed prout detection + French expression aliases
+        Assert.Equal("tired", MuseTablet.UI.MuseTabletForm.TryInferFallbackExpression("D'accord, je change pour une tête bien fatiguée !"));
+        Assert.Equal("dizzy", MuseTablet.UI.MuseTabletForm.TryInferFallbackExpression("Oui ! Regarde, je fais ma plus belle grimace !"));
+        Assert.True(MuseTablet.UI.MuseTabletForm.LooksLikeRoleplayedProut("Prrrrout ! Trop fort, non ?"));
+        Assert.False(MuseTablet.UI.MuseTabletForm.LooksLikeRoleplayedProut("Super, on joue au Uno !"));
+        Assert.True(MuseTablet.UI.MuseCanvasRenderer.TryResolveExpression("fâché", out var meanExpr));
+        Assert.Equal(TabletApp.UI.RobotExpression.Mean, meanExpr);
+        Assert.True(MuseTablet.UI.MuseCanvasRenderer.TryResolveExpression("triste", out var tiredExpr));
+        Assert.Equal(TabletApp.UI.RobotExpression.Tired, tiredExpr);
     }
 
     private sealed class StubLocationService(TabletApp.AI.DeviceLocation loc) : TabletApp.AI.IDeviceLocationService

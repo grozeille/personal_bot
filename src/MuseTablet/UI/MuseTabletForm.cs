@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Threading.Channels;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -55,6 +56,8 @@ internal sealed class MuseTabletForm : Form
     private volatile bool _agentBusy;
     private volatile bool _faceDown;
     private int _reinitInProgress;
+    private DateTime _lastToolExpressionUtc = DateTime.MinValue;
+    private DateTime _lastToolProutUtc = DateTime.MinValue;
     private CancellationTokenSource? _recordCts;
     private CancellationTokenSource? _playbackCts;
     private TaskCompletionSource? _finishRecordingTcs;
@@ -305,6 +308,7 @@ internal sealed class MuseTabletForm : Form
 
         link.ExpressionCommandReceived += emotion => Ui(() =>
         {
+            _lastToolExpressionUtc = DateTime.UtcNow;
             bool applied = _renderer.SetEmotionFromMuse(emotion, _clock.Elapsed, holdSeconds: 15.0);
             AppendLog($"FaceExpression: raw='{emotion}' applied={applied} eveMode={_renderer.UseEveFace}");
         });
@@ -352,6 +356,7 @@ internal sealed class MuseTabletForm : Form
         link.DeviceTools.SoundRequested += req => Ui(() =>
         {
             if (_faceDown || req.Pcm24k.Length == 0) return;
+            if (req.SoundName == "prout") _lastToolProutUtc = DateTime.UtcNow;
             _renderer.WakeUp(_clock.Elapsed);
             _wakeListener?.Pause();
             _speaker.WritePcm24k(req.Pcm24k);
@@ -474,7 +479,24 @@ internal sealed class MuseTabletForm : Form
                 {
                     _renderer.WakeUp(_clock.Elapsed);
                     _renderer.CaptionText = reply.Text;
+                    // Filet de sécurité : si le mode vocal rapide de Muse n'a pas invoqué face.set_expression
+                    // ou sound.play sur ce tour mais annonce explicitement une expression ou imite un prout, on applique quand même !
+                    if ((DateTime.UtcNow - _lastToolExpressionUtc).TotalSeconds > 10.0
+                        && TryInferFallbackExpression(reply.Text) is { } inferredExpr)
+                    {
+                        bool ok = _renderer.SetEmotionFromMuse(inferredExpr, _clock.Elapsed, holdSeconds: 15.0);
+                        AppendLog($"FaceExpression fallback: inferred='{inferredExpr}' applied={ok}");
+                    }
                 });
+
+                if ((DateTime.UtcNow - _lastToolProutUtc).TotalSeconds > 10.0
+                    && LooksLikeRoleplayedProut(reply.Text)
+                    && _liveLink is { DeviceTools: { } dt })
+                {
+                    _lastToolProutUtc = DateTime.UtcNow;
+                    using JsonDocument pDoc = JsonDocument.Parse("""{"sound":"prout"}""");
+                    _ = dt.TryExecuteAsync("sound.play", pDoc.RootElement, CancellationToken.None);
+                }
 
                 MuseLiveLink? link = _liveLink;
                 if (link is null || !link.IsConnected) continue;
@@ -666,6 +688,30 @@ internal sealed class MuseTabletForm : Form
         {
             _ = RecordAndSendVoiceNoteAsync();
         }
+    }
+
+    internal static string? TryInferFallbackExpression(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        string s = text.ToLowerInvariant();
+        if (s.Contains("fatigué") || s.Contains("fatiguée") || s.Contains("bâille") || s.Contains("triste")) return "tired";
+        if (s.Contains("clin d'œil") || s.Contains("clin d'oeil")) return "wink";
+        if (s.Contains("fâché") || s.Contains("fâchée") || s.Contains("colère") || s.Contains("méchant") || s.Contains("grognon")) return "mean";
+        if (s.Contains("amoureux") || s.Contains("amoureuse") || s.Contains("yeux en cœur") || s.Contains("yeux en coeur") || s.Contains("bisou")) return "love";
+        if (s.Contains("choqué") || s.Contains("choquée") || s.Contains("surpris") || s.Contains("surprise")) return "shocked";
+        if (s.Contains("étourdi") || s.Contains("étourdie") || s.Contains("tournis") || s.Contains("grimace")) return "dizzy";
+        if (s.Contains("dodo") || s.Contains("m'endors") || s.Contains("bonne nuit") || s.Contains("ronfle")) return "sleep";
+        if (s.Contains("rigole") || s.Contains("mort de rire") || s.Contains("hahaha") || s.Contains("hihihi")) return "laugh";
+        if (s.Contains("sourire") || s.Contains("content") || s.Contains("contente") || s.Contains("joyeux")) return "happy";
+        if (s.Contains("réfléchis") || s.Contains("réfléchit")) return "thinking";
+        return null;
+    }
+
+    internal static bool LooksLikeRoleplayedProut(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        string s = text.ToLowerInvariant();
+        return s.Contains("prrr") || s.Contains("pfff") || s.Contains("brrrt") || s.Contains("prout !");
     }
 
     internal static bool IsUnsupportedLanguageReply(string? text)
