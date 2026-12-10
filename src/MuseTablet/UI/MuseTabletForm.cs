@@ -374,6 +374,11 @@ internal sealed class MuseTabletForm : Form
             });
         });
 
+        link.DeviceTools.CameraPhotoCaptured += photo =>
+        {
+            AppendLog($"CameraPhotoCaptured: facing={photo.Facing} camera='{photo.DeviceName}' bytes={photo.JpegBytes.Length}");
+        };
+
         link.DeviceTools.StopConversationRequested += () => Ui(() =>
         {
             _stopConversationRequested = true;
@@ -678,6 +683,12 @@ internal sealed class MuseTabletForm : Form
             {
                 _renderer.UseEveFace = !_renderer.UseEveFace;
             }
+            return;
+        }
+
+        if (_renderer.IsPaired && !_renderer.HasOverlayImage && MuseCanvasRenderer.PhotoButtonRect(ClientSize.Width).Contains(up.X, up.Y))
+        {
+            _ = CaptureAndSendPhotoAsync("front");
             return;
         }
 
@@ -1052,6 +1063,51 @@ internal sealed class MuseTabletForm : Form
         return Math.Sqrt(sumSq / samples);
     }
 
+    private int _capturingPhoto;
+
+    private async Task CaptureAndSendPhotoAsync(string facing)
+    {
+        MuseLiveLink? link = _liveLink;
+        if (link is null || !link.IsConnected)
+        {
+            Ui(() => _renderer.StatusText = $"Connexion à {_displayName} en cours…");
+            return;
+        }
+        if (Interlocked.CompareExchange(ref _capturingPhoto, 1, 0) != 0) return;
+
+        try
+        {
+            Ui(() =>
+            {
+                _renderer.WakeUp(_clock.Elapsed);
+                _renderer.CallState = MuseCallState.Working;
+                _renderer.StatusText = "Photo en cours…";
+            });
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(_appCts.Token);
+            cts.CancelAfter(TimeSpan.FromSeconds(25));
+            MuseCameraCaptureResult photo = await link.DeviceTools.CapturePhotoAsync(facing, showPreview: true, cts.Token).ConfigureAwait(false);
+
+            Ui(() => _renderer.StatusText = $"{_renderer.MuseName} regarde ta photo…");
+            await link.SendImageAsync(photo.JpegBytes, "image/jpeg", "Regarde cette photo que je viens de prendre !", "photo.jpg", cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"CaptureAndSendPhoto error: {ex.GetType().Name}: {ex.Message}");
+            Ui(() =>
+            {
+                _renderer.CallState = MuseCallState.Error;
+                _renderer.StatusText = $"Photo impossible : {ex.Message}";
+            });
+            await Task.Delay(2200).ConfigureAwait(false);
+            Ui(() => _renderer.CallState = MuseCallState.Idle);
+        }
+        finally
+        {
+            Volatile.Write(ref _capturingPhoto, 0);
+        }
+    }
+
     private void OnKeyDown(object? sender, KeyEventArgs e)
     {
         switch (e.KeyCode)
@@ -1072,6 +1128,7 @@ internal sealed class MuseTabletForm : Form
                 break;
             case Keys.Space:
             case Keys.D: HandleFaceTap(); break;
+            case Keys.P: _ = CaptureAndSendPhotoAsync("front"); break;
             case Keys.R: StartOrRestartLiveLink(); break;
             case Keys.V: _renderer.UseEveFace = !_renderer.UseEveFace; break;
             case Keys.F6: _sensors.SimulateShake(); break;

@@ -1152,14 +1152,60 @@ public sealed class MuseProtocolAndClientTests
 
         // Verify conversation.stop tool is registered, documented in guide, and fires event
         Assert.Contains("\"conversation.stop\"", regJson);
+        Assert.Contains("\"camera.capture\"", regJson);
+        Assert.Contains("camera.capture", MuseCredentialStore.DefaultGuideMarkdown);
         Assert.Contains("uno.new_game", MuseCredentialStore.DefaultGuideMarkdown);
         Assert.Contains("JAMAIS de webapp", MuseCredentialStore.DefaultGuideMarkdown);
         Assert.Contains("conversation.stop", MuseCredentialStore.DefaultGuideMarkdown);
+        Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
         int stopCount = 0;
         tools.StopConversationRequested += () => stopCount++;
         var stopRes = await tools.TryExecuteAsync("conversation.stop", p3.RootElement, CancellationToken.None);
         Assert.Equal(true, stopRes!["ok"]);
         Assert.Equal(1, stopCount);
+    }
+
+    [Fact]
+    public async Task MuseDeviceTools_CameraCapture_ReturnsOfficialJpegBase64Payload_And_TriggersPreviewAndShutter()
+    {
+        byte[] fakeJpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9];
+        var requestedFacings = new List<string>();
+        var tools = new MuseDeviceTools(cameraCapturer: (facing, _) =>
+        {
+            requestedFacings.Add(facing);
+            return Task.FromResult(new MuseCameraCaptureResult(fakeJpeg, facing, $"FakeCam-{facing}"));
+        });
+
+        var sounds = new List<MuseSoundEffectRequest>();
+        var previews = new List<MuseImageDisplayRequest>();
+        var capturedEvents = new List<MuseCameraCaptureResult>();
+        tools.SoundRequested += s => sounds.Add(s);
+        tools.ImageRequested += img => previews.Add(img);
+        tools.CameraPhotoCaptured += p => capturedEvents.Add(p);
+
+        // 1. Default (front) with preview
+        using JsonDocument p1 = JsonDocument.Parse("{}");
+        var r1 = await tools.TryExecuteAsync("camera.capture", p1.RootElement, CancellationToken.None);
+        Assert.Equal(true, r1!["ok"]);
+        var payload1 = Assert.IsType<Dictionary<string, object?>>(r1["payload"]);
+        Assert.Equal("jpeg-base64", payload1["format"]);
+        Assert.Equal("front", payload1["facing"]);
+        Assert.Equal(Convert.ToBase64String(fakeJpeg), payload1["data_base64"]);
+        Assert.Equal(fakeJpeg.Length, payload1["bytes"]);
+        Assert.Single(previews);
+        Assert.Single(sounds);
+        Assert.Equal("shutter", sounds[0].SoundName);
+        Assert.True(sounds[0].Pcm24k.Length > 2000);
+
+        // 2. French synonym ("arrière") with show_preview=false
+        using JsonDocument p2 = JsonDocument.Parse("""{"facing":"arrière","show_preview":false}""");
+        var r2 = await tools.TryExecuteAsync("camera.capture", p2.RootElement, CancellationToken.None);
+        Assert.Equal(true, r2!["ok"]);
+        var payload2 = Assert.IsType<Dictionary<string, object?>>(r2["payload"]);
+        Assert.Equal("back", payload2["facing"]);
+        Assert.Equal(new[] { "front", "back" }, requestedFacings);
+        Assert.Single(previews); // No second preview because show_preview=false
+        Assert.Equal(2, capturedEvents.Count);
     }
 
     [Fact]

@@ -8,12 +8,14 @@ using NAudio.Wave;
 using TabletApp.AI;
 using TabletApp.UI;
 using TabletApp.Uno;
+using TabletApp.Vision;
 
 namespace MuseTablet.Muse;
 
 internal sealed record MuseImageDisplayRequest(byte[] ImageBytes, string? Caption, double DurationSeconds);
 internal sealed record MuseVideoDisplayRequest(byte[] VideoBytes, string MimeType, string? Title, bool AutoCloseOnEnd);
 internal sealed record MuseSoundEffectRequest(string SoundName, byte[] Pcm24k);
+internal sealed record MuseCameraCaptureResult(byte[] JpegBytes, string Facing, string DeviceName);
 
 /// <summary>
 /// Exécuteur des outils locaux exposés par MuseTablet à Meta Muse (via link.register / commands_v2) :
@@ -35,6 +37,7 @@ internal sealed class MuseDeviceTools
     private readonly Func<DateTime> _now;
     private readonly string _appsDir;
     private readonly Func<string, CancellationToken, Task<byte[]?>> _imageFetcher;
+    private readonly Func<string, CancellationToken, Task<MuseCameraCaptureResult>> _cameraCapturer;
     private readonly object _unoLock = new();
 
     private static readonly Lazy<IReadOnlyList<byte[]>> EmbeddedProutSamples = new(LoadEmbeddedProutSamples);
@@ -47,6 +50,7 @@ internal sealed class MuseDeviceTools
     public event Action<MuseImageDisplayRequest>? ImageRequested;
     public event Action<MuseVideoDisplayRequest>? VideoRequested;
     public event Action<MuseSoundEffectRequest>? SoundRequested;
+    public event Action<MuseCameraCaptureResult>? CameraPhotoCaptured;
     public event Action? StopConversationRequested;
 
     public MuseDeviceTools(
@@ -55,7 +59,8 @@ internal sealed class MuseDeviceTools
         Random? rng = null,
         Func<DateTime>? now = null,
         string? appsDirectory = null,
-        Func<string, CancellationToken, Task<byte[]?>>? imageFetcher = null)
+        Func<string, CancellationToken, Task<byte[]?>>? imageFetcher = null,
+        Func<string, CancellationToken, Task<MuseCameraCaptureResult>>? cameraCapturer = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -65,6 +70,7 @@ internal sealed class MuseDeviceTools
             ? Path.Combine(MuseCredentialStore.DefaultStateDirectory, "apps")
             : appsDirectory;
         _imageFetcher = imageFetcher ?? DefaultFetchImageAsync;
+        _cameraCapturer = cameraCapturer ?? DefaultCaptureCameraAsync;
     }
 
     public bool IsUnoTableVisible
@@ -186,6 +192,9 @@ internal sealed class MuseDeviceTools
 
             case "sound.play":
                 return HandleSoundPlay(paramsEl);
+
+            case "camera.capture":
+                return await HandleCameraCaptureAsync(paramsEl, ct).ConfigureAwait(false);
 
             case "conversation.stop":
                 StopConversationRequested?.Invoke();
@@ -827,6 +836,100 @@ internal sealed class MuseDeviceTools
             ["players"] = playerCount,
             ["hand_count"] = handCount,
             ["won"] = won,
+        });
+    }
+
+    internal static string NormalizeCameraFacing(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "front";
+        string s = raw.Trim().ToLowerInvariant();
+        if (s is "back" or "rear" or "arrière" or "arriere" or "derrière" or "derriere" or "dos" or "environment")
+        {
+            return "back";
+        }
+        return "front";
+    }
+
+    /// <summary>Déclencheur photo court et net (double clic mécanique doux, PCM16 mono 24 kHz, 65 ms).</summary>
+    internal static byte[] BuildShutterClickPcm24k()
+    {
+        const int sr = MuseVoiceCall.SampleRate;
+        int totalSamples = (int)(sr * 0.065);
+        byte[] pcm = new byte[totalSamples * 2];
+        int click2Start = (int)(sr * 0.028);
+        for (int i = 0; i < totalSamples; i++)
+        {
+            double sample = 0.0;
+            if (i < 260)
+            {
+                double env = Math.Exp(-i / 55.0);
+                double t = (double)i / sr;
+                sample += (Math.Sin(2.0 * Math.PI * 1900.0 * t) * 0.6 + Math.Sin(2.0 * Math.PI * 3400.0 * t) * 0.4) * env;
+            }
+            if (i >= click2Start && i < click2Start + 340)
+            {
+                int j = i - click2Start;
+                double env = Math.Exp(-j / 75.0);
+                double t = (double)j / sr;
+                sample += (Math.Sin(2.0 * Math.PI * 1400.0 * t) * 0.65 + Math.Sin(2.0 * Math.PI * 2600.0 * t) * 0.35) * env * 0.85;
+            }
+            short v = (short)Math.Clamp((int)Math.Round(sample * 9500.0), -32768, 32767);
+            pcm[i * 2] = (byte)(v & 0xFF);
+            pcm[i * 2 + 1] = (byte)((v >> 8) & 0xFF);
+        }
+        return pcm;
+    }
+
+    private static async Task<MuseCameraCaptureResult> DefaultCaptureCameraAsync(string facing, CancellationToken ct)
+    {
+        CameraFacing camFacing = string.Equals(facing, "back", StringComparison.OrdinalIgnoreCase)
+            ? CameraFacing.Back
+            : CameraFacing.Front;
+        CapturedPhoto photo = await CameraCapture.CaptureJpegWithInfoAsync(
+            facing: camFacing,
+            maxDimension: 800,
+            quality: 78,
+            preferredName: null,
+            ct: ct).ConfigureAwait(false);
+        return new MuseCameraCaptureResult(photo.Jpeg, camFacing == CameraFacing.Back ? "back" : "front", photo.DeviceName);
+    }
+
+    public async Task<MuseCameraCaptureResult> CapturePhotoAsync(
+        string facing = "front",
+        bool showPreview = true,
+        CancellationToken ct = default)
+    {
+        string normalizedFacing = NormalizeCameraFacing(facing);
+        MuseCameraCaptureResult captured = await _cameraCapturer(normalizedFacing, ct).ConfigureAwait(false);
+        if (captured.JpegBytes is not { Length: > 0 })
+        {
+            throw new IOException("La caméra n'a retourné aucune image.");
+        }
+
+        SoundRequested?.Invoke(new MuseSoundEffectRequest("shutter", BuildShutterClickPcm24k()));
+        EmotionSuggested?.Invoke("wink");
+        if (showPreview)
+        {
+            string caption = captured.Facing == "back" ? "Photo (caméra arrière)" : "Photo (caméra avant)";
+            ImageRequested?.Invoke(new MuseImageDisplayRequest(captured.JpegBytes, caption, 3.5));
+        }
+        CameraPhotoCaptured?.Invoke(captured);
+        return captured;
+    }
+
+    private async Task<Dictionary<string, object?>> HandleCameraCaptureAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string facing = NormalizeCameraFacing(ReadString(paramsEl, "facing") ?? ReadString(paramsEl, "camera"));
+        bool showPreview = ReadBool(paramsEl, "show_preview") ?? true;
+
+        MuseCameraCaptureResult captured = await CapturePhotoAsync(facing, showPreview, ct).ConfigureAwait(false);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["format"] = "jpeg-base64",
+            ["data_base64"] = Convert.ToBase64String(captured.JpegBytes),
+            ["facing"] = captured.Facing,
+            ["camera"] = captured.DeviceName,
+            ["bytes"] = captured.JpegBytes.Length,
         });
     }
 

@@ -227,6 +227,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     public static SKRect QuitButtonRect() => new(16f, 16f, 68f, 68f);
     public static SKRect RefreshButtonRect(int width) => new(width - 68f, 16f, width - 16f, 68f);
     public static SKRect ModeButtonRect(int width) => new(width - 178f, 16f, width - 80f, 68f);
+    public static SKRect PhotoButtonRect(int width) => new(width - 242f, 16f, width - 190f, 68f);
 
     public void Draw(SKCanvas canvas, int width, int height, double timeSec, double dtSec)
     {
@@ -691,6 +692,18 @@ internal sealed class MuseCanvasRenderer : IDisposable
                 ? "Ranger Uno"
                 : (UseEveFace ? "Visage EVE" : $"Avatar {MuseName}"));
         canvas.DrawText(modeLabel, mode.MidX, mode.MidY + 5f, SKTextAlign.Center, _smallFont, _whitePaint);
+
+        // Bouton photo vectoriel discret (caméra) quand appairé
+        if (IsPaired && !HasOverlayImage)
+        {
+            SKRect photo = PhotoButtonRect(width);
+            canvas.DrawRoundRect(photo, 14f, 14f, _chipBgPaint);
+            float px = photo.MidX;
+            float py = photo.MidY + 1.5f;
+            canvas.DrawRoundRect(new SKRect(px - 11.5f, py - 7.5f, px + 11.5f, py + 8.5f), 3.5f, 3.5f, iconStroke);
+            canvas.DrawLine(px - 5f, py - 10.5f, px + 5f, py - 10.5f, iconStroke);
+            canvas.DrawCircle(px, py + 0.5f, 4.2f, iconStroke);
+        }
     }
 
     private bool TryDrawOverlayImage(SKCanvas canvas, int width, int height, TimeSpan now, double timeSec)

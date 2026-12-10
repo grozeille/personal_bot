@@ -157,7 +157,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         else
         {
             parts.Add(
-                "[Outils MuseTablet : `uno.new_game(players?)` pour lancer une partie de Uno (JAMAIS de webapp/Espace/HTML pour le Uno !), " +
+                "[Outils MuseTablet : `camera.capture(facing=\"front\"|\"back\")` pour voir ce qu'on te montre ou prendre une photo, " +
+                "`uno.new_game(players?)` pour lancer une partie de Uno (JAMAIS de webapp/Espace/HTML pour le Uno !), " +
                 "`face.set_expression(emotion)` pour changer de visage/grimace/humeur, " +
                 "`sound.play(sound=\"prout\")` pour un vrai prout, " +
                 "`conversation.stop` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'). " +
@@ -215,6 +216,69 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         Log($"/chat/stream OK HTTP {reply.Status} (session_id={_sideChatSessionId ?? "(main)"})");
 
         // Si la discussion parallèle vient d'être créée par ce premier message, réveiller l'abonnement /chat/subscribe.
+        if (_sideChatMissing)
+        {
+            _sideChatMissing = false;
+            try { _subscribeWake.Release(); } catch (SemaphoreFullException) { }
+        }
+    }
+
+    /// <summary>Envoie une photo JPEG/PNG directement dans la discussion Muse (bouton photo tactile).</summary>
+    public async Task SendImageAsync(
+        byte[] imageBytes,
+        string mimeType = "image/jpeg",
+        string? message = null,
+        string filename = "photo.jpg",
+        CancellationToken ct = default)
+    {
+        if (imageBytes is not { Length: > 0 }) throw new ArgumentException("Image vide.", nameof(imageBytes));
+        MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
+
+        string prompt = string.IsNullOrWhiteSpace(message)
+            ? "Regarde cette photo que je viens de prendre !"
+            : message.Trim();
+        string fullText = $"{BuildVoiceContextNote()}\n{prompt}";
+        var items = new List<object>(2)
+        {
+            new { type = "text", text = fullText },
+            new
+            {
+                type = "image",
+                mime_type = mimeType,
+                filename,
+                data_base64 = Convert.ToBase64String(imageBytes),
+            },
+        };
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["message"] = fullText,
+            ["device_id"] = _deviceId,
+            ["output_modality"] = "voice",
+            ["device"] = "mcu-wearable",
+            ["items"] = items,
+        };
+        if (!string.IsNullOrWhiteSpace(_sideChatSessionId))
+        {
+            payload["session_id"] = _sideChatSessionId;
+        }
+
+        MuseHttpReply reply = await session.RequestAsync(
+            "POST",
+            "/chat/stream",
+            JsonSerializer.SerializeToUtf8Bytes(payload),
+            MuseServiceType.ServiceDaemon,
+            new[] { new MuseHeader("Content-Type", "application/json") },
+            ct).ConfigureAwait(false);
+
+        if (!reply.IsSuccess)
+        {
+            Log($"/chat/stream (image) FAILED HTTP {reply.Status}: {reply.BodyText}");
+            throw new IOException($"Envoi photo refusé (HTTP {reply.Status}).");
+        }
+        _personaHintSent = true;
+        Log($"/chat/stream (image) OK HTTP {reply.Status} bytes={imageBytes.Length}");
+
         if (_sideChatMissing)
         {
             _sideChatMissing = false;
@@ -541,7 +605,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             try
             {
                 using var invokeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                invokeCts.CancelAfter(command == "ui.show_video" ? TimeSpan.FromSeconds(45) : TimeSpan.FromSeconds(15));
+                invokeCts.CancelAfter(command == "ui.show_video"
+                    ? TimeSpan.FromSeconds(45)
+                    : (command == "camera.capture" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
                 result = await ExecuteCommandAsync(command, root, invokeCts.Token).ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -1236,6 +1302,17 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                             ["sound"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Sound name: 'prout' (default, plays a real random fart WAV), 'giggle', 'wow', 'oops', 'curious', 'sad', 'snore'." },
                         },
                         ["timeout_ms"] = 5000,
+                    },
+                    ["camera.capture"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Capture one still JPEG frame from the tablet camera (front facing the user by default, or back camera behind the tablet). The frame is returned as jpeg-base64 only when this command is explicitly invoked.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["facing"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'front' (default, facing the child/user) or 'back' (behind the tablet)." },
+                            ["show_preview"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Briefly show the captured photo on the tablet screen (default true)." },
+                        },
+                        ["timeout_ms"] = 30000,
                     },
                     ["conversation.stop"] = new Dictionary<string, object?>
                     {

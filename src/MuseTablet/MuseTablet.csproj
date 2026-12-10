@@ -29,9 +29,10 @@
     <Compile Include="..\TabletApp\UI\SvgFaceLoader.cs" Link="EveFace\SvgFaceLoader.cs" />
     <Compile Include="..\TabletApp\UI\UpdateIcon.cs" Link="EveFace\UpdateIcon.cs" />
     <Compile Include="..\TabletApp\UI\FacePainter.cs" Link="EveFace\FacePainter.cs" />
-    <!-- Partage en lecture seule des outils locaux (heure/position/météo), bruitages et du jeu de UNO -->
+    <!-- Partage en lecture seule des outils locaux (heure/position/météo), caméra, bruitages et du jeu de UNO -->
     <Compile Include="..\TabletApp\AI\LocalContextTools.cs" Link="Skills\LocalContextTools.cs" />
     <Compile Include="..\TabletApp\AI\RobotSounds.cs" Link="Skills\RobotSounds.cs" />
+    <Compile Include="..\TabletApp\Vision\CameraCapture.cs" Link="Vision\CameraCapture.cs" />
     <Compile Include="..\TabletApp\Uno\UnoEngine.cs" Link="Uno\UnoEngine.cs" />
     <Compile Include="..\TabletApp\Uno\UnoAtlas.cs" Link="Uno\UnoAtlas.cs" />
     <Compile Include="..\TabletApp\UI\UnoTable.cs" Link="Uno\UnoTable.cs" />
