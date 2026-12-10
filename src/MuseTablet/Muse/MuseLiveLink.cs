@@ -75,7 +75,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         _store = store;
         _api = api;
         _avatarSync = avatarSync;
-        _tools = deviceTools ?? new MuseDeviceTools(appsDirectory: Path.Combine(store.StateDirectory, "apps"));
+        _tools = deviceTools ?? new MuseDeviceTools(
+            appsDirectory: Path.Combine(store.StateDirectory, "apps"),
+            imageFetcher: FetchImageFromUrlOrNoiseAsync);
         _requestedVmId = requestedVmId;
         _rawSideChatId = string.IsNullOrWhiteSpace(sideChatSessionId) ? null : sideChatSessionId.Trim();
         _sideChatSessionId = _rawSideChatId is null ? null : NormalizeSideChatUuid(_rawSideChatId, "default");
@@ -216,6 +218,56 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 return reply.Body;
             }
             return null;
+        }
+        return null;
+    }
+
+    private static readonly HttpClient PublicImageHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
+
+    internal async Task<byte[]?> FetchImageFromUrlOrNoiseAsync(string urlOrPath, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(urlOrPath)) return null;
+        string trimmed = urlOrPath.Trim();
+
+        if (trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+        {
+            return MuseDeviceTools.TryDecodeBase64Image(trimmed);
+        }
+
+        if (trimmed.StartsWith('/'))
+        {
+            MuseNoiseSession? session = _session;
+            if (session is null || !session.IsOpen) return null;
+            foreach (MuseServiceType svc in new[] { MuseServiceType.ServiceDaemon, MuseServiceType.ServiceGadget })
+            {
+                try
+                {
+                    MuseHttpReply reply = await session.RequestAsync("GET", trimmed, body: null, service: svc, ct: ct).ConfigureAwait(false);
+                    if (reply.IsSuccess && reply.Body.Length > 0)
+                    {
+                        return reply.Body;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return null;
+        }
+
+        if (Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri)
+            && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp))
+        {
+            try
+            {
+                using HttpResponseMessage resp = await PublicImageHttp.GetAsync(uri, ct).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode) return null;
+                byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+                return bytes.Length > 0 ? bytes : null;
+            }
+            catch
+            {
+            }
         }
         return null;
     }
@@ -628,12 +680,64 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 if (string.IsNullOrWhiteSpace(finalText)) return;
                 if (!TryMarkCompleted(msgId)) return;
 
+                TryDispatchAttachedImages(payload);
                 TranscriptUpdated?.Invoke(msgId, finalText, true);
                 AssistantReplyCompleted?.Invoke(new MuseAssistantReply(msgId, finalText));
             }
         }
         catch (JsonException)
         {
+        }
+    }
+
+    private void TryDispatchAttachedImages(JsonElement payload)
+    {
+        foreach (string arrayKey in new[] { "resources", "attachments", "items", "images" })
+        {
+            if (!payload.TryGetProperty(arrayKey, out JsonElement arr) || arr.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+            foreach (JsonElement item in arr.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                string? mime = TryGetString(item, "mime_type") ?? TryGetString(item, "content_type");
+                string? type = TryGetString(item, "type") ?? TryGetString(item, "kind");
+                string? b64 = TryGetString(item, "data_base64") ?? TryGetString(item, "image_base64");
+                string? url = TryGetString(item, "url") ?? TryGetString(item, "image_url") ?? TryGetString(item, "download_url") ?? TryGetString(item, "path");
+                bool isImage = (mime is not null && mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+                    || string.Equals(type, "image", StringComparison.OrdinalIgnoreCase)
+                    || (url is not null && (url.Contains(".png", StringComparison.OrdinalIgnoreCase)
+                        || url.Contains(".jpg", StringComparison.OrdinalIgnoreCase)
+                        || url.Contains(".jpeg", StringComparison.OrdinalIgnoreCase)
+                        || url.Contains(".webp", StringComparison.OrdinalIgnoreCase)));
+                if (!isImage) continue;
+
+                string? caption = TryGetString(item, "caption") ?? TryGetString(item, "title") ?? TryGetString(item, "alt");
+                if (!string.IsNullOrWhiteSpace(b64) && MuseDeviceTools.TryDecodeBase64Image(b64) is { Length: > 0 } decoded)
+                {
+                    Log($"AutoImage inline ({decoded.Length} bytes)");
+                    _ = _tools.TryExecuteAsync("ui.show_image", JsonDocument.Parse(JsonSerializer.Serialize(new { image_base64 = b64, caption })).RootElement, _cts.Token);
+                    return;
+                }
+                if (!string.IsNullOrWhiteSpace(url))
+                {
+                    string capturedUrl = url;
+                    string? capturedCaption = caption;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(new { url = capturedUrl, caption = capturedCaption }));
+                            await _tools.TryExecuteAsync("ui.show_image", doc.RootElement, _cts.Token).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                        }
+                    }, _cts.Token);
+                    return;
+                }
+            }
         }
     }
 
@@ -821,6 +925,19 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 5000,
+                    },
+                    ["ui.show_image"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Display a generated or fetched image full-height on a pure black background on the tablet screen. Automatically closes after duration_seconds (default 12s) or on tap to return to the EVE face.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["image_base64"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Base64-encoded PNG/JPEG/WebP image (or data:image/... URI)." },
+                            ["url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "HTTPS image URL or Muse-relative file path (e.g. /api/...)." },
+                            ["caption"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional short French caption." },
+                            ["duration_seconds"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Seconds before auto-returning to the EVE face (default 12, range 3..60)." },
+                        },
+                        ["timeout_ms"] = 15000,
                     },
                 },
             },

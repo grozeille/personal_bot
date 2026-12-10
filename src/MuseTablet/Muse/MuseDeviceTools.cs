@@ -9,15 +9,19 @@ using TabletApp.Uno;
 
 namespace MuseTablet.Muse;
 
+internal sealed record MuseImageDisplayRequest(byte[] ImageBytes, string? Caption, double DurationSeconds);
+
 /// <summary>
 /// Exécuteur des outils locaux exposés par MuseTablet à Meta Muse (via link.register / commands_v2) :
 /// - Heure locale, localisation WinRT et météo Open-Meteo + guide d'habillement (LocalContextTools)
 /// - Jeu de Uno Express complet avec affichage des cartes plein écran sur la tablette (UnoEngine + UnoTable)
-/// - Mini-apps Web interactives vibe-codées affichées dans WebView2 sandboxé (ui.*).
+/// - Mini-apps Web interactives vibe-codées affichées dans WebView2 sandboxé (ui.*)
+/// - Affichage plein écran d'images générées (ui.show_image).
 /// </summary>
 internal sealed class MuseDeviceTools
 {
     private const int MaxAppHtmlBytes = 256 * 1024;
+    private const int MaxImageBytes = 12 * 1024 * 1024;
     private readonly IDeviceLocationService _location;
     private readonly IWeatherService _weather;
     private readonly UnoGame _uno = new();
@@ -25,19 +29,22 @@ internal sealed class MuseDeviceTools
     private readonly Random _rng;
     private readonly Func<DateTime> _now;
     private readonly string _appsDir;
+    private readonly Func<string, CancellationToken, Task<byte[]?>> _imageFetcher;
     private readonly object _unoLock = new();
 
     public event Action<UnoTableState?>? UnoTableChanged;
     public event Action<string>? EmotionSuggested;
     public event Action<MuseWebAppRequest>? WebAppRequested;
     public event Action? WebAppCloseRequested;
+    public event Action<MuseImageDisplayRequest>? ImageRequested;
 
     public MuseDeviceTools(
         IDeviceLocationService? location = null,
         IWeatherService? weather = null,
         Random? rng = null,
         Func<DateTime>? now = null,
-        string? appsDirectory = null)
+        string? appsDirectory = null,
+        Func<string, CancellationToken, Task<byte[]?>>? imageFetcher = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -46,6 +53,7 @@ internal sealed class MuseDeviceTools
         _appsDir = string.IsNullOrWhiteSpace(appsDirectory)
             ? Path.Combine(MuseCredentialStore.DefaultStateDirectory, "apps")
             : appsDirectory;
+        _imageFetcher = imageFetcher ?? DefaultFetchImageAsync;
     }
 
     public bool IsUnoTableVisible
@@ -159,9 +167,105 @@ internal sealed class MuseDeviceTools
                     ["message"] = "Mini-app fermée, ton visage EVE est de nouveau affiché.",
                 });
 
+            case "ui.show_image":
+                return await HandleUiShowImageAsync(paramsEl, ct).ConfigureAwait(false);
+
             default:
                 return null;
         }
+    }
+
+    private static readonly HttpClient ImageHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
+
+    private static async Task<byte[]?> DefaultFetchImageAsync(string url, CancellationToken ct)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri)
+            || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
+        {
+            return null;
+        }
+        using HttpResponseMessage resp = await ImageHttp.GetAsync(uri, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode) return null;
+        byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        return bytes.Length is > 0 and <= MaxImageBytes ? bytes : null;
+    }
+
+    private async Task<Dictionary<string, object?>> HandleUiShowImageAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? b64 = ReadString(paramsEl, "image_base64") ?? ReadString(paramsEl, "data_base64") ?? ReadString(paramsEl, "base64");
+        string? url = ReadString(paramsEl, "url") ?? ReadString(paramsEl, "image_url") ?? ReadString(paramsEl, "path");
+        string? caption = ReadString(paramsEl, "caption") ?? ReadString(paramsEl, "title");
+        double duration = ReadDouble(paramsEl, "duration_seconds") ?? ReadDouble(paramsEl, "duration") ?? 12.0;
+        duration = Math.Clamp(duration, 3.0, 60.0);
+
+        byte[]? bytes = null;
+        if (!string.IsNullOrWhiteSpace(b64))
+        {
+            bytes = TryDecodeBase64Image(b64);
+        }
+        else if (!string.IsNullOrWhiteSpace(url))
+        {
+            if (url.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                bytes = TryDecodeBase64Image(url);
+            }
+            else
+            {
+                bytes = await _imageFetcher(url, ct).ConfigureAwait(false);
+            }
+        }
+
+        if (bytes is not { Length: > 0 } || bytes.Length > MaxImageBytes)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "unable to load image: provide valid image_base64 or reachable url",
+            };
+        }
+
+        ImageRequested?.Invoke(new MuseImageDisplayRequest(bytes, caption, duration));
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = $"Image affichée en plein écran sur la tablette pendant {Math.Round(duration)} secondes (fermeture tactile possible).",
+            ["bytes"] = bytes.Length,
+            ["duration_seconds"] = duration,
+        });
+    }
+
+    internal static byte[]? TryDecodeBase64Image(string raw)
+    {
+        try
+        {
+            string s = raw.Trim();
+            int comma = s.IndexOf(',');
+            if (s.StartsWith("data:", StringComparison.OrdinalIgnoreCase) && comma >= 0)
+            {
+                s = s[(comma + 1)..];
+            }
+            byte[] decoded = Convert.FromBase64String(s);
+            return decoded.Length is > 0 and <= MaxImageBytes ? decoded : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static double? ReadDouble(JsonElement obj, string name)
+    {
+        if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out JsonElement el))
+        {
+            return null;
+        }
+        if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out double d) && double.IsFinite(d)) return d;
+        if (el.ValueKind == JsonValueKind.String
+            && double.TryParse(el.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double ds)
+            && double.IsFinite(ds))
+        {
+            return ds;
+        }
+        return null;
     }
 
     private Dictionary<string, object?> HandleUiShowHtml(JsonElement paramsEl)

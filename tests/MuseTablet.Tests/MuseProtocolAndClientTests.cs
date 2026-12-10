@@ -889,6 +889,59 @@ public sealed class MuseProtocolAndClientTests
         }
     }
 
+    [Fact]
+    public async Task MuseDeviceTools_ShowImage_RendersFullHeightOnBlack_And_AutoClosesAfterDuration()
+    {
+        string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r3", "gadget-test", "Patate"));
+        Assert.Contains("\"ui.show_image\"", regJson);
+
+        // Generate a real tiny PNG (64x64 red square) via SkiaSharp
+        byte[] pngBytes;
+        using (var bmp = new SkiaSharp.SKBitmap(64, 64))
+        using (var c = new SkiaSharp.SKCanvas(bmp))
+        {
+            c.Clear(SkiaSharp.SKColors.Red);
+            using var img = SkiaSharp.SKImage.FromBitmap(bmp);
+            using var data = img.Encode(SkiaSharp.SKEncodedImageFormat.Png, 90);
+            pngBytes = data.ToArray();
+        }
+
+        var tools = new MuseDeviceTools(imageFetcher: (_, _) => Task.FromResult<byte[]?>(pngBytes));
+        MuseImageDisplayRequest? shown = null;
+        tools.ImageRequested += req => shown = req;
+
+        string b64 = Convert.ToBase64String(pngBytes);
+        using JsonDocument b64Params = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            image_base64 = "data:image/png;base64," + b64,
+            caption = "Pikachu en skate",
+            duration_seconds = 5,
+        }));
+        var res = await tools.TryExecuteAsync("ui.show_image", b64Params.RootElement, CancellationToken.None);
+        Assert.Equal(true, res!["ok"]);
+        Assert.NotNull(shown);
+        Assert.Equal(5.0, shown!.DurationSeconds);
+
+        using var renderer = new MuseTablet.UI.MuseCanvasRenderer { IsPaired = true };
+        Assert.True(renderer.SetOverlayImage(shown.ImageBytes, shown.Caption, TimeSpan.FromSeconds(10), shown.DurationSeconds));
+        Assert.True(renderer.HasOverlayImage);
+
+        using (var surf = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500)))
+        {
+            // At t=11s (inside 5s window): left black pillar, center red image
+            renderer.Draw(surf.Canvas, 800, 500, 11.0, 0.016);
+            using var snap = surf.Snapshot();
+            using var peek = SkiaSharp.SKBitmap.FromImage(snap);
+            Assert.Equal(SkiaSharp.SKColors.Black, peek.GetPixel(10, 250));
+            Assert.Equal(SkiaSharp.SKColors.Red, peek.GetPixel(400, 250));
+            Assert.True(renderer.HasOverlayImage);
+
+            // At t=16s (past 10+5=15s): auto-closed back to EVE face
+            renderer.Draw(surf.Canvas, 800, 500, 16.0, 0.016);
+            Assert.False(renderer.HasOverlayImage);
+        }
+    }
+
     private sealed class StubLocationService(TabletApp.AI.DeviceLocation loc) : TabletApp.AI.IDeviceLocationService
     {
         public Task<TabletApp.AI.DeviceLocation?> GetLocationAsync(CancellationToken ct) => Task.FromResult<TabletApp.AI.DeviceLocation?>(loc);

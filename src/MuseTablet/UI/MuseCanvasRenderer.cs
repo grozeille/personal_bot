@@ -15,6 +15,10 @@ internal sealed class MuseCanvasRenderer : IDisposable
 {
     private readonly object _lock = new();
     private SKImage? _cachedAvatarDisc;
+    private SKImage? _overlayImage;
+    private string? _overlayCaption;
+    private TimeSpan _overlayShownAt = TimeSpan.Zero;
+    private TimeSpan _overlayUntil = TimeSpan.Zero;
     private double _smoothRms;
     private double _petPulse;
     private double _shakePulse;
@@ -67,6 +71,48 @@ internal sealed class MuseCanvasRenderer : IDisposable
     }
 
     public RobotExpression CurrentExpression => _expression.Current;
+
+    public bool HasOverlayImage
+    {
+        get { lock (_lock) return _overlayImage is not null; }
+    }
+
+    public bool SetOverlayImage(byte[] imageBytes, string? caption, TimeSpan now, double durationSeconds = 12.0)
+    {
+        if (imageBytes is not { Length: > 0 }) return false;
+        try
+        {
+            using SKBitmap? decoded = SKBitmap.Decode(imageBytes);
+            if (decoded is null || decoded.Width <= 0 || decoded.Height <= 0) return false;
+            SKImage snap = SKImage.FromBitmap(decoded);
+            lock (_lock)
+            {
+                _overlayImage?.Dispose();
+                _overlayImage = snap;
+                _overlayCaption = string.IsNullOrWhiteSpace(caption) ? null : caption.Trim();
+                _overlayShownAt = now;
+                _overlayUntil = now + TimeSpan.FromSeconds(Math.Clamp(durationSeconds, 3.0, 60.0));
+            }
+            WakeUp(now);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public void ClearOverlayImage()
+    {
+        lock (_lock)
+        {
+            _overlayImage?.Dispose();
+            _overlayImage = null;
+            _overlayCaption = null;
+            _overlayShownAt = TimeSpan.Zero;
+            _overlayUntil = TimeSpan.Zero;
+        }
+    }
 
     public void SetAvatarBytes(byte[]? imageBytes)
     {
@@ -173,6 +219,12 @@ internal sealed class MuseCanvasRenderer : IDisposable
         {
             canvas.Clear(new SKColor(10, 14, 24));
             DrawUnpairedGuide(canvas, width, height);
+            DrawTopChrome(canvas, width);
+            return;
+        }
+
+        if (TryDrawOverlayImage(canvas, width, height, now, timeSec))
+        {
             DrawTopChrome(canvas, width);
             return;
         }
@@ -600,10 +652,76 @@ internal sealed class MuseCanvasRenderer : IDisposable
 
         SKRect mode = ModeButtonRect(width);
         canvas.DrawRoundRect(mode, 14f, 14f, _chipBgPaint);
-        string modeLabel = UnoTable is not null
-            ? "Ranger Uno"
-            : (UseEveFace ? "Visage EVE" : $"Avatar {MuseName}");
+        string modeLabel = HasOverlayImage
+            ? "Fermer"
+            : (UnoTable is not null
+                ? "Ranger Uno"
+                : (UseEveFace ? "Visage EVE" : $"Avatar {MuseName}"));
         canvas.DrawText(modeLabel, mode.MidX, mode.MidY + 5f, SKTextAlign.Center, _smallFont, _whitePaint);
+    }
+
+    private bool TryDrawOverlayImage(SKCanvas canvas, int width, int height, TimeSpan now, double timeSec)
+    {
+        SKImage? img;
+        string? caption;
+        TimeSpan shownAt;
+        TimeSpan until;
+        lock (_lock)
+        {
+            img = _overlayImage;
+            if (img is null) return false;
+            if (CallState == MuseCallState.Speaking && now + TimeSpan.FromSeconds(4.0) > _overlayUntil)
+            {
+                _overlayUntil = now + TimeSpan.FromSeconds(4.0);
+            }
+            if (now >= _overlayUntil)
+            {
+                _overlayImage.Dispose();
+                _overlayImage = null;
+                _overlayCaption = null;
+                return false;
+            }
+            caption = _overlayCaption;
+            shownAt = _overlayShownAt;
+            until = _overlayUntil;
+        }
+
+        // Fond noir pur, image ajustée exactement en hauteur (sans dépasser en largeur)
+        canvas.Clear(SKColors.Black);
+        float scale = Math.Min((float)height / img.Height, (float)width / img.Width);
+        float drawW = img.Width * scale;
+        float drawH = img.Height * scale;
+        var dst = new SKRect(
+            (width - drawW) * 0.5f,
+            (height - drawH) * 0.5f,
+            (width + drawW) * 0.5f,
+            (height + drawH) * 0.5f);
+        canvas.DrawImage(img, dst, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear), _imgPaint);
+
+        // Légende discrète si présente
+        if (!string.IsNullOrWhiteSpace(caption))
+        {
+            DrawCaptions(canvas, width, height, caption);
+        }
+
+        // Barre de temps discret (3 px en bas) avant retour automatique au visage EVE
+        double total = Math.Max(0.5, (until - shownAt).TotalSeconds);
+        float remainingFrac = (float)Math.Clamp((until - now).TotalSeconds / total, 0.0, 1.0);
+        using var barPaint = new SKPaint { Color = new SKColor(142, 220, 233, 190), IsAntialias = false };
+        canvas.DrawRect(0f, height - 4f, width * remainingFrac, 4f, barPaint);
+
+        VoiceGlow imgGlow = CallState switch
+        {
+            MuseCallState.Listening => VoiceGlow.Listening,
+            MuseCallState.Working or MuseCallState.Connecting => VoiceGlow.Thinking,
+            _ => VoiceGlow.None,
+        };
+        if (imgGlow != VoiceGlow.None)
+        {
+            DrawFastBorderGlow(canvas, width, height, imgGlow, timeSec);
+        }
+
+        return true;
     }
 
     private static List<string> WrapText(string text, SKFont font, float maxWidth, int maxLines)
@@ -635,6 +753,8 @@ internal sealed class MuseCanvasRenderer : IDisposable
         {
             _cachedAvatarDisc?.Dispose();
             _cachedAvatarDisc = null;
+            _overlayImage?.Dispose();
+            _overlayImage = null;
         }
         _nameFont.Dispose();
         _statusFont.Dispose();

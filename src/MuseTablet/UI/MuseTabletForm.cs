@@ -316,6 +316,16 @@ internal sealed class MuseTabletForm : Form
             _webAppOverlay.CloseApp();
         });
 
+        link.DeviceTools.ImageRequested += req => Ui(() =>
+        {
+            if (_webAppOverlay.IsOpen)
+            {
+                _webAppOverlay.CloseApp();
+            }
+            bool ok = _renderer.SetOverlayImage(req.ImageBytes, req.Caption, _clock.Elapsed, req.DurationSeconds);
+            AppendLog($"ImageOverlay shown={ok} bytes={req.ImageBytes.Length} duration={req.DurationSeconds:F0}s");
+        });
+
         link.TranscriptUpdated += (_, text, _) => Ui(() =>
         {
             if (!_faceDown)
@@ -519,7 +529,11 @@ internal sealed class MuseTabletForm : Form
 
         if (MuseCanvasRenderer.ModeButtonRect(ClientSize.Width).Contains(up.X, up.Y))
         {
-            if (_renderer.UnoTable is not null)
+            if (_renderer.HasOverlayImage)
+            {
+                _renderer.ClearOverlayImage();
+            }
+            else if (_renderer.UnoTable is not null)
             {
                 _liveLink?.DeviceTools.CloseUnoGame();
                 _renderer.UnoTable = null;
@@ -528,6 +542,13 @@ internal sealed class MuseTabletForm : Form
             {
                 _renderer.UseEveFace = !_renderer.UseEveFace;
             }
+            return;
+        }
+
+        // Un simple clic n'importe où sur l'image affichée la referme immédiatement pour revenir au visage EVE
+        if (_renderer.HasOverlayImage)
+        {
+            _renderer.ClearOverlayImage();
             return;
         }
 
@@ -758,6 +779,10 @@ internal sealed class MuseTabletForm : Form
                 if (_webAppOverlay.IsOpen)
                 {
                     _webAppOverlay.CloseApp();
+                }
+                else if (_renderer.HasOverlayImage)
+                {
+                    _renderer.ClearOverlayImage();
                 }
                 else
                 {
