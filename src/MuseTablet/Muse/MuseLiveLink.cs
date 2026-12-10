@@ -38,6 +38,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
 
     private readonly HashSet<string> _completedMessageIds = new(StringComparer.Ordinal);
     private readonly Queue<string> _completedOrder = new();
+    private readonly ConcurrentDictionary<string, DateTime> _spaceFallbackRequested = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<string, CancellationToken, Task>? _textSenderOverride;
     private readonly object _seenLock = new();
     private readonly object _logLock = new();
     private readonly string _logPath;
@@ -70,7 +72,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         string? requestedVmId = null,
         string? sideChatSessionId = DefaultSideChatSessionId,
         string displayName = "MuseTablet",
-        MuseDeviceTools? deviceTools = null)
+        MuseDeviceTools? deviceTools = null,
+        Func<string, CancellationToken, Task>? textSenderOverride = null)
     {
         _store = store;
         _api = api;
@@ -78,6 +81,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         _tools = deviceTools ?? new MuseDeviceTools(
             appsDirectory: Path.Combine(store.StateDirectory, "apps"),
             imageFetcher: FetchImageFromUrlOrNoiseAsync);
+        _textSenderOverride = textSenderOverride;
         _requestedVmId = requestedVmId;
         _rawSideChatId = string.IsNullOrWhiteSpace(sideChatSessionId) ? null : sideChatSessionId.Trim();
         _sideChatSessionId = _rawSideChatId is null ? null : NormalizeSideChatUuid(_rawSideChatId, "default");
@@ -881,6 +885,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     if (htmlBytes is not { Length: > 0 })
                     {
                         Log($"delta.presentation space fetch failed: {fsPath}");
+                        await TryRequestLetterHtmlFallbackAsync(capturedSlug, capturedTitle, _cts.Token).ConfigureAwait(false);
                         return;
                     }
                     string html = Encoding.UTF8.GetString(htmlBytes);
@@ -897,6 +902,38 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     Log($"delta.presentation space error: {ex.Message}");
                 }
             }, _cts.Token);
+        }
+    }
+
+    private async Task TryRequestLetterHtmlFallbackAsync(string slug, string title, CancellationToken ct)
+    {
+        DateTime now = DateTime.UtcNow;
+        if (_spaceFallbackRequested.TryGetValue(slug, out DateTime prev) && (now - prev).TotalSeconds < 60)
+        {
+            return;
+        }
+        _spaceFallbackRequested[slug] = now;
+
+        string prompt =
+            $"La tablette ne peut pas ouvrir l'espace « {title} » ({slug}) directement. " +
+            $"Rends son contenu complet en une page HTML autonome (fond sombre, texte lisible, défilement tactile, zéro URL externe) " +
+            $"et appelle aussitôt ui.show_html(html, title=\"{title}\") sans long discours oral.";
+
+        try
+        {
+            Log($"delta.presentation space fallback -> requesting ui.show_html for slug={slug} title={title}");
+            if (_textSenderOverride is not null)
+            {
+                await _textSenderOverride(prompt, ct).ConfigureAwait(false);
+            }
+            else if (_session is { IsOpen: true })
+            {
+                await SendTextMessageAsync(prompt, ct).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"delta.presentation space fallback error: {ex.Message}");
         }
     }
 

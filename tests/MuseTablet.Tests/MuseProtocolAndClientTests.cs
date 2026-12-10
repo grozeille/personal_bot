@@ -1141,6 +1141,67 @@ public sealed class MuseProtocolAndClientTests
         Assert.Contains("laugh", emotions);
     }
 
+    [Fact]
+    public async Task MuseLiveLink_LetterSpace404_AutomaticallyRequestsUiShowHtmlFallbackOnce()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "musetablet-letter-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new MuseCredentialStore(tmpDir);
+            using var api = new MuseApiClient();
+            var sentPrompts = new List<string>();
+            var firstPrompt = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            string sideUuid = MuseLiveLink.NormalizeSideChatUuid("muse-tablet", "gadget-540d1e");
+            var link = new MuseLiveLink(
+                store,
+                api,
+                new MuseAvatarSync(store),
+                sideChatSessionId: sideUuid,
+                textSenderOverride: (text, _) =>
+                {
+                    sentPrompts.Add(text);
+                    firstPrompt.TrySetResult(text);
+                    return Task.CompletedTask;
+                });
+
+            var buffers = new System.Collections.Concurrent.ConcurrentDictionary<string, StringBuilder>();
+            string MakeLetterEvent(string msgId) => $$"""
+                {
+                  "type": "event",
+                  "event": "delta.presentation",
+                  "payload": {
+                    "session_id": "{{sideUuid}}",
+                    "message_id": "{{msgId}}",
+                    "kind": "space_build_completed",
+                    "display_text": "La Semaine DuckDB is ready",
+                    "data": {
+                      "display_name": "La Semaine DuckDB",
+                      "slug": "letter-fcd8f651eee2",
+                      "space_path": "/space/letter-fcd8f651eee2"
+                    }
+                  }
+                }
+                """;
+
+            // First presentation: /fs/raw fetch returns null -> auto-fallback requests ui.show_html
+            link.ProcessChatEventLine(MakeLetterEvent("pres-duck-1"), buffers);
+            string prompt = await firstPrompt.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Contains("La Semaine DuckDB", prompt);
+            Assert.Contains("letter-fcd8f651eee2", prompt);
+            Assert.Contains("ui.show_html", prompt);
+
+            // Second presentation for same slug within 60s must be deduplicated
+            link.ProcessChatEventLine(MakeLetterEvent("pres-duck-2"), buffers);
+            await Task.Delay(150);
+            Assert.Single(sentPrompts);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
     private sealed class StubLocationService(TabletApp.AI.DeviceLocation loc) : TabletApp.AI.IDeviceLocationService
     {
         public Task<TabletApp.AI.DeviceLocation?> GetLocationAsync(CancellationToken ct) => Task.FromResult<TabletApp.AI.DeviceLocation?>(loc);
