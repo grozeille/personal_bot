@@ -659,7 +659,6 @@ internal sealed class MuseTabletForm : Form
         _recording = true;
         _isFollowUpListening = isFollowUp;
         _heardSpeechInRecording = false;
-        _wakeListener?.Pause();
         InterruptSpeech();
         using var recCts = CancellationTokenSource.CreateLinkedTokenSource(_appCts.Token);
         _recordCts = recCts;
@@ -684,11 +683,16 @@ internal sealed class MuseTabletForm : Form
 
         try
         {
+            // Arrête proprement le micro 16 kHz du wake word hors du thread UI avant d'ouvrir le micro 24 kHz
+            if (_wakeListener is not null)
+            {
+                await Task.Run(() => _wakeListener.Pause(), recCts.Token).ConfigureAwait(false);
+            }
             if (delayBeforeMicMs > 0)
             {
                 await Task.Delay(delayBeforeMicMs, recCts.Token).ConfigureAwait(false);
-                recordStartUtc = DateTime.UtcNow;
             }
+            recordStartUtc = DateTime.UtcNow;
 
             using var mic = new MuseMic24k();
             mic.FrameCaptured += pcm =>
@@ -718,7 +722,23 @@ internal sealed class MuseTabletForm : Form
                 }
             };
 
-            mic.Start();
+            try
+            {
+                mic.Start();
+            }
+            catch (NAudio.MmException mmEx) when (mmEx.Result == NAudio.MmResult.AlreadyAllocated)
+            {
+                AppendLog($"Mic AlreadyAllocated after retries -> auto AudioRecovery: {mmEx.Message}");
+                Ui(() => _renderer.StatusText = "Réinitialisation du micro…");
+                await Task.Run(() =>
+                {
+                    MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
+                    _speaker.Reinitialize();
+                }, recCts.Token).ConfigureAwait(false);
+                recordStartUtc = DateTime.UtcNow;
+                Ui(() => _renderer.StatusText = $"Parle à {_renderer.MuseName}… (appuie pour envoyer)");
+                mic.Start();
+            }
             try
             {
                 while (!recCts.IsCancellationRequested && !finishTcs.Task.IsCompleted)
@@ -778,6 +798,7 @@ internal sealed class MuseTabletForm : Form
         }
         catch (Exception ex)
         {
+            AppendLog($"RecordAndSendVoiceNote error: {ex.GetType().Name}: {ex.Message}");
             Ui(() =>
             {
                 _renderer.CallState = MuseCallState.Error;

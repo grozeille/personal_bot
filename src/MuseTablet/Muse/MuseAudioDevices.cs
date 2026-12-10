@@ -208,6 +208,9 @@ internal sealed class MuseSpeaker : IMuseAudioSink, IDisposable
 /// <summary>Capture micro native PCM16LE mono 24 kHz en trames de 40 ms (960 échantillons).</summary>
 internal sealed class MuseMic24k : IDisposable
 {
+    private static readonly int[] RetryDelaysMs = { 80, 150, 250, 350, 500 };
+
+    private readonly ManualResetEventSlim _stoppedEvent = new(true);
     private WaveInEvent? _waveIn;
     private bool _disposed;
 
@@ -218,28 +221,63 @@ internal sealed class MuseMic24k : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_waveIn is not null) return;
 
-        var mic = new WaveInEvent
+        Exception? lastErr = null;
+        for (int attempt = 0; attempt <= RetryDelaysMs.Length; attempt++)
         {
-            DeviceNumber = 0,
-            WaveFormat = new WaveFormat(MuseVoiceCall.SampleRate, 16, 1),
-            BufferMilliseconds = 40,
-        };
-        mic.DataAvailable += (_, e) =>
-        {
-            if (e.BytesRecorded <= 0) return;
-            byte[] copy = new byte[e.BytesRecorded];
-            Buffer.BlockCopy(e.Buffer, 0, copy, 0, e.BytesRecorded);
-            FrameCaptured?.Invoke(copy);
-        };
-        _waveIn = mic;
-        mic.StartRecording();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            WaveInEvent? mic = null;
+            try
+            {
+                mic = new WaveInEvent
+                {
+                    DeviceNumber = 0,
+                    WaveFormat = new WaveFormat(MuseVoiceCall.SampleRate, 16, 1),
+                    BufferMilliseconds = 40,
+                };
+                mic.DataAvailable += (_, e) =>
+                {
+                    if (e.BytesRecorded <= 0) return;
+                    byte[] copy = new byte[e.BytesRecorded];
+                    Buffer.BlockCopy(e.Buffer, 0, copy, 0, e.BytesRecorded);
+                    FrameCaptured?.Invoke(copy);
+                };
+                mic.RecordingStopped += (_, _) => _stoppedEvent.Set();
+                _stoppedEvent.Reset();
+                _waveIn = mic;
+                mic.StartRecording();
+                return;
+            }
+            catch (NAudio.MmException ex) when (ex.Result == NAudio.MmResult.AlreadyAllocated && attempt < RetryDelaysMs.Length)
+            {
+                lastErr = ex;
+                _waveIn = null;
+                _stoppedEvent.Set();
+                try { mic?.Dispose(); } catch { }
+                Thread.Sleep(RetryDelaysMs[attempt]);
+            }
+            catch
+            {
+                _waveIn = null;
+                _stoppedEvent.Set();
+                try { mic?.Dispose(); } catch { }
+                throw;
+            }
+        }
+
+        if (lastErr is not null) throw lastErr;
     }
 
     public void Stop()
     {
-        _waveIn?.StopRecording();
-        _waveIn?.Dispose();
+        WaveInEvent? mic = _waveIn;
         _waveIn = null;
+        if (mic is null) return;
+        try { mic.StopRecording(); } catch { }
+        // Garantit que waveInClose est terminé avant que le wake word 16 kHz ne rouvre le micro Intel SST
+        try { _stoppedEvent.Wait(400); } catch { }
+        try { mic.Dispose(); } catch { }
+        _stoppedEvent.Set();
+        Thread.Sleep(30);
     }
 
     public void Dispose()
@@ -247,5 +285,6 @@ internal sealed class MuseMic24k : IDisposable
         if (_disposed) return;
         _disposed = true;
         Stop();
+        _stoppedEvent.Dispose();
     }
 }

@@ -14,6 +14,7 @@ internal sealed class MuseWakeWordListener : IDisposable
 
     private readonly OpenWakeWordEngine _engine;
     private readonly object _micLock = new();
+    private readonly ManualResetEventSlim _stoppedEvent = new(true);
     private readonly Channel<byte[]> _chunks = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(24)
     {
         SingleReader = true,
@@ -64,27 +65,38 @@ internal sealed class MuseWakeWordListener : IDisposable
         lock (_micLock)
         {
             if (_waveIn is not null) return;
-            try
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                var mic = new WaveInEvent
+                if (_paused || _disposed) return;
+                try
                 {
-                    DeviceNumber = 0,
-                    WaveFormat = new WaveFormat(OpenWakeWordEngine.SampleRate, 16, 1),
-                    BufferMilliseconds = 80, // exactement 1280 échantillons par callback
-                };
-                mic.DataAvailable += (_, e) =>
+                    var mic = new WaveInEvent
+                    {
+                        DeviceNumber = 0,
+                        WaveFormat = new WaveFormat(OpenWakeWordEngine.SampleRate, 16, 1),
+                        BufferMilliseconds = 80, // exactement 1280 échantillons par callback
+                    };
+                    mic.DataAvailable += (_, e) =>
+                    {
+                        if (_paused || e.BytesRecorded <= 0) return;
+                        byte[] copy = new byte[e.BytesRecorded];
+                        Buffer.BlockCopy(e.Buffer, 0, copy, 0, e.BytesRecorded);
+                        _chunks.Writer.TryWrite(copy);
+                    };
+                    mic.RecordingStopped += (_, _) => _stoppedEvent.Set();
+                    _stoppedEvent.Reset();
+                    _waveIn = mic;
+                    mic.StartRecording();
+                    return;
+                }
+                catch
                 {
-                    if (_paused || e.BytesRecorded <= 0) return;
-                    byte[] copy = new byte[e.BytesRecorded];
-                    Buffer.BlockCopy(e.Buffer, 0, copy, 0, e.BytesRecorded);
-                    _chunks.Writer.TryWrite(copy);
-                };
-                _waveIn = mic;
-                mic.StartRecording();
-            }
-            catch
-            {
-                StopMicLocked();
+                    StopMicLocked();
+                    if (attempt < 2)
+                    {
+                        Thread.Sleep(150);
+                    }
+                }
             }
         }
     }
@@ -92,9 +104,14 @@ internal sealed class MuseWakeWordListener : IDisposable
     private void StopMicLocked()
     {
         if (_waveIn is null) return;
-        try { _waveIn.StopRecording(); } catch { }
-        try { _waveIn.Dispose(); } catch { }
+        WaveInEvent mic = _waveIn;
         _waveIn = null;
+        try { mic.StopRecording(); } catch { }
+        // Attendre que le thread WinMM termine waveInReset/waveInClose (indispensable sur Intel SST Bay Trail)
+        try { _stoppedEvent.Wait(450); } catch { }
+        try { mic.Dispose(); } catch { }
+        _stoppedEvent.Set();
+        Thread.Sleep(40);
     }
 
     private async Task WorkerLoopAsync(CancellationToken ct)
@@ -156,6 +173,7 @@ internal sealed class MuseWakeWordListener : IDisposable
             try { _worker.Wait(1000); } catch { }
         }
         _engine.Dispose();
+        _stoppedEvent.Dispose();
         _cts.Dispose();
     }
 }
