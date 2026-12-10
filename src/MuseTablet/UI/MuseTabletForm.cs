@@ -549,19 +549,21 @@ internal sealed class MuseTabletForm : Form
                     _playbackCts = null;
                     _renderer.TargetRms = 0.0;
 
+                    bool isQuestion = LooksLikeQuestion(reply.Text);
+                    bool unoActive = _liveLink is { DeviceTools.IsUnoTableVisible: true };
                     bool shouldFollowUp = playedToEnd
                         && !_faceDown
                         && !_recording
                         && !_agentBusy
                         && !_webAppOverlay.IsVideoPlaying
                         && !LooksLikeFarewell(reply.Text)
+                        && (isQuestion || unoActive)
                         && _ttsQueue.Reader.Count == 0
                         && !ct.IsCancellationRequested;
 
                     if (shouldFollowUp)
                     {
-                        bool isQuestion = LooksLikeQuestion(reply.Text);
-                        double timeoutSec = isQuestion ? 12.0 : 7.5;
+                        double timeoutSec = isQuestion ? 12.0 : 10.0;
                         _ = RecordAndSendVoiceNoteAsync(
                             delayBeforeMicMs: 260,
                             noSpeechTimeoutSeconds: timeoutSec,
