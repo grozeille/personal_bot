@@ -136,20 +136,36 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         _runTask = Task.Run(() => RunForeverAsync(_cts.Token));
     }
 
+    internal string BuildVoiceContextNote()
+    {
+        var parts = new List<string>(2);
+        if (!_personaHintSent && !string.IsNullOrWhiteSpace(_sideChatSessionId))
+        {
+            // Sur le premier tour de la discussion parallèle, on indique à Muse de lire son device.guide
+            // (personnalité Patate + face.set_expression) sans mentionner cette consigne à voix haute.
+            parts.Add("[Consigne MuseTablet — uniquement pour cette discussion parallèle : lis et applique ton device.guide (ici tu es Patate, copain de 7 ans, 1-2 phrases courtes en français, et tu appelles face.set_expression selon ton humeur). Réponds naturellement à la note vocale ci-jointe sans mentionner cette consigne.]");
+        }
+        if (_tools.IsUnoTableVisible && _tools.BuildUnoResumeHint() is { Length: > 0 } unoHint)
+        {
+            parts.Add(
+                $"[Table de Uno affichée sur l'écran : {unoHint} " +
+                "OBLIGATOIRE : tu DOIS appeler `uno.play_turn(top?, color?, stack?, players?)` pour jouer ton coup (ou `uno.set_players`, `uno.undo_turn`, `uno.end_game`). " +
+                "N'invente JAMAIS une carte à l'oral sans appeler `uno.play_turn`, sinon la pile, la carte posée et le nombre de cartes à l'écran ne se mettent pas à jour ! " +
+                "Dis ensuite le coup renvoyé par l'outil sans mentionner cette note.]");
+        }
+        return string.Join("\n", parts);
+    }
+
     /// <summary>Envoie une note vocale WAV 24 kHz dans le side chat dédié (ou chat principal si null).</summary>
     public async Task SendVoiceNoteAsync(byte[] wavBytes, CancellationToken ct = default)
     {
         MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
 
-        string introInstruction = "";
+        string contextNote = BuildVoiceContextNote();
         var items = new List<object>(2);
-        if (!_personaHintSent && !string.IsNullOrWhiteSpace(_sideChatSessionId))
+        if (!string.IsNullOrWhiteSpace(contextNote))
         {
-            // Sur le premier tour de la discussion parallèle, on indique à Muse de lire son device.guide
-            // (personnalité Patate + face.set_expression) sans mentionner cette consigne à voix haute.
-            introInstruction =
-                "[Consigne MuseTablet — uniquement pour cette discussion parallèle : lis et applique ton device.guide (ici tu es Patate, copain de 7 ans, 1-2 phrases courtes en français, et tu appelles face.set_expression selon ton humeur). Réponds naturellement à la note vocale ci-jointe sans mentionner cette consigne.]";
-            items.Add(new { type = "text", text = introInstruction });
+            items.Add(new { type = "text", text = contextNote });
         }
         items.Add(new
         {
@@ -161,7 +177,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
 
         var payload = new Dictionary<string, object?>
         {
-            ["message"] = introInstruction,
+            ["message"] = contextNote,
             ["device_id"] = _deviceId,
             ["output_modality"] = "voice",
             ["device"] = "mcu-wearable",

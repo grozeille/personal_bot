@@ -617,6 +617,7 @@ internal sealed class MuseDeviceTools
             ["message"] = message,
             ["players"] = playerCount,
             ["hand_count"] = handCount,
+            ["next_step"] = "Au prochain tour (y compris si tu commences), appelle OBLIGATOIREMENT uno.play_turn(...) pour jouer et mettre à jour la pile et les cartes à l'écran.",
         });
     }
 

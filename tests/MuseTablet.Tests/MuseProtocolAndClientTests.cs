@@ -1202,6 +1202,36 @@ public sealed class MuseProtocolAndClientTests
         }
     }
 
+    [Fact]
+    public async Task MuseLiveLink_BuildVoiceContextNote_IncludesMandatoryUnoTurnReminderWhileTableVisible()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "musetablet-unohint-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new MuseCredentialStore(tmpDir);
+            using var api = new MuseApiClient();
+            var tools = new MuseDeviceTools(rng: new Random(7));
+            var link = new MuseLiveLink(store, api, new MuseAvatarSync(store), deviceTools: tools);
+
+            Assert.DoesNotContain("uno.play_turn", link.BuildVoiceContextNote());
+
+            using JsonDocument ngParams = JsonDocument.Parse("""{"players":2}""");
+            await tools.TryExecuteAsync("uno.new_game", ngParams.RootElement, CancellationToken.None);
+
+            string note = link.BuildVoiceContextNote();
+            Assert.Contains("uno.play_turn", note);
+            Assert.Contains("OBLIGATOIRE", note);
+
+            using JsonDocument emptyDoc = JsonDocument.Parse("{}");
+            await tools.TryExecuteAsync("uno.end_game", emptyDoc.RootElement, CancellationToken.None);
+            Assert.DoesNotContain("uno.play_turn", link.BuildVoiceContextNote());
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
     private sealed class StubLocationService(TabletApp.AI.DeviceLocation loc) : TabletApp.AI.IDeviceLocationService
     {
         public Task<TabletApp.AI.DeviceLocation?> GetLocationAsync(CancellationToken ct) => Task.FromResult<TabletApp.AI.DeviceLocation?>(loc);
