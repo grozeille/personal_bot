@@ -18,7 +18,7 @@ internal sealed class MuseVoiceNoteClient
 {
     public const int MaxVoiceBytes = 2 * 1024 * 1024;
     public const float DefaultPitchFactor = 1.15f; // ~+2,4 demi-tons en WSOLA temporel (voix Patate plus aiguë et naturelle)
-    public const float DefaultRobotMix = 0.24f;    // Légère résonance robotique mignonne (0 = désactivé, 0.24 = subtil, 0.5 = prononcé)
+    public const float DefaultRobotMix = 0.52f;    // Timbre petit robot bien audible mais 100 % intelligible (0 = désactivé, 0.52 = défaut, 0.8 = très robot)
     private static readonly string[] TerminalStatuses = { "completed", "failed", "errored", "cancelled", "canceled" };
 
     /// <summary>Facteur de transposition de hauteur (1.0 = normal, 1.15 = plus aigu naturel type Patate, plage 0.5..2.0).</summary>
@@ -274,15 +274,18 @@ internal sealed class MuseVoiceNoteClient
             return pcm16;
         }
 
-        // Deux micro-cavités résonantes courtes (~2,8 ms et ~5,1 ms) donnant un léger éclat robotique chaleureux
-        int d1 = Math.Max(8, (int)Math.Round(sampleRate * 0.00285));
-        int d2 = Math.Max(12, (int)Math.Round(sampleRate * 0.00510));
+        // Deux micro-cavités résonantes courtes (~3,1 ms et ~5,7 ms) + légère modulation en anneau 55 Hz dans la branche wet
+        int d1 = Math.Max(8, (int)Math.Round(sampleRate * 0.00310));
+        int d2 = Math.Max(12, (int)Math.Round(sampleRate * 0.00570));
         float[] ring1 = new float[d1];
         float[] ring2 = new float[d2];
         int p1 = 0, p2 = 0;
-        const float fb1 = 0.42f;
-        const float fb2 = 0.30f;
+        const float fb1 = 0.68f;
+        const float fb2 = 0.56f;
         float dry = 1.0f - wet * 0.45f;
+        float wetGain = wet * 1.15f;
+        double modStep = 2.0 * Math.PI * 55.0 / sampleRate;
+        double modPhase = 0.0;
 
         byte[] output = new byte[n * 2];
         for (int i = 0; i < n; i++)
@@ -298,8 +301,10 @@ internal sealed class MuseVoiceNoteClient
             ring2[p2] = c2;
             if (++p2 >= d2) p2 = 0;
 
-            float res = 0.65f * c1 + 0.35f * c2;
-            float y = Math.Clamp(dry * x + wet * 0.85f * res, -1.0f, 1.0f);
+            float shimmer = 0.86f + 0.14f * (float)Math.Sin(modPhase);
+            modPhase += modStep;
+            float res = (0.62f * c1 + 0.38f * c2) * shimmer;
+            float y = Math.Clamp(dry * x + wetGain * res, -1.0f, 1.0f);
 
             short s = (short)Math.Round(y * 32767.0f);
             output[i * 2] = (byte)(s & 0xFF);
