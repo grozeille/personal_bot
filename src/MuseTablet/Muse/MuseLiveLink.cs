@@ -575,7 +575,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             string? emotion = null;
             if (invokeMsg.TryGetProperty("params", out JsonElement paramsEl) && paramsEl.ValueKind == JsonValueKind.Object)
             {
-                emotion = TryGetString(paramsEl, "emotion");
+                emotion = TryGetString(paramsEl, "emotion")
+                    ?? TryGetString(paramsEl, "expression")
+                    ?? TryGetString(paramsEl, "face");
             }
             if (string.IsNullOrWhiteSpace(emotion))
             {

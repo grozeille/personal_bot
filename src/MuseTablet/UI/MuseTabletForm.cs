@@ -305,7 +305,8 @@ internal sealed class MuseTabletForm : Form
 
         link.ExpressionCommandReceived += emotion => Ui(() =>
         {
-            _renderer.SetEmotionFromMuse(emotion, _clock.Elapsed, holdSeconds: 10.0);
+            bool applied = _renderer.SetEmotionFromMuse(emotion, _clock.Elapsed, holdSeconds: 15.0);
+            AppendLog($"FaceExpression: raw='{emotion}' applied={applied} eveMode={_renderer.UseEveFace}");
         });
 
         link.DeviceTools.UnoTableChanged += table => Ui(() =>
@@ -720,8 +721,7 @@ internal sealed class MuseTabletForm : Form
         bool heardSpeech = false;
         int speechFrames = 0;
         int capturedFrames = 0;
-        double noiseFloor = 0.0;
-        int noiseSamples = 0;
+        double peakRms = 0.0;
         DateTime lastSpeechUtc = DateTime.UtcNow;
         DateTime recordStartUtc = DateTime.UtcNow;
 
@@ -735,23 +735,20 @@ internal sealed class MuseTabletForm : Form
         });
 
         int captureSampleRate = _wakeListener is not null ? OpenWakeWordEngine.SampleRate : MuseVoiceCall.SampleRate;
-        int requiredConsecutiveFrames = _wakeListener is not null ? 3 : 5; // ~240 ms de vraie parole (ignore les petits bruits)
-        double minSpeechRms = isFollowUp ? 500.0 : 380.0;
+        // Tap / Hey Patate : 2 trames (160 ms) >= 320 RMS ; écoute de suivi : 3 trames (240 ms) >= 480 RMS (évite les bruits ambiants sans bloquer une vraie voix)
+        int requiredConsecutiveFrames = isFollowUp
+            ? (_wakeListener is not null ? 3 : 5)
+            : (_wakeListener is not null ? 2 : 3);
+        double speechRmsThreshold = isFollowUp ? 480.0 : 320.0;
 
         void OnMicFrame(byte[] pcm)
         {
             Interlocked.Increment(ref capturedFrames);
             double rms = ComputeMicRms(pcm);
+            if (rms > peakRms) peakRms = rms;
             _renderer.TargetRms = Math.Clamp(rms / 4000.0, 0.0, 1.0);
 
-            if (!heardSpeech && noiseSamples < 4)
-            {
-                noiseFloor = (noiseFloor * noiseSamples + rms) / (noiseSamples + 1);
-                noiseSamples++;
-            }
-
-            double threshold = Math.Max(minSpeechRms, noiseFloor * 2.2);
-            if (rms >= threshold)
+            if (rms >= speechRmsThreshold)
             {
                 speechFrames++;
                 if (speechFrames >= requiredConsecutiveFrames)
@@ -878,6 +875,7 @@ internal sealed class MuseTabletForm : Form
 
             if (!heardSpeech || recordedPcm.Length < captureSampleRate / 2)
             {
+                AppendLog($"Recording discarded: isFollowUp={isFollowUp} heard={heardSpeech} frames={Volatile.Read(ref capturedFrames)} bytes={recordedPcm.Length} peakRms={peakRms:F0}");
                 Ui(() =>
                 {
                     _renderer.CallState = MuseCallState.Idle;

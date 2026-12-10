@@ -139,15 +139,48 @@ internal sealed class MuseCanvasRenderer : IDisposable
         }
     }
 
-    public void SetEmotionFromMuse(string emotion, TimeSpan now, double holdSeconds = 10.0)
+    public bool SetEmotionFromMuse(string emotion, TimeSpan now, double holdSeconds = 15.0)
     {
-        if (ExpressionController.TryParse(emotion, out RobotExpression expr))
+        if (!TryResolveExpression(emotion, out RobotExpression expr))
         {
-            _sleep.WakeUp(now);
-            _idle.NotifyActivity(now);
-            _expression.SetExpression(expr, now);
-            _emotionOverrideUntil = now + TimeSpan.FromSeconds(holdSeconds);
+            return false;
         }
+        _sleep.WakeUp(now);
+        _idle.NotifyActivity(now);
+        _expression.SetExpression(expr, now);
+        _emotionOverrideUntil = now + TimeSpan.FromSeconds(holdSeconds);
+        return true;
+    }
+
+    internal static bool TryResolveExpression(string? emotion, out RobotExpression expr)
+    {
+        if (string.IsNullOrWhiteSpace(emotion))
+        {
+            expr = RobotExpression.Neutral;
+            return false;
+        }
+        if (ExpressionController.TryParse(emotion, out expr))
+        {
+            return true;
+        }
+        string mapped = emotion.Trim().ToLowerInvariant() switch
+        {
+            "sad" or "triste" or "deçu" or "decu" or "déçu" or "ennui" or "fatigué" or "fatigue" => "tired",
+            "fâché" or "fache" or "colère" or "colere" or "énervé" or "enerve" or "méchant" or "mechant" or "grumpy" or "mad" => "mean",
+            "content" or "heureux" or "joie" or "sourire" or "smile" or "excited" or "excité" or "excite" => "happy",
+            "rire" or "rigole" or "mdr" or "hilarious" or "funny" or "giggle" => "laugh",
+            "amour" or "amoureux" or "coeur" or "cœur" or "cute" or "heart" or "kiss" => "love",
+            "clin" or "clin d'oeil" or "clin d'œil" or "clindoeil" or "playful" or "mischievous" => "wink",
+            "choqué" or "choque" or "surpris" or "surprise" or "wow" or "amazed" or "scared" or "peur" => "shocked",
+            "réfléchit" or "reflechit" or "pense" or "curious" or "curieux" or "confused" or "confus" or "hmm" => "thinking",
+            "étourdi" or "etourdi" or "vertige" or "fou" or "crazy" or "silly" => "dizzy",
+            "dort" or "dodo" or "sommeil" or "endormi" or "sleeping" => "sleep",
+            "mort" or "ko" or "dead" => "dead",
+            "occupé" or "occupe" or "travaille" or "loading" => "busy",
+            "neutre" or "normal" or "calme" or "calm" => "neutral",
+            _ => "",
+        };
+        return mapped.Length > 0 && ExpressionController.TryParse(mapped, out expr);
     }
 
     public void WakeUp(TimeSpan now)
