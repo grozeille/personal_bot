@@ -25,6 +25,7 @@ internal static class Program
         bool wakeWordEnabled = !args.Contains("--no-wake-word");
         float wakeThreshold = ParseRange(ReadOption(args, "--wake-threshold"), 0.05f, 0.99f, 0.60f);
         float pitchFactor = ParseRange(ReadOption(args, "--pitch"), 0.5f, 2.0f, MuseVoiceNoteClient.DefaultPitchFactor);
+        float robotMix = ParseRange(ReadOption(args, "--robot"), 0.0f, 1.0f, MuseVoiceNoteClient.DefaultRobotMix);
         Size? windowSize = ParseSize(ReadOption(args, "--size"));
 
         var store = new MuseCredentialStore(stateDir);
@@ -66,6 +67,7 @@ internal static class Program
             store, windowSize, vmId, sideChatSessionId,
             useEveFace: !startWithAvatar,
             pitchFactor: pitchFactor,
+            robotMix: robotMix,
             wakeWordEnabled: wakeWordEnabled,
             wakeThreshold: wakeThreshold,
             displayName: displayName));

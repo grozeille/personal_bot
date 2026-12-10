@@ -17,11 +17,15 @@ internal sealed record MuseVoiceNoteReply(string MessageId, string Text, byte[]?
 internal sealed class MuseVoiceNoteClient
 {
     public const int MaxVoiceBytes = 2 * 1024 * 1024;
-    public const float DefaultPitchFactor = 1.15f; // ~+2,4 demi-tons en WSOLA temporel (voix Patate plus aiguë et naturelle, zéro effet robotique)
+    public const float DefaultPitchFactor = 1.15f; // ~+2,4 demi-tons en WSOLA temporel (voix Patate plus aiguë et naturelle)
+    public const float DefaultRobotMix = 0.24f;    // Légère résonance robotique mignonne (0 = désactivé, 0.24 = subtil, 0.5 = prononcé)
     private static readonly string[] TerminalStatuses = { "completed", "failed", "errored", "cancelled", "canceled" };
 
     /// <summary>Facteur de transposition de hauteur (1.0 = normal, 1.15 = plus aigu naturel type Patate, plage 0.5..2.0).</summary>
     public float PitchFactor { get; set; } = DefaultPitchFactor;
+
+    /// <summary>Dosage de l'effet petit robot (0.0 = aucun, 0.24 = léger timbre robot mignon, 1.0 = fort).</summary>
+    public float RobotMix { get; set; } = DefaultRobotMix;
 
     public event Action<MuseCallState>? StateChanged;
     public event Action<string, bool>? TranscriptReceived;
@@ -201,7 +205,7 @@ internal sealed class MuseVoiceNoteClient
 
     public async Task PlayMp3Async(byte[] mp3Bytes, IMuseAudioSink speaker, CancellationToken ct)
     {
-        byte[] pcm24k = DecodeMp3ToPcm24kMono(mp3Bytes, PitchFactor);
+        byte[] pcm24k = DecodeMp3ToPcm24kMono(mp3Bytes, PitchFactor, RobotMix);
         if (pcm24k.Length == 0) return;
 
         // Pré-calcul de l'enveloppe RMS par tranches de 40 ms.
@@ -237,7 +241,7 @@ internal sealed class MuseVoiceNoteClient
         }
     }
 
-    internal static byte[] DecodeMp3ToPcm24kMono(byte[] mp3Bytes, float pitchFactor = 1.0f)
+    internal static byte[] DecodeMp3ToPcm24kMono(byte[] mp3Bytes, float pitchFactor = 1.0f, float robotMix = 0.0f)
     {
         var targetFormat = new WaveFormat(MuseVoiceCall.SampleRate, 16, 1);
         byte[] pcm;
@@ -253,7 +257,55 @@ internal sealed class MuseVoiceNoteClient
             using var reader = new StreamMediaFoundationReader(ms);
             pcm = ResampleToPcm(reader, targetFormat);
         }
-        return ApplyPitchShiftPcm16(pcm, MuseVoiceCall.SampleRate, pitchFactor);
+        byte[] pitched = ApplyPitchShiftPcm16(pcm, MuseVoiceCall.SampleRate, pitchFactor);
+        return ApplySubtleRobotTimbrePcm16(pitched, MuseVoiceCall.SampleRate, robotMix);
+    }
+
+    /// <summary>
+    /// Ajoute une touche subtile de timbre « petit robot mignon » (résonateur en peigne court 2,8 ms +
+    /// micro-harmonique 5,1 ms mixés en parallèle), 100 % intelligible et sans artefact de phase vocoder.
+    /// </summary>
+    internal static byte[] ApplySubtleRobotTimbrePcm16(byte[] pcm16, int sampleRate, float mix)
+    {
+        float wet = Math.Clamp(mix, 0.0f, 1.0f);
+        int n = pcm16.Length / 2;
+        if (n < 128 || wet < 0.01f)
+        {
+            return pcm16;
+        }
+
+        // Deux micro-cavités résonantes courtes (~2,8 ms et ~5,1 ms) donnant un léger éclat robotique chaleureux
+        int d1 = Math.Max(8, (int)Math.Round(sampleRate * 0.00285));
+        int d2 = Math.Max(12, (int)Math.Round(sampleRate * 0.00510));
+        float[] ring1 = new float[d1];
+        float[] ring2 = new float[d2];
+        int p1 = 0, p2 = 0;
+        const float fb1 = 0.42f;
+        const float fb2 = 0.30f;
+        float dry = 1.0f - wet * 0.45f;
+
+        byte[] output = new byte[n * 2];
+        for (int i = 0; i < n; i++)
+        {
+            short raw = (short)(pcm16[i * 2] | (pcm16[i * 2 + 1] << 8));
+            float x = raw * (1.0f / 32768.0f);
+
+            float c1 = x * (1.0f - fb1) + ring1[p1] * fb1;
+            ring1[p1] = c1;
+            if (++p1 >= d1) p1 = 0;
+
+            float c2 = x * (1.0f - fb2) + ring2[p2] * fb2;
+            ring2[p2] = c2;
+            if (++p2 >= d2) p2 = 0;
+
+            float res = 0.65f * c1 + 0.35f * c2;
+            float y = Math.Clamp(dry * x + wet * 0.85f * res, -1.0f, 1.0f);
+
+            short s = (short)Math.Round(y * 32767.0f);
+            output[i * 2] = (byte)(s & 0xFF);
+            output[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+        }
+        return output;
     }
 
     /// <summary>

@@ -66,6 +66,7 @@ internal sealed class MuseTabletForm : Form
         string? sideChatSessionId,
         bool useEveFace = true,
         float pitchFactor = MuseVoiceNoteClient.DefaultPitchFactor,
+        float robotMix = MuseVoiceNoteClient.DefaultRobotMix,
         bool wakeWordEnabled = true,
         float wakeThreshold = 0.60f,
         string displayName = "Patate")
@@ -78,6 +79,7 @@ internal sealed class MuseTabletForm : Form
         _wakeThreshold = wakeThreshold;
         _avatarSync = new MuseAvatarSync(store);
         _ttsPlayer.PitchFactor = pitchFactor;
+        _ttsPlayer.RobotMix = robotMix;
         _renderer.MuseName = _displayName;
 
         Text = "MuseTablet — Natif Meta Muse";
