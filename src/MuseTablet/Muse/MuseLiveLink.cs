@@ -222,7 +222,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         return null;
     }
 
-    private static readonly HttpClient PublicImageHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private static readonly HttpClient PublicImageHttp = new() { Timeout = TimeSpan.FromSeconds(45) };
 
     internal static string? TryNormalizeMuseFsRawPath(string raw)
     {
@@ -511,7 +511,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             try
             {
                 using var invokeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                invokeCts.CancelAfter(TimeSpan.FromSeconds(15));
+                invokeCts.CancelAfter(command == "ui.show_video" ? TimeSpan.FromSeconds(45) : TimeSpan.FromSeconds(15));
                 result = await ExecuteCommandAsync(command, root, invokeCts.Token).ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -787,6 +787,65 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     catch (Exception ex)
                     {
                         Log($"delta.presentation image error: {ex.Message}");
+                    }
+                }, _cts.Token);
+            }
+            return;
+        }
+
+        // Vidéo générée nativement par Muse (kind="video", data.videos[0].path = "sandbox://workspace/imagine_media/....mp4")
+        bool hasVideosArray = payload.TryGetProperty("data", out JsonElement vidDataEl)
+            && vidDataEl.ValueKind == JsonValueKind.Object
+            && vidDataEl.TryGetProperty("videos", out JsonElement vidsEl)
+            && vidsEl.ValueKind == JsonValueKind.Array
+            && vidsEl.GetArrayLength() > 0;
+        if (string.Equals(kind, "video", StringComparison.OrdinalIgnoreCase) || hasVideosArray)
+        {
+            string? videoPath = TryGetString(payload, "video_path");
+            string? videoTitle = TryGetString(payload, "display_text");
+            string? videoMime = null;
+
+            if (hasVideosArray && payload.TryGetProperty("data", out JsonElement vd)
+                && vd.TryGetProperty("videos", out JsonElement va))
+            {
+                foreach (JsonElement vid in va.EnumerateArray())
+                {
+                    if (vid.ValueKind != JsonValueKind.Object) continue;
+                    videoPath ??= TryGetString(vid, "path");
+                    if (videoPath is null && vid.TryGetProperty("variants", out JsonElement vars) && vars.ValueKind == JsonValueKind.Object)
+                    {
+                        videoPath = TryGetString(vars, "original");
+                    }
+                    videoTitle ??= TryGetString(vid, "label");
+                    videoMime ??= TryGetString(vid, "mime") ?? TryGetString(vid, "mime_type");
+                    if (!string.IsNullOrWhiteSpace(videoPath)) break;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(videoPath))
+            {
+                string capturedPath = videoPath;
+                string? capturedTitle = videoTitle;
+                string? capturedMime = videoMime;
+                Log($"delta.presentation video detected: path={capturedPath} title={capturedTitle} mime={capturedMime}");
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        using var videoCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                        videoCts.CancelAfter(TimeSpan.FromSeconds(45));
+                        using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(new
+                        {
+                            url = capturedPath,
+                            title = capturedTitle,
+                            mime = capturedMime,
+                            auto_close = true,
+                        }));
+                        await _tools.TryExecuteAsync("ui.show_video", doc.RootElement, videoCts.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"delta.presentation video error: {ex.Message}");
                     }
                 }, _cts.Token);
             }
@@ -1089,6 +1148,19 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                             ["duration_seconds"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Seconds before auto-returning to the EVE face (default 12, range 3..60)." },
                         },
                         ["timeout_ms"] = 15000,
+                    },
+                    ["ui.show_video"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Download and play a generated MP4/WebM video full-screen with sound on a pure black background on the tablet. Automatically returns to the EVE face when finished (or when tapping '← Retour Patate').",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Muse sandbox/workspace video path (e.g. sandbox://workspace/imagine_media/....mp4 or /fs/raw/...) or HTTPS video URL." },
+                            ["video_base64"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional Base64-encoded MP4/WebM video." },
+                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional short French title displayed in the top bar." },
+                            ["auto_close"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Auto-return to the EVE face right after playback ends (default true)." },
+                        },
+                        ["timeout_ms"] = 45000,
                     },
                 },
             },

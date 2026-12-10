@@ -119,6 +119,7 @@ internal sealed class MuseTabletForm : Form
         _webAppOverlay.Closed += () =>
         {
             _renderer.WakeUp(_clock.Elapsed);
+            ResumeWakeWordIfIdle();
             _canvas.Invalidate();
         };
         _webAppOverlay.WebMessageToPatate += text =>
@@ -242,7 +243,7 @@ internal sealed class MuseTabletForm : Form
 
     private void ResumeWakeWordIfIdle()
     {
-        if (!_faceDown && !_recording && !_speaking)
+        if (!_faceDown && !_recording && !_speaking && !_webAppOverlay.IsVideoPlaying)
         {
             _wakeListener?.Resume();
         }
@@ -334,6 +335,14 @@ internal sealed class MuseTabletForm : Form
             }
             bool ok = _renderer.SetOverlayImage(req.ImageBytes, req.Caption, _clock.Elapsed, req.DurationSeconds);
             AppendLog($"ImageOverlay shown={ok} bytes={req.ImageBytes.Length} duration={req.DurationSeconds:F0}s");
+        });
+
+        link.DeviceTools.VideoRequested += req => Ui(() =>
+        {
+            _renderer.ClearOverlayImage();
+            _renderer.WakeUp(_clock.Elapsed);
+            _wakeListener?.Pause();
+            _ = _webAppOverlay.ShowVideoAsync(req.VideoBytes, req.MimeType, req.Title, req.AutoCloseOnEnd);
         });
 
         link.TranscriptUpdated += (_, text, _) => Ui(() =>
@@ -461,6 +470,7 @@ internal sealed class MuseTabletForm : Form
                         && !_faceDown
                         && !_recording
                         && !_agentBusy
+                        && !_webAppOverlay.IsVideoPlaying
                         && _ttsQueue.Reader.Count == 0
                         && !ct.IsCancellationRequested;
 

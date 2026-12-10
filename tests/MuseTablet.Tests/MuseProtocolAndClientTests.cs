@@ -1020,6 +1020,84 @@ public sealed class MuseProtocolAndClientTests
         }
     }
 
+    [Fact]
+    public async Task MuseDeviceTools_ShowVideo_And_PresentationVideoEvent_DownloadOverFsRaw()
+    {
+        string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r4", "gadget-test", "Patate"));
+        Assert.Contains("\"ui.show_video\"", regJson);
+        Assert.Contains("ui.show_video", MuseCredentialStore.DefaultGuideMarkdown);
+
+        string sandboxMp4 = "sandbox://workspace/imagine_media/media-generation-nezuko-tanjiro-0-939d78ea-a3a6-4fda-9fbe-4a58d805a52d.mp4";
+        Assert.Equal(
+            "/fs/raw/workspace/imagine_media/media-generation-nezuko-tanjiro-0-939d78ea-a3a6-4fda-9fbe-4a58d805a52d.mp4",
+            MuseLiveLink.TryNormalizeMuseFsRawPath(sandboxMp4));
+
+        string playerHtml = MuseTablet.UI.MuseWebAppOverlay.BuildVideoPlayerHtml("clip_123.mp4", autoCloseOnEnd: true);
+        Assert.Contains("src=\"clip_123.mp4\"", playerHtml);
+        Assert.Contains("window.patate.close()", playerHtml);
+
+        byte[] fakeMp4 = new byte[] { 0x00, 0x00, 0x00, 0x20, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'i', (byte)'s', (byte)'o', (byte)'m' };
+        string tmpDir = Path.Combine(Path.GetTempPath(), "musetablet-vid-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new MuseCredentialStore(tmpDir);
+            using var api = new MuseApiClient();
+            string? fetchedUrl = null;
+            var tools = new MuseDeviceTools(imageFetcher: (u, _) =>
+            {
+                fetchedUrl = u;
+                return Task.FromResult<byte[]?>(fakeMp4);
+            });
+            var gotVideo = new TaskCompletionSource<MuseVideoDisplayRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+            tools.VideoRequested += req => gotVideo.TrySetResult(req);
+
+            string sideUuid = MuseLiveLink.NormalizeSideChatUuid("muse-tablet", "gadget-540d1e");
+            var link = new MuseLiveLink(store, api, new MuseAvatarSync(store), sideChatSessionId: sideUuid, deviceTools: tools);
+            var buffers = new System.Collections.Concurrent.ConcurrentDictionary<string, StringBuilder>();
+
+            string presVideoEvent = $$"""
+                {
+                  "type": "event",
+                  "event": "delta.presentation",
+                  "payload": {
+                    "session_id": "{{sideUuid}}",
+                    "message_id": "01a25e8b-7889-79fa-8699-3306e7599c20",
+                    "kind": "video",
+                    "display_text": "Vidéo Nezuko et Tanjiro",
+                    "data": {
+                      "videos": [
+                        {
+                          "byte_len": 3278472,
+                          "duration_ms": 10000,
+                          "height": 720,
+                          "width": 1280,
+                          "label": "Vidéo Nezuko et Tanjiro",
+                          "mime": "video/mp4",
+                          "path": "{{sandboxMp4}}",
+                          "variants": {
+                            "original": "https://74e34254-db15-4793-a0ec-536bc28cbbea.metaaivm.com/media/raw/workspace/imagine_media/media-generation-nezuko-tanjiro-0-939d78ea-a3a6-4fda-9fbe-4a58d805a52d.mp4"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+                """;
+            link.ProcessChatEventLine(presVideoEvent, buffers);
+
+            MuseVideoDisplayRequest delivered = await gotVideo.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal(sandboxMp4, fetchedUrl);
+            Assert.Equal("Vidéo Nezuko et Tanjiro", delivered.Title);
+            Assert.Equal("video/mp4", delivered.MimeType);
+            Assert.True(delivered.AutoCloseOnEnd);
+            Assert.Equal(fakeMp4, delivered.VideoBytes);
+        }
+        finally
+        {
+            if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
+        }
+    }
+
     private sealed class StubLocationService(TabletApp.AI.DeviceLocation loc) : TabletApp.AI.IDeviceLocationService
     {
         public Task<TabletApp.AI.DeviceLocation?> GetLocationAsync(CancellationToken ct) => Task.FromResult<TabletApp.AI.DeviceLocation?>(loc);

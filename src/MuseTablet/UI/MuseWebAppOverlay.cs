@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Text;
 using System.Text.Json;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
@@ -41,7 +42,11 @@ internal sealed class MuseWebAppOverlay : Panel
         };
         """;
 
+    private const string VirtualMediaHost = "media.musetablet.local";
+    private const string VirtualMediaOrigin = "https://media.musetablet.local/";
+
     private readonly string _userDataFolder;
+    private readonly string _mediaFolder;
     private readonly Panel _topBar;
     private readonly RoundedChipButton _backButton;
     private readonly Label _titleLabel;
@@ -52,9 +57,11 @@ internal sealed class MuseWebAppOverlay : Panel
     private WebView2? _webView;
     private CoreWebView2Environment? _env;
     private bool _isOpen;
+    private bool _isVideoPlaying;
     private bool _disposed;
 
     public bool IsOpen => _isOpen;
+    public bool IsVideoPlaying => _isOpen && _isVideoPlaying;
 
     public event Action? Closed;
     public event Action? TalkRequested;
@@ -64,6 +71,7 @@ internal sealed class MuseWebAppOverlay : Panel
     public MuseWebAppOverlay(string stateDirectory)
     {
         _userDataFolder = Path.Combine(stateDirectory, "webview2-cache");
+        _mediaFolder = Path.Combine(stateDirectory, "media-tmp");
         Dock = DockStyle.Fill;
         BackColor = Color.Black;
         Visible = false;
@@ -152,6 +160,7 @@ internal sealed class MuseWebAppOverlay : Panel
     {
         if (_disposed) return;
         _isOpen = true;
+        _isVideoPlaying = false;
         _titleLabel.Text = string.IsNullOrWhiteSpace(title) ? "Mini-app Patate" : title.Trim();
         Visible = true;
         BringToFront();
@@ -174,14 +183,134 @@ internal sealed class MuseWebAppOverlay : Panel
         }
     }
 
+    public async Task ShowVideoAsync(byte[] videoBytes, string? mimeType, string? title, bool autoCloseOnEnd = true)
+    {
+        if (_disposed || videoBytes is not { Length: > 0 }) return;
+        _isOpen = true;
+        _isVideoPlaying = true;
+        _titleLabel.Text = string.IsNullOrWhiteSpace(title) ? "Vidéo Patate" : title.Trim();
+        _loadingLabel.Text = "Chargement de la vidéo…";
+        Visible = true;
+        BringToFront();
+
+        try
+        {
+            Directory.CreateDirectory(_mediaFolder);
+            CleanupMediaFiles();
+
+            string stamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
+            string ext = mimeType?.ToLowerInvariant() switch
+            {
+                "video/webm" => ".webm",
+                "video/ogg" => ".ogv",
+                _ => ".mp4",
+            };
+            string videoFileName = $"clip_{stamp}{ext}";
+            string videoPath = Path.Combine(_mediaFolder, videoFileName);
+            await File.WriteAllBytesAsync(videoPath, videoBytes).ConfigureAwait(true);
+
+            string playerHtml = BuildVideoPlayerHtml(videoFileName, autoCloseOnEnd);
+            string playerPath = Path.Combine(_mediaFolder, "player.html");
+            await File.WriteAllTextAsync(playerPath, playerHtml, new UTF8Encoding(false)).ConfigureAwait(true);
+
+            WebView2 wv = await EnsureWebViewAsync().ConfigureAwait(true);
+            if (!_isOpen || _disposed || wv.CoreWebView2 is null) return;
+
+            _loadingLabel.Visible = false;
+            wv.Visible = true;
+            wv.CoreWebView2.Navigate($"{VirtualMediaOrigin}player.html?v={stamp}");
+            LogMessage?.Invoke($"VideoPlayer opened: title='{_titleLabel.Text}' bytes={videoBytes.Length} mime={mimeType ?? "video/mp4"} autoClose={autoCloseOnEnd}");
+        }
+        catch (Exception ex)
+        {
+            _isVideoPlaying = false;
+            LogMessage?.Invoke($"VideoPlayer failed: {ex.GetType().Name}: {ex.Message}");
+            _loadingLabel.Visible = true;
+            _loadingLabel.Text = $"Impossible de lire la vidéo : {ex.Message}\nAppuie sur « ← Retour Patate ».";
+        }
+    }
+
+    internal static string BuildVideoPlayerHtml(string videoFileName, bool autoCloseOnEnd)
+    {
+        string autoCloseJs = autoCloseOnEnd ? "true" : "false";
+        return $$"""
+            <!doctype html>
+            <html lang="fr">
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+              <style>
+                html, body {
+                  margin: 0;
+                  padding: 0;
+                  width: 100vw;
+                  height: 100vh;
+                  overflow: hidden;
+                  background: #000;
+                  display: flex;
+                  align-items: center;
+                  justify-content: center;
+                  touch-action: manipulation;
+                }
+                video {
+                  width: 100%;
+                  height: 100%;
+                  object-fit: contain;
+                  background: #000;
+                  outline: none;
+                }
+              </style>
+            </head>
+            <body>
+              <video id="v" src="{{videoFileName}}" autoplay playsinline controls></video>
+              <script>
+                (function() {
+                  var v = document.getElementById('v');
+                  var autoClose = {{autoCloseJs}};
+                  var p = v.play();
+                  if (p && typeof p.catch === 'function') {
+                    p.catch(function() {
+                      v.muted = true;
+                      v.play().catch(function() {});
+                    });
+                  }
+                  v.addEventListener('ended', function() {
+                    if (autoClose && window.patate) {
+                      setTimeout(function() { window.patate.close(); }, 1500);
+                    }
+                  });
+                })();
+              </script>
+            </body>
+            </html>
+            """;
+    }
+
     public void CloseApp()
     {
         if (!_isOpen && _webView is null) return;
         _isOpen = false;
+        _isVideoPlaying = false;
         Visible = false;
         DestroyWebView();
+        CleanupMediaFiles();
         LogMessage?.Invoke("WebApp closed (WebView2 disposed).");
         Closed?.Invoke();
+    }
+
+    private void CleanupMediaFiles()
+    {
+        try
+        {
+            if (!Directory.Exists(_mediaFolder)) return;
+            foreach (string file in Directory.GetFiles(_mediaFolder, "clip_*.*"))
+            {
+                try { File.Delete(file); } catch { }
+            }
+        }
+        catch
+        {
+        }
     }
 
     private async Task<WebView2> EnsureWebViewAsync()
@@ -192,11 +321,16 @@ internal sealed class MuseWebAppOverlay : Panel
         }
 
         DestroyWebView();
-        _loadingLabel.Text = "Chargement de la mini-app…";
+        _loadingLabel.Text = _isVideoPlaying ? "Chargement de la vidéo…" : "Chargement de la mini-app…";
         _loadingLabel.Visible = true;
 
         Directory.CreateDirectory(_userDataFolder);
-        _env ??= await CoreWebView2Environment.CreateAsync(null, _userDataFolder).ConfigureAwait(true);
+        Directory.CreateDirectory(_mediaFolder);
+        if (_env is null)
+        {
+            var opts = new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required");
+            _env = await CoreWebView2Environment.CreateAsync(null, _userDataFolder, opts).ConfigureAwait(true);
+        }
 
         var wv = new WebView2
         {
@@ -222,13 +356,20 @@ internal sealed class MuseWebAppOverlay : Panel
         core.Settings.IsScriptEnabled = true;
         core.Settings.IsWebMessageEnabled = true;
 
+        core.SetVirtualHostNameToFolderMapping(
+            VirtualMediaHost,
+            _mediaFolder,
+            CoreWebView2HostResourceAccessKind.Allow);
+
         // Sandbox enfant : bloque toute navigation externe, popup et requête réseau http(s)
+        // (seul le dossier média local virtuel media.musetablet.local + Google Fonts sont autorisés)
         core.NewWindowRequested += (_, e) => e.Handled = true;
         core.NavigationStarting += (_, e) =>
         {
             string uri = e.Uri ?? "";
             if (!uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase)
-                && !uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                && !uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+                && !uri.StartsWith(VirtualMediaOrigin, StringComparison.OrdinalIgnoreCase))
             {
                 e.Cancel = true;
             }
@@ -239,6 +380,7 @@ internal sealed class MuseWebAppOverlay : Panel
             string uri = e.Request.Uri ?? "";
             if ((uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
                 || uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                && !uri.StartsWith(VirtualMediaOrigin, StringComparison.OrdinalIgnoreCase)
                 && !uri.StartsWith("https://fonts.googleapis.com/", StringComparison.OrdinalIgnoreCase)
                 && !uri.StartsWith("https://fonts.gstatic.com/", StringComparison.OrdinalIgnoreCase))
             {
@@ -327,6 +469,7 @@ internal sealed class MuseWebAppOverlay : Panel
         {
             _disposed = true;
             DestroyWebView();
+            CleanupMediaFiles();
         }
         base.Dispose(disposing);
     }

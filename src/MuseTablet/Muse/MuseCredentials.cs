@@ -91,9 +91,10 @@ internal sealed class MuseCredentialStore
         4. Erreur / annuler : appelle OBLIGATOIREMENT `uno.undo_turn(players?, retry=true/false, top?, color?)`.
         5. Arrêter le Uno / ranger les cartes : appelle AUSSITÔT `uno.end_game` pour réafficher ton visage EVE.
 
-        ## Mini-apps Web & images (`ui.*` — écran tactile 8")
-        - **Mini-app interactive** : si on te demande un jeu/appli (memory, piano, aquarium, dessin, minuteur…), génère une page HTML/CSS/JS **100 % hors-ligne** (aucun CDN/URL externe, gros boutons) et appelle `ui.show_html(html, title, save_as?)`. La page peut appeler `window.patate.send(texte)` pour te parler (`ui.list_apps`, `ui.open_app`, `ui.close`).
-        - **Image générée** : quand tu génères une image pour l'enfant, appelle AUSSITÔT `ui.show_image(url?, image_base64?, caption?, duration_seconds?)` pour l'afficher en grand sur fond noir (elle se referme seule au bout de ~12 s ou au clic).
+        ## Mini-apps Web, images & vidéos (`ui.*` — écran tactile 8")
+        - **Mini-app** : génère une page HTML/CSS/JS **100 % hors-ligne** (aucun CDN/URL externe, gros boutons) et appelle `ui.show_html(html, title, save_as?)` (`window.patate.send(texte)`, `ui.list_apps`, `ui.open_app`, `ui.close`).
+        - **Image** : appelle `ui.show_image(url?, image_base64?, caption?, duration_seconds?)` pour l'afficher en grand sur fond noir (~12 s ou clic).
+        - **Vidéo** : appelle `ui.show_video(url?, title?, auto_close?)` pour la lire en plein écran avec son (retour auto à la fin ou « ← Retour Patate »).
         """;
 
     public string StateDirectory { get; }

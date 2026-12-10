@@ -10,18 +10,20 @@ using TabletApp.Uno;
 namespace MuseTablet.Muse;
 
 internal sealed record MuseImageDisplayRequest(byte[] ImageBytes, string? Caption, double DurationSeconds);
+internal sealed record MuseVideoDisplayRequest(byte[] VideoBytes, string MimeType, string? Title, bool AutoCloseOnEnd);
 
 /// <summary>
 /// Exécuteur des outils locaux exposés par MuseTablet à Meta Muse (via link.register / commands_v2) :
 /// - Heure locale, localisation WinRT et météo Open-Meteo + guide d'habillement (LocalContextTools)
 /// - Jeu de Uno Express complet avec affichage des cartes plein écran sur la tablette (UnoEngine + UnoTable)
 /// - Mini-apps Web interactives vibe-codées affichées dans WebView2 sandboxé (ui.*)
-/// - Affichage plein écran d'images générées (ui.show_image).
+/// - Affichage plein écran d'images générées (ui.show_image) et lecture plein écran de vidéos générées (ui.show_video).
 /// </summary>
 internal sealed class MuseDeviceTools
 {
     private const int MaxAppHtmlBytes = 256 * 1024;
     private const int MaxImageBytes = 12 * 1024 * 1024;
+    private const int MaxVideoBytes = 32 * 1024 * 1024;
     private readonly IDeviceLocationService _location;
     private readonly IWeatherService _weather;
     private readonly UnoGame _uno = new();
@@ -37,6 +39,7 @@ internal sealed class MuseDeviceTools
     public event Action<MuseWebAppRequest>? WebAppRequested;
     public event Action? WebAppCloseRequested;
     public event Action<MuseImageDisplayRequest>? ImageRequested;
+    public event Action<MuseVideoDisplayRequest>? VideoRequested;
 
     public MuseDeviceTools(
         IDeviceLocationService? location = null,
@@ -170,12 +173,15 @@ internal sealed class MuseDeviceTools
             case "ui.show_image":
                 return await HandleUiShowImageAsync(paramsEl, ct).ConfigureAwait(false);
 
+            case "ui.show_video":
+                return await HandleUiShowVideoAsync(paramsEl, ct).ConfigureAwait(false);
+
             default:
                 return null;
         }
     }
 
-    private static readonly HttpClient ImageHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private static readonly HttpClient ImageHttp = new() { Timeout = TimeSpan.FromSeconds(45) };
 
     private static async Task<byte[]?> DefaultFetchImageAsync(string url, CancellationToken ct)
     {
@@ -187,7 +193,59 @@ internal sealed class MuseDeviceTools
         using HttpResponseMessage resp = await ImageHttp.GetAsync(uri, ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode) return null;
         byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-        return bytes.Length is > 0 and <= MaxImageBytes ? bytes : null;
+        return bytes.Length is > 0 and <= MaxVideoBytes ? bytes : null;
+    }
+
+    private async Task<Dictionary<string, object?>> HandleUiShowVideoAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? b64 = ReadString(paramsEl, "video_base64") ?? ReadString(paramsEl, "data_base64") ?? ReadString(paramsEl, "base64");
+        string? url = ReadString(paramsEl, "url") ?? ReadString(paramsEl, "video_url") ?? ReadString(paramsEl, "path");
+        string? title = ReadString(paramsEl, "title") ?? ReadString(paramsEl, "caption") ?? ReadString(paramsEl, "label");
+        string mime = ReadString(paramsEl, "mime") ?? ReadString(paramsEl, "mime_type") ?? InferVideoMime(url);
+        bool autoClose = ReadBool(paramsEl, "auto_close") ?? true;
+
+        byte[]? bytes = null;
+        if (!string.IsNullOrWhiteSpace(b64))
+        {
+            bytes = TryDecodeBase64Bytes(b64, MaxVideoBytes);
+        }
+        else if (!string.IsNullOrWhiteSpace(url))
+        {
+            if (url.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                bytes = TryDecodeBase64Bytes(url, MaxVideoBytes);
+            }
+            else
+            {
+                bytes = await _imageFetcher(url, ct).ConfigureAwait(false);
+            }
+        }
+
+        if (bytes is not { Length: > 0 } || bytes.Length > MaxVideoBytes)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "unable to load video: provide valid video_base64 or reachable url/path",
+            };
+        }
+
+        VideoRequested?.Invoke(new MuseVideoDisplayRequest(bytes, mime, title, autoClose));
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = "Vidéo lancée en plein écran sur la tablette (avec son et bouton « ← Retour Patate »).",
+            ["bytes"] = bytes.Length,
+            ["mime"] = mime,
+            ["auto_close"] = autoClose,
+        });
+    }
+
+    internal static string InferVideoMime(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return "video/mp4";
+        if (url.Contains(".webm", StringComparison.OrdinalIgnoreCase)) return "video/webm";
+        if (url.Contains(".ogv", StringComparison.OrdinalIgnoreCase) || url.Contains(".ogg", StringComparison.OrdinalIgnoreCase)) return "video/ogg";
+        return "video/mp4";
     }
 
     private async Task<Dictionary<string, object?>> HandleUiShowImageAsync(JsonElement paramsEl, CancellationToken ct)
@@ -233,7 +291,9 @@ internal sealed class MuseDeviceTools
         });
     }
 
-    internal static byte[]? TryDecodeBase64Image(string raw)
+    internal static byte[]? TryDecodeBase64Image(string raw) => TryDecodeBase64Bytes(raw, MaxImageBytes);
+
+    internal static byte[]? TryDecodeBase64Bytes(string raw, int maxBytes)
     {
         try
         {
@@ -244,7 +304,7 @@ internal sealed class MuseDeviceTools
                 s = s[(comma + 1)..];
             }
             byte[] decoded = Convert.FromBase64String(s);
-            return decoded.Length is > 0 and <= MaxImageBytes ? decoded : null;
+            return decoded.Length > 0 && decoded.Length <= maxBytes ? decoded : null;
         }
         catch
         {
