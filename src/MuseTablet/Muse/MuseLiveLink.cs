@@ -1086,7 +1086,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["ui.show_html"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Render a self-contained offline interactive HTML/CSS/JS mini-app full-screen on the 8-inch touchscreen (games, memory, piano, timer, aquarium, drawing pad, quizzes). No external CDN/URLs (sandboxed offline). The page can call window.patate.send(text) to talk back to Patate or window.patate.close() to exit.",
+                        ["description"] = "Render a self-contained offline interactive HTML/CSS/JS mini-app, letter, briefing or article full-screen on the 8-inch touchscreen (games, memory, piano, timer, aquarium, drawing pad, quizzes, or Muse Letter/briefing content since the tablet cannot open agent.meta.ai/space/letter-... links directly). No external CDN/URLs (sandboxed offline). The page can call window.patate.send(text) to talk back to Patate or window.patate.close() to exit.",
                         ["required"] = new Dictionary<string, object?>
                         {
                             ["html"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Complete self-contained HTML/CSS/JS document (no external CDN links; big touch-friendly buttons for a 7-year-old)." },
