@@ -996,6 +996,23 @@ public sealed class MuseProtocolAndClientTests
             Assert.Equal("workspace/user/files/nezuko.png", fetchedUrl);
             Assert.Equal("Nezuko Kamado", delivered.Caption);
             Assert.Equal(pngBytes, delivered.ImageBytes);
+
+            // Verify native Muse Space delta.presentation (kind="space_build_completed") fetches /fs/raw/workspace/ts-spaces/{slug}/index.html
+            var spaceTools = new MuseDeviceTools(
+                appsDirectory: Path.Combine(tmpDir, "apps"),
+                imageFetcher: (u, _) => Task.FromResult<byte[]?>(
+                    u == "/fs/raw/workspace/ts-spaces/horloge-tablette/index.html"
+                        ? Encoding.UTF8.GetBytes("<!doctype html><html><body>12:34</body></html>")
+                        : null));
+            var gotSpace = new TaskCompletionSource<MuseTablet.UI.MuseWebAppRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+            spaceTools.WebAppRequested += req => gotSpace.TrySetResult(req);
+
+            using var openSpaceParams = JsonDocument.Parse("""{"name":"horloge-tablette","title":"Horloge tablette"}""");
+            var openSpaceRes = await spaceTools.TryExecuteAsync("ui.open_app", openSpaceParams.RootElement, CancellationToken.None);
+            Assert.Equal(true, openSpaceRes!["ok"]);
+            MuseTablet.UI.MuseWebAppRequest spaceReq = await gotSpace.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal("Horloge tablette", spaceReq.Title);
+            Assert.Contains("12:34", spaceReq.Html);
         }
         finally
         {

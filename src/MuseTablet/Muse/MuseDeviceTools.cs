@@ -155,7 +155,7 @@ internal sealed class MuseDeviceTools
                 return HandleUiSaveApp(paramsEl);
 
             case "ui.open_app":
-                return HandleUiOpenApp(paramsEl);
+                return await HandleUiOpenAppAsync(paramsEl, ct).ConfigureAwait(false);
 
             case "ui.list_apps":
                 return HandleUiListApps();
@@ -318,7 +318,7 @@ internal sealed class MuseDeviceTools
         });
     }
 
-    private Dictionary<string, object?> HandleUiOpenApp(JsonElement paramsEl)
+    private async Task<Dictionary<string, object?>> HandleUiOpenAppAsync(JsonElement paramsEl, CancellationToken ct)
     {
         string? name = ReadString(paramsEl, "name");
         if (string.IsNullOrWhiteSpace(name))
@@ -328,7 +328,23 @@ internal sealed class MuseDeviceTools
 
         string slug = SanitizeAppSlug(name);
         string path = Path.Combine(_appsDir, slug + ".html");
-        if (!File.Exists(path))
+        string? html = null;
+        if (File.Exists(path))
+        {
+            html = File.ReadAllText(path, Encoding.UTF8);
+        }
+        else
+        {
+            // Repli : tente de charger un Muse Space natif depuis /fs/raw/workspace/ts-spaces/{slug}/index.html
+            byte[]? remote = await _imageFetcher($"/fs/raw/workspace/ts-spaces/{slug}/index.html", ct).ConfigureAwait(false);
+            if (remote is { Length: > 0 and <= MaxAppHtmlBytes })
+            {
+                html = Encoding.UTF8.GetString(remote);
+                SaveAppFile(slug, html);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(html))
         {
             return new Dictionary<string, object?>
             {
@@ -337,7 +353,6 @@ internal sealed class MuseDeviceTools
             };
         }
 
-        string html = File.ReadAllText(path, Encoding.UTF8);
         string title = ReadString(paramsEl, "title") ?? slug.Replace('-', ' ');
         WebAppRequested?.Invoke(new MuseWebAppRequest(title, html));
         return Ok(new Dictionary<string, object?>

@@ -242,8 +242,10 @@ internal sealed class MuseWebAppOverlay : Panel
         core.WebResourceRequested += (_, e) =>
         {
             string uri = e.Request.Uri ?? "";
-            if (uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            if ((uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
                 || uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                && !uri.StartsWith("https://fonts.googleapis.com/", StringComparison.OrdinalIgnoreCase)
+                && !uri.StartsWith("https://fonts.gstatic.com/", StringComparison.OrdinalIgnoreCase))
             {
                 e.Response = _env.CreateWebResourceResponse(null, 403, "Blocked", "");
             }

@@ -790,6 +790,54 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     }
                 }, _cts.Token);
             }
+            return;
+        }
+
+        // Espace / mini-app Web natif Muse (ex. kind="space_build_completed", data.slug="horloge-tablette")
+        string? slug = null;
+        string? title = TryGetString(payload, "display_text");
+        if (payload.TryGetProperty("data", out JsonElement spaceData) && spaceData.ValueKind == JsonValueKind.Object)
+        {
+            slug = TryGetString(spaceData, "slug") ?? TryGetString(spaceData, "space_slug");
+            if (string.IsNullOrWhiteSpace(slug) && TryGetString(spaceData, "space_path") is { } sp)
+            {
+                slug = sp.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault();
+            }
+            title = TryGetString(spaceData, "display_name") ?? TryGetString(spaceData, "name") ?? title;
+        }
+
+        if (!string.IsNullOrWhiteSpace(slug)
+            && ((kind is not null && kind.Contains("space", StringComparison.OrdinalIgnoreCase))
+                || (payload.TryGetProperty("data", out JsonElement sd2) && sd2.ValueKind == JsonValueKind.Object && sd2.TryGetProperty("space_path", out _))))
+        {
+            string capturedSlug = MuseDeviceTools.SanitizeAppSlug(slug);
+            string capturedTitle = string.IsNullOrWhiteSpace(title) ? capturedSlug : title.Trim();
+            string fsPath = $"/fs/raw/workspace/ts-spaces/{capturedSlug}/index.html";
+            Log($"delta.presentation space detected: slug={capturedSlug} title={capturedTitle} -> {fsPath}");
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    byte[]? htmlBytes = await FetchImageFromUrlOrNoiseAsync(fsPath, _cts.Token).ConfigureAwait(false);
+                    if (htmlBytes is not { Length: > 0 })
+                    {
+                        Log($"delta.presentation space fetch failed: {fsPath}");
+                        return;
+                    }
+                    string html = Encoding.UTF8.GetString(htmlBytes);
+                    using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(new
+                    {
+                        html,
+                        title = capturedTitle,
+                        save_as = capturedSlug,
+                    }));
+                    await _tools.TryExecuteAsync("ui.show_html", doc.RootElement, _cts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Log($"delta.presentation space error: {ex.Message}");
+                }
+            }, _cts.Token);
         }
     }
 
