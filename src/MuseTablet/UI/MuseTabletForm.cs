@@ -554,6 +554,7 @@ internal sealed class MuseTabletForm : Form
                         && !_recording
                         && !_agentBusy
                         && !_webAppOverlay.IsVideoPlaying
+                        && !LooksLikeFarewell(reply.Text)
                         && _ttsQueue.Reader.Count == 0
                         && !ct.IsCancellationRequested;
 
@@ -721,6 +722,26 @@ internal sealed class MuseTabletForm : Form
         return lower.Contains("can't chat in ")
             || lower.Contains("cannot chat in ")
             || (lower.Contains("sorry") && lower.Contains("english, french"));
+    }
+
+    internal static bool LooksLikeFarewell(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        string s = text.Trim().ToLowerInvariant();
+        if (LooksLikeQuestion(s)) return false;
+        return s.Contains("bye")
+            || s.Contains("au revoir")
+            || s.Contains("à tout à l'heure")
+            || s.Contains("a tout a l'heure")
+            || s.Contains("à bientôt")
+            || s.Contains("a bientot")
+            || s.Contains("à plus")
+            || s.Contains("a plus")
+            || s.Contains("bonne nuit")
+            || s.Contains("bonne journée")
+            || s.Contains("bonne soirée")
+            || s.Contains("ciao")
+            || s.Contains("tchao");
     }
 
     internal static bool LooksLikeQuestion(string? text)
