@@ -1098,6 +1098,49 @@ public sealed class MuseProtocolAndClientTests
         }
     }
 
+    [Fact]
+    public async Task MuseDeviceTools_SoundPlay_EmbedsFiveRealProutWavs_And_PlaysRandomlyWithoutBackToBackRepeat()
+    {
+        string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r5", "gadget-test", "Patate"));
+        Assert.Contains("\"sound.play\"", regJson);
+        Assert.Contains("sound.play", MuseCredentialStore.DefaultGuideMarkdown);
+
+        // Verify all 5 real prout-*.wav samples are embedded inside MuseTablet
+        Assert.Equal(5, MuseDeviceTools.EmbeddedProutCount);
+
+        var tools = new MuseDeviceTools(rng: new Random(123));
+        var played = new List<MuseSoundEffectRequest>();
+        var emotions = new List<string>();
+        tools.SoundRequested += req => played.Add(req);
+        tools.EmotionSuggested += emo => emotions.Add(emo);
+
+        // Trigger "prout" and aliases ("proute", "fart") — never repeats the exact same sample back-to-back
+        using JsonDocument p1 = JsonDocument.Parse("""{"sound":"prout"}""");
+        using JsonDocument p2 = JsonDocument.Parse("""{"sound":"fart"}""");
+        using JsonDocument p3 = JsonDocument.Parse("""{}""");
+        using JsonDocument p4 = JsonDocument.Parse("""{"sound":"giggle"}""");
+
+        var r1 = await tools.TryExecuteAsync("sound.play", p1.RootElement, CancellationToken.None);
+        var r2 = await tools.TryExecuteAsync("sound.play", p2.RootElement, CancellationToken.None);
+        var r3 = await tools.TryExecuteAsync("sound.play", p3.RootElement, CancellationToken.None);
+        var r4 = await tools.TryExecuteAsync("sound.play", p4.RootElement, CancellationToken.None);
+
+        Assert.Equal(true, r1!["ok"]);
+        Assert.Equal(true, r2!["ok"]);
+        Assert.Equal(true, r3!["ok"]);
+        Assert.Equal(true, r4!["ok"]);
+        Assert.Equal(4, played.Count);
+        Assert.All(played.Take(3), x =>
+        {
+            Assert.Equal("prout", x.SoundName);
+            Assert.True(x.Pcm24k.Length > 4000);
+        });
+        Assert.False(played[0].Pcm24k.AsSpan().SequenceEqual(played[1].Pcm24k));
+        Assert.False(played[1].Pcm24k.AsSpan().SequenceEqual(played[2].Pcm24k));
+        Assert.Equal("giggle", played[3].SoundName);
+        Assert.Contains("laugh", emotions);
+    }
+
     private sealed class StubLocationService(TabletApp.AI.DeviceLocation loc) : TabletApp.AI.IDeviceLocationService
     {
         public Task<TabletApp.AI.DeviceLocation?> GetLocationAsync(CancellationToken ct) => Task.FromResult<TabletApp.AI.DeviceLocation?>(loc);

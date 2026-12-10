@@ -345,6 +345,25 @@ internal sealed class MuseTabletForm : Form
             _ = _webAppOverlay.ShowVideoAsync(req.VideoBytes, req.MimeType, req.Title, req.AutoCloseOnEnd);
         });
 
+        link.DeviceTools.SoundRequested += req => Ui(() =>
+        {
+            if (_faceDown || req.Pcm24k.Length == 0) return;
+            _renderer.WakeUp(_clock.Elapsed);
+            _wakeListener?.Pause();
+            _speaker.WritePcm24k(req.Pcm24k);
+            int ms = Math.Clamp((int)(req.Pcm24k.Length / (MuseVoiceCall.SampleRate * 2.0) * 1000.0) + 250, 400, 5000);
+            AppendLog($"SoundEffect played: name={req.SoundName} bytes={req.Pcm24k.Length} ({ms}ms)");
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(ms, _appCts.Token).ConfigureAwait(false);
+                    Ui(ResumeWakeWordIfIdle);
+                }
+                catch { }
+            });
+        });
+
         link.TranscriptUpdated += (_, text, _) => Ui(() =>
         {
             if (!_faceDown)

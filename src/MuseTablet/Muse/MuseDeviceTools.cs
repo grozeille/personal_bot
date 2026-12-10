@@ -1,8 +1,10 @@
 using System.Globalization;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MuseTablet.UI;
+using NAudio.Wave;
 using TabletApp.AI;
 using TabletApp.UI;
 using TabletApp.Uno;
@@ -11,6 +13,7 @@ namespace MuseTablet.Muse;
 
 internal sealed record MuseImageDisplayRequest(byte[] ImageBytes, string? Caption, double DurationSeconds);
 internal sealed record MuseVideoDisplayRequest(byte[] VideoBytes, string MimeType, string? Title, bool AutoCloseOnEnd);
+internal sealed record MuseSoundEffectRequest(string SoundName, byte[] Pcm24k);
 
 /// <summary>
 /// Exécuteur des outils locaux exposés par MuseTablet à Meta Muse (via link.register / commands_v2) :
@@ -34,12 +37,16 @@ internal sealed class MuseDeviceTools
     private readonly Func<string, CancellationToken, Task<byte[]?>> _imageFetcher;
     private readonly object _unoLock = new();
 
+    private static readonly Lazy<IReadOnlyList<byte[]>> EmbeddedProutSamples = new(LoadEmbeddedProutSamples);
+    private int _lastProutIndex = -1;
+
     public event Action<UnoTableState?>? UnoTableChanged;
     public event Action<string>? EmotionSuggested;
     public event Action<MuseWebAppRequest>? WebAppRequested;
     public event Action? WebAppCloseRequested;
     public event Action<MuseImageDisplayRequest>? ImageRequested;
     public event Action<MuseVideoDisplayRequest>? VideoRequested;
+    public event Action<MuseSoundEffectRequest>? SoundRequested;
 
     public MuseDeviceTools(
         IDeviceLocationService? location = null,
@@ -176,9 +183,121 @@ internal sealed class MuseDeviceTools
             case "ui.show_video":
                 return await HandleUiShowVideoAsync(paramsEl, ct).ConfigureAwait(false);
 
+            case "sound.play":
+                return HandleSoundPlay(paramsEl);
+
             default:
                 return null;
         }
+    }
+
+    internal static int EmbeddedProutCount => EmbeddedProutSamples.Value.Count;
+
+    private static IReadOnlyList<byte[]> LoadEmbeddedProutSamples()
+    {
+        var list = new List<byte[]>();
+        Assembly asm = typeof(MuseDeviceTools).Assembly;
+        foreach (string resName in asm.GetManifestResourceNames()
+            .Where(n => n.StartsWith("MuseTablet.Sounds.prout-", StringComparison.OrdinalIgnoreCase)
+                && n.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(n => n, StringComparer.Ordinal))
+        {
+            try
+            {
+                using Stream? stream = asm.GetManifestResourceStream(resName);
+                if (stream is null) continue;
+                using var reader = new WaveFileReader(stream);
+                if (reader.WaveFormat.Encoding != WaveFormatEncoding.Pcm
+                    || reader.WaveFormat.BitsPerSample != 16
+                    || reader.WaveFormat.Channels != 1
+                    || reader.WaveFormat.SampleRate != MuseVoiceCall.SampleRate)
+                {
+                    continue;
+                }
+                byte[] pcm = new byte[reader.Length];
+                int read = reader.Read(pcm, 0, pcm.Length);
+                if (read > 1000)
+                {
+                    list.Add(pcm[..read]);
+                }
+            }
+            catch
+            {
+            }
+        }
+        return list;
+    }
+
+    private Dictionary<string, object?> HandleSoundPlay(JsonElement paramsEl)
+    {
+        string raw = (ReadString(paramsEl, "sound") ?? ReadString(paramsEl, "name") ?? "prout").Trim().ToLowerInvariant();
+        string normalized = raw switch
+        {
+            "" or "prout" or "proute" or "fart" or "pet" or "pêt" or "pét" or "bruit de prout" => "prout",
+            "rire" or "rigole" => "giggle",
+            "oups" => "oops",
+            "curieux" => "curious",
+            "triste" => "sad",
+            "ronfle" or "ronflement" => "snore",
+            _ => raw,
+        };
+
+        byte[]? pcm = null;
+        if (normalized == "prout")
+        {
+            IReadOnlyList<byte[]> samples = EmbeddedProutSamples.Value;
+            if (samples.Count > 0)
+            {
+                int idx;
+                lock (_unoLock)
+                {
+                    idx = samples.Count == 1 ? 0 : _rng.Next(samples.Count);
+                    if (samples.Count > 1 && idx == _lastProutIndex)
+                    {
+                        idx = (idx + 1 + _rng.Next(samples.Count - 1)) % samples.Count;
+                    }
+                    _lastProutIndex = idx;
+                }
+                pcm = (byte[])samples[idx].Clone();
+            }
+            else
+            {
+                pcm = RobotSounds.Render("prout");
+            }
+        }
+        else
+        {
+            pcm = RobotSounds.Render(normalized);
+        }
+
+        if (pcm is not { Length: > 0 })
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = $"unknown sound '{raw}'. Supported: prout, giggle, wow, oops, curious, sad, snore.",
+            };
+        }
+
+        SoundRequested?.Invoke(new MuseSoundEffectRequest(normalized, pcm));
+        if (normalized == "prout")
+        {
+            EmotionSuggested?.Invoke("laugh");
+        }
+        else if (normalized == "giggle")
+        {
+            EmotionSuggested?.Invoke("laugh");
+        }
+
+        double durationMs = Math.Round(pcm.Length / (MuseVoiceCall.SampleRate * 2.0) * 1000.0);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = normalized == "prout"
+                ? "Un vrai gros bruit de prout aléatoire vient d'être joué sur le haut-parleur de la tablette !"
+                : $"Effet sonore « {normalized} » joué sur le haut-parleur de la tablette.",
+            ["sound"] = normalized,
+            ["duration_ms"] = durationMs,
+        });
     }
 
     private static readonly HttpClient ImageHttp = new() { Timeout = TimeSpan.FromSeconds(45) };

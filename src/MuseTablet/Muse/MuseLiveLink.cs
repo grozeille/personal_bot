@@ -1162,6 +1162,16 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         },
                         ["timeout_ms"] = 45000,
                     },
+                    ["sound.play"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Play a real sound effect directly on the tablet speaker! ALWAYS call sound.play(sound='prout') to play a real random fart WAV whenever asked to fart / faire un prout (NEVER imitate a fart with your voice!). Also supports: giggle, wow, oops, curious, sad, snore.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["sound"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Sound name: 'prout' (default, plays a real random fart WAV), 'giggle', 'wow', 'oops', 'curious', 'sad', 'snore'." },
+                        },
+                        ["timeout_ms"] = 5000,
+                    },
                 },
             },
         };

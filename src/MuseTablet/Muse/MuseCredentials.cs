@@ -82,6 +82,7 @@ internal sealed class MuseCredentialStore
         - **Heure / date** : appelle `device.time`.
         - **Position / météo / habillement** : appelle `device.location` (ville/région uniquement) et `device.weather(city?, day?)` (Open-Meteo + guide d'habillement matin/demain).
         - **Visage EVE** : appelle `face.set_expression(emotion)` (`neutral`, `happy`, `laugh`, `love`, `wink`, `thinking`, `shocked`, `mean`, `dizzy`, `tired`, `sleep`, `dead`, `busy`), sauf pendant un tour normal de Uno.
+        - **Vrais bruitages & prouts** : si on te demande un prout (ou un bruitage rigolo), appelle AUSSITÔT `sound.play(sound="prout")` pour jouer un vrai WAV de prout aléatoire sur le haut-parleur — **n'essaie JAMAIS d'imiter un prout avec ta voix** ! (Autres sons : `giggle`, `wow`, `oops`, `curious`, `sad`, `snore`.)
 
         ## Jeu de Uno Express (`uno.*` — cartes affichées à l'écran)
         Tout le moteur (main secrète de 8 cartes, coups, combos, +1/+2, pioche, affichage des cartes) est géré par ces outils — **n'invente JAMAIS une carte à l'oral** :
