@@ -41,10 +41,11 @@ internal static class MuseAudioRecovery
                 return false;
             }
 
-            // Attendre la fin du cycle Intel SST + Audiosrv (typiquement 4..6 s, plafond 10 s)
+            // Attendre la fin réelle du cycle Intel SST + Audiosrv (peut prendre 10..25 s en sortie de veille prolongée)
+            // NE JAMAIS ouvrir waveIn/waveOut pendant que Disable-PnpDevice/Restart-Service tourne encore !
             var sw = Stopwatch.StartNew();
-            Thread.Sleep(1500);
-            while (sw.ElapsedMilliseconds < 10000)
+            Thread.Sleep(2000);
+            while (sw.ElapsedMilliseconds < 35000)
             {
                 using var q = Process.Start(new ProcessStartInfo
                 {
@@ -56,16 +57,23 @@ internal static class MuseAudioRecovery
                     RedirectStandardError = true,
                 });
                 string output = q?.StandardOutput.ReadToEnd() ?? "";
-                q?.WaitForExit(2000);
+                q?.WaitForExit(3000);
                 if (!output.Contains("Running", StringComparison.OrdinalIgnoreCase)
                     && !output.Contains("En cours", StringComparison.OrdinalIgnoreCase))
                 {
                     break;
                 }
+                Thread.Sleep(500);
+            }
+
+            // Attendre que audiodg ait réénuméré au moins 1 périphérique d'entrée WinMM (max 8 s)
+            var enumSw = Stopwatch.StartNew();
+            while (enumSw.ElapsedMilliseconds < 8000 && WaveInEvent.DeviceCount <= 0)
+            {
                 Thread.Sleep(400);
             }
-            Thread.Sleep(400);
-            log?.Invoke($"AudioRecovery: completed in {sw.ElapsedMilliseconds} ms.");
+            Thread.Sleep(800);
+            log?.Invoke($"AudioRecovery: completed in {sw.ElapsedMilliseconds} ms (waveInDevs={WaveInEvent.DeviceCount}).");
             return true;
         }
         catch (Exception ex)
