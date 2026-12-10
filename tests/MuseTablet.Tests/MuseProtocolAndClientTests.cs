@@ -1232,6 +1232,51 @@ public sealed class MuseProtocolAndClientTests
         }
     }
 
+    [Fact]
+    public void AudioNormalization_SoftGain_And_UnsupportedLanguageFilter_WorkCorrectly()
+    {
+        // Unsupported language filter catches Meta's Icelandic guardrail, leaves French untouched
+        Assert.True(MuseTablet.UI.MuseTabletForm.IsUnsupportedLanguageReply(
+            "Sorry, I can't chat in Icelandic yet, but I can help in English, French, or several others."));
+        Assert.True(MuseTablet.UI.MuseTabletForm.IsUnsupportedLanguageReply(
+            "Sorry, I can't chat in Icelandic yet, but I can help in English or French if you'd like."));
+        Assert.False(MuseTablet.UI.MuseTabletForm.IsUnsupportedLanguageReply("Coucou ! On joue au Uno ?"));
+
+        // Quiet 440 Hz tone (amplitude 2500) gets normalized cleanly up near 20000 peak
+        byte[] quietTone = CreateTonePcm16(4000, amplitude: 2500);
+        byte[] normalized = MuseVoiceNoteClient.NormalizeVoicePcm16(quietTone, OpenWakeWordEngine.SampleRate);
+        Assert.Equal(quietTone.Length, normalized.Length);
+        short maxNorm = 0;
+        for (int i = 0; i < normalized.Length; i += 2)
+        {
+            short s = (short)(normalized[i] | (normalized[i + 1] << 8));
+            if (Math.Abs(s) > maxNorm) maxNorm = Math.Abs(s);
+        }
+        Assert.InRange(maxNorm, (short)12000, (short)22000);
+
+        // Near-silence (amplitude 20) must NOT be amplified into noise
+        byte[] quietNoise = CreateTonePcm16(1600, amplitude: 20);
+        byte[] normNoise = MuseVoiceNoteClient.NormalizeVoicePcm16(quietNoise, OpenWakeWordEngine.SampleRate);
+        short maxNoise = 0;
+        for (int i = 0; i < normNoise.Length; i += 2)
+        {
+            short s = (short)(normNoise[i] | (normNoise[i + 1] << 8));
+            if (Math.Abs(s) > maxNoise) maxNoise = Math.Abs(s);
+        }
+        Assert.True(maxNoise < 100);
+
+        // Wake word soft gain amplifies quiet mic without overflow
+        byte[] wakeChunk = CreateTonePcm16(1280, amplitude: 3000);
+        MuseWakeWordListener.ApplySoftGainInPlace(wakeChunk, 2.4f);
+        short maxWake = 0;
+        for (int i = 0; i < wakeChunk.Length; i += 2)
+        {
+            short s = (short)(wakeChunk[i] | (wakeChunk[i + 1] << 8));
+            if (Math.Abs(s) > maxWake) maxWake = Math.Abs(s);
+        }
+        Assert.InRange(maxWake, (short)6000, (short)10000);
+    }
+
     private sealed class StubLocationService(TabletApp.AI.DeviceLocation loc) : TabletApp.AI.IDeviceLocationService
     {
         public Task<TabletApp.AI.DeviceLocation?> GetLocationAsync(CancellationToken ct) => Task.FromResult<TabletApp.AI.DeviceLocation?>(loc);

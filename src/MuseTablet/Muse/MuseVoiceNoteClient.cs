@@ -60,6 +60,47 @@ internal sealed class MuseVoiceNoteClient
         return wav;
     }
 
+    /// <summary>
+    /// Nettoie et normalise la voix captée sur le micro tablette avant envoi à Whisper/Muse :
+    /// filtre passe-haut 100 Hz (supprime les bruits sourds de table) + normalisation douce (max 6x, crête ~-4 dB).
+    /// </summary>
+    internal static byte[] NormalizeVoicePcm16(byte[] pcm16, int sampleRate = OpenWakeWordEngine.SampleRate)
+    {
+        int n = pcm16.Length / 2;
+        if (n == 0) return Array.Empty<byte>();
+
+        // Filtre passe-haut 1er ordre (~100 Hz)
+        float rc = 1.0f / (2.0f * MathF.PI * 100.0f);
+        float dt = 1.0f / sampleRate;
+        float alpha = rc / (rc + dt);
+
+        var filtered = new float[n];
+        float prevIn = 0f, prevOut = 0f;
+        float peak = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            short s = (short)(pcm16[i * 2] | (pcm16[i * 2 + 1] << 8));
+            float x = s;
+            float y = alpha * (prevOut + x - prevIn);
+            prevIn = x;
+            prevOut = y;
+            filtered[i] = y;
+            float ay = MathF.Abs(y);
+            if (ay > peak) peak = ay;
+        }
+
+        // Ne jamais amplifier le silence pur (seuil de crête minimal 400)
+        float gain = peak > 400f ? Math.Clamp(20000f / peak, 1.0f, 6.0f) : 1.0f;
+        byte[] output = new byte[n * 2];
+        for (int i = 0; i < n; i++)
+        {
+            int val = Math.Clamp((int)MathF.Round(filtered[i] * gain), -32768, 32767);
+            output[i * 2] = (byte)(val & 0xFF);
+            output[i * 2 + 1] = (byte)((val >> 8) & 0xFF);
+        }
+        return output;
+    }
+
     public async Task<MuseVoiceNoteReply> SendVoiceAndPlayReplyAsync(
         IMuseNoiseSession session,
         string deviceId,

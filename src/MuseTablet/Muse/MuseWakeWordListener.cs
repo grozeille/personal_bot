@@ -4,12 +4,19 @@ using NAudio.Wave;
 namespace MuseTablet.Muse;
 
 /// <summary>
-/// Écoute mains libres always-on "Hey Patate" (openWakeWord ONNX 16 kHz, ~3 % CPU sur Atom Z3745D).
-/// - Stoppe proprement le micro 16 kHz pendant l'enregistrement 24 kHz, la lecture TTS ou le mode face contre table.
-/// - Anti-rebond 3 s pour éviter tout double déclenchement.
+/// Capture micro unique et continue à 16 kHz mono (Intel SST friendly : zéro fermeture/réouverture
+/// ni changement de fréquence d'échantillonnage entre le wake word "Hey Patate" et l'enregistrement vocal).
+/// Modes logiciels instantanés :
+/// - WakeWord : applique un léger gain adaptatif (micro Dell calme) puis nourrit openWakeWord ONNX
+/// - Recording : transmet directement les trames PCM16 16 kHz au callback d'enregistrement
+/// - Muted : ignore les trames en logiciel (pendant TTS, vidéo ou face contre table) sans fermer WinMM.
 /// </summary>
 internal sealed class MuseWakeWordListener : IDisposable
 {
+    private const int ModeWakeWord = 0;
+    private const int ModeRecording = 1;
+    private const int ModeMuted = 2;
+    private const float WakeInputGain = 2.4f;
     private static readonly TimeSpan Cooldown = TimeSpan.FromSeconds(3);
 
     private readonly OpenWakeWordEngine _engine;
@@ -26,12 +33,16 @@ internal sealed class MuseWakeWordListener : IDisposable
     private WaveInEvent? _waveIn;
     private Task? _worker;
     private DateTime _lastTriggerUtc = DateTime.MinValue;
-    private volatile bool _paused;
+    private DateTime _lastNearMissLogUtc = DateTime.MinValue;
+    private long _lastFrameTicks;
+    private Action<byte[]>? _recordingCallback;
+    private volatile int _mode = ModeMuted;
     private int _retryLoopActive;
     private bool _disposed;
 
     public string ModelName => _engine.ModelName;
-    public bool IsListening => !_paused && _waveIn is not null;
+    public bool IsMicOpen => _waveIn is not null;
+    public bool IsListening => _mode == ModeWakeWord && _waveIn is not null;
 
     public event Action<float>? WakeDetected;
     public event Action<string>? LogMessage;
@@ -51,9 +62,85 @@ internal sealed class MuseWakeWordListener : IDisposable
         Resume();
     }
 
+    /// <summary>Coupe l'écoute wake word en logiciel sans fermer le périphérique WinMM (zéro AlreadyAllocated).</summary>
+    public void Pause()
+    {
+        if (_mode == ModeWakeWord)
+        {
+            _mode = ModeMuted;
+        }
+    }
+
+    /// <summary>Ferme réellement le périphérique WinMM (uniquement avant AudioRecovery ou fermeture app).</summary>
+    public void HardStop()
+    {
+        _mode = ModeMuted;
+        _recordingCallback = null;
+        lock (_micLock)
+        {
+            StopMicLocked();
+        }
+    }
+
+    /// <summary>Bascule instantanément le flux 16 kHz continu vers l'enregistrement de note vocale.</summary>
+    public bool BeginRecording(Action<byte[]> onFrame)
+    {
+        if (_disposed) return false;
+        _recordingCallback = onFrame;
+        _mode = ModeRecording;
+        if (_waveIn is not null) return true;
+        return EnsureMicOpen();
+    }
+
+    /// <summary>Termine la capture vocale et repasse en mode silencieux (sans fermer WinMM).</summary>
+    public void EndRecording()
+    {
+        _recordingCallback = null;
+        if (_mode == ModeRecording)
+        {
+            _mode = ModeMuted;
+        }
+    }
+
+    public bool HasRecentFrames(double maxAgeSeconds = 1.5)
+    {
+        long ticks = Interlocked.Read(ref _lastFrameTicks);
+        return ticks > 0 && (DateTime.UtcNow - new DateTime(ticks, DateTimeKind.Utc)).TotalSeconds <= maxAgeSeconds;
+    }
+
+    public void Resume()
+    {
+        if (_disposed) return;
+        _recordingCallback = null;
+        _engine.Reset();
+        _mode = ModeWakeWord;
+        if (_waveIn is not null) return;
+        if (!EnsureMicOpen())
+        {
+            ScheduleRetryLoop();
+        }
+    }
+
+    private bool EnsureMicOpen()
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (_disposed) return false;
+            if (TryOpenMicOnce(logOnError: attempt == 2))
+            {
+                return true;
+            }
+            if (attempt < 2)
+            {
+                Thread.Sleep(200);
+            }
+        }
+        return false;
+    }
+
     private void ScheduleRetryLoop()
     {
-        if (_paused || _disposed || Interlocked.CompareExchange(ref _retryLoopActive, 1, 0) != 0) return;
+        if (_mode == ModeMuted || _disposed || Interlocked.CompareExchange(ref _retryLoopActive, 1, 0) != 0) return;
         _ = Task.Run(async () =>
         {
             try
@@ -61,10 +148,11 @@ internal sealed class MuseWakeWordListener : IDisposable
                 for (int i = 0; i < 15 && !_cts.IsCancellationRequested && !_disposed; i++)
                 {
                     await Task.Delay(2000, _cts.Token).ConfigureAwait(false);
-                    if (_paused || _disposed || _waveIn is not null) return;
+                    if (_disposed || _waveIn is not null) return;
+                    if (_mode == ModeMuted) continue;
                     if (TryOpenMicOnce(logOnError: i == 14))
                     {
-                        LogMessage?.Invoke($"WakeWord mic recovered on retry #{i + 1} (listening=True).");
+                        LogMessage?.Invoke($"WakeWord mic recovered on retry #{i + 1} (listening={IsListening}).");
                         return;
                     }
                 }
@@ -84,7 +172,7 @@ internal sealed class MuseWakeWordListener : IDisposable
         lock (_micLock)
         {
             if (_waveIn is not null) return true;
-            if (_paused || _disposed) return false;
+            if (_disposed) return false;
             try
             {
                 var mic = new WaveInEvent
@@ -95,13 +183,25 @@ internal sealed class MuseWakeWordListener : IDisposable
                 };
                 mic.DataAvailable += (_, e) =>
                 {
-                    if (_paused || e.BytesRecorded <= 0) return;
+                    if (e.BytesRecorded <= 0) return;
+                    Interlocked.Exchange(ref _lastFrameTicks, DateTime.UtcNow.Ticks);
+                    int mode = _mode;
+                    if (mode == ModeMuted) return;
+
                     byte[] copy = new byte[e.BytesRecorded];
                     Buffer.BlockCopy(e.Buffer, 0, copy, 0, e.BytesRecorded);
-                    _chunks.Writer.TryWrite(copy);
+                    if (mode == ModeRecording)
+                    {
+                        _recordingCallback?.Invoke(copy);
+                    }
+                    else if (mode == ModeWakeWord)
+                    {
+                        _chunks.Writer.TryWrite(copy);
+                    }
                 };
                 mic.RecordingStopped += (_, _) => _stoppedEvent.Set();
                 _stoppedEvent.Reset();
+                Interlocked.Exchange(ref _lastFrameTicks, DateTime.UtcNow.Ticks);
                 _waveIn = mic;
                 mic.StartRecording();
                 return true;
@@ -116,34 +216,6 @@ internal sealed class MuseWakeWordListener : IDisposable
                 return false;
             }
         }
-    }
-
-    public void Pause()
-    {
-        _paused = true;
-        lock (_micLock)
-        {
-            StopMicLocked();
-        }
-    }
-
-    public void Resume()
-    {
-        if (_disposed) return;
-        _paused = false;
-        for (int attempt = 0; attempt < 3; attempt++)
-        {
-            if (_paused || _disposed) return;
-            if (TryOpenMicOnce(logOnError: attempt == 2))
-            {
-                return;
-            }
-            if (attempt < 2)
-            {
-                Thread.Sleep(200);
-            }
-        }
-        ScheduleRetryLoop();
     }
 
     private void StopMicLocked()
@@ -165,16 +237,25 @@ internal sealed class MuseWakeWordListener : IDisposable
         {
             await foreach (byte[] chunk in _chunks.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                if (_paused) continue;
+                if (_mode != ModeWakeWord) continue;
+                ApplySoftGainInPlace(chunk, WakeInputGain);
                 var (detected, score) = _engine.FeedPcm16Bytes(chunk);
-                if (!detected) continue;
+                if (!detected)
+                {
+                    if (score >= 0.22f && (DateTime.UtcNow - _lastNearMissLogUtc).TotalSeconds >= 2.0)
+                    {
+                        _lastNearMissLogUtc = DateTime.UtcNow;
+                        LogMessage?.Invoke($"WakeWord near-miss score={score:F3}");
+                    }
+                    continue;
+                }
 
                 DateTime now = DateTime.UtcNow;
                 if (now - _lastTriggerUtc < Cooldown) continue;
                 _lastTriggerUtc = now;
 
-                // Pause immédiate du micro 16 kHz avant de notifier l'UI (qui va ouvrir le micro 24 kHz)
-                Pause();
+                // Coupe immédiatement le wake word en logiciel avant de notifier l'UI
+                _mode = ModeMuted;
                 _engine.Reset();
                 WakeDetected?.Invoke(score);
             }
@@ -182,8 +263,28 @@ internal sealed class MuseWakeWordListener : IDisposable
         catch (OperationCanceledException)
         {
         }
-        catch
+        catch (Exception ex)
         {
+            LogMessage?.Invoke($"WakeWord worker error: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>Amplification douce avec limiteur tanh pour compenser le gain faible du micro Dell.</summary>
+    internal static void ApplySoftGainInPlace(byte[] pcm16, float gain)
+    {
+        if (gain <= 1.01f) return;
+        int samples = pcm16.Length / 2;
+        for (int i = 0; i < samples; i++)
+        {
+            short raw = (short)(pcm16[i * 2] | (pcm16[i * 2 + 1] << 8));
+            float scaled = (raw / 32768f) * gain;
+            if (scaled > 0.85f || scaled < -0.85f)
+            {
+                scaled = MathF.Tanh(scaled);
+            }
+            int clamped = Math.Clamp((int)MathF.Round(scaled * 32767f), -32768, 32767);
+            pcm16[i * 2] = (byte)(clamped & 0xFF);
+            pcm16[i * 2 + 1] = (byte)((clamped >> 8) & 0xFF);
         }
     }
 
@@ -209,7 +310,8 @@ internal sealed class MuseWakeWordListener : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _paused = true;
+        _mode = ModeMuted;
+        _recordingCallback = null;
         try { _cts.Cancel(); } catch { }
         lock (_micLock) { StopMicLocked(); }
         _chunks.Writer.TryComplete();

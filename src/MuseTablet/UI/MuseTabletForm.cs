@@ -49,10 +49,12 @@ internal sealed class MuseTabletForm : Form
     private double _prevSec;
     private volatile bool _recording;
     private volatile bool _isFollowUpListening;
+    private volatile bool _lastSentWasFollowUp;
     private volatile bool _heardSpeechInRecording;
     private volatile bool _speaking;
     private volatile bool _agentBusy;
     private volatile bool _faceDown;
+    private int _reinitInProgress;
     private CancellationTokenSource? _recordCts;
     private CancellationTokenSource? _playbackCts;
     private TaskCompletionSource? _finishRecordingTcs;
@@ -70,7 +72,7 @@ internal sealed class MuseTabletForm : Form
         float pitchFactor = MuseVoiceNoteClient.DefaultPitchFactor,
         float robotMix = MuseVoiceNoteClient.DefaultRobotMix,
         bool wakeWordEnabled = true,
-        float wakeThreshold = 0.60f,
+        float wakeThreshold = 0.42f,
         string displayName = "Patate")
     {
         _store = store;
@@ -204,7 +206,7 @@ internal sealed class MuseTabletForm : Form
         if (!_wakeWordEnabled || _wakeListener is not null) return;
         try
         {
-            var engine = OpenWakeWordEngine.CreateDefault(_store.StateDirectory, threshold: _wakeThreshold, patience: 2);
+            var engine = OpenWakeWordEngine.CreateDefault(_store.StateDirectory, threshold: _wakeThreshold, patience: 1);
             var listener = new MuseWakeWordListener(engine);
             listener.LogMessage += AppendLog;
             listener.WakeDetected += score => Ui(() =>
@@ -367,6 +369,7 @@ internal sealed class MuseTabletForm : Form
 
         link.TranscriptUpdated += (_, text, _) => Ui(() =>
         {
+            if (IsUnsupportedLanguageReply(text)) return;
             if (!_faceDown)
             {
                 _renderer.WakeUp(_clock.Elapsed);
@@ -428,6 +431,43 @@ internal sealed class MuseTabletForm : Form
                     }
                 }
                 if (_recording) continue;
+
+                // Intercepte le message anglais automatique de Meta ("Sorry, I can't chat in Icelandic yet...")
+                // provoqué par du bruit de fond ou une voix d'enfant mal transcrite : jamais de TTS anglais ni de boucle d'écoute !
+                if (IsUnsupportedLanguageReply(reply.Text))
+                {
+                    bool fromFollowUp = _lastSentWasFollowUp;
+                    AppendLog($"Ignored unsupported-language reply (fromFollowUp={fromFollowUp}): {reply.Text}");
+                    if (fromFollowUp)
+                    {
+                        Ui(() =>
+                        {
+                            if (!_recording)
+                            {
+                                _renderer.CaptionText = "";
+                                _renderer.CallState = MuseCallState.Idle;
+                                _renderer.StatusText = "En ligne — dis « Hey Patate » ou appuie";
+                            }
+                        });
+                    }
+                    else
+                    {
+                        if (TabletApp.AI.RobotSounds.Render("oops") is { Length: > 0 } oopsPcm)
+                        {
+                            _speaker.WritePcm24k(oopsPcm);
+                        }
+                        Ui(() =>
+                        {
+                            _renderer.WakeUp(_clock.Elapsed);
+                            _renderer.SetEmotionFromMuse("thinking", _clock.Elapsed, holdSeconds: 4.0);
+                            _renderer.CaptionText = "Je n'ai pas bien entendu…";
+                            _renderer.CallState = MuseCallState.Idle;
+                            _renderer.StatusText = "Je n'ai pas bien entendu — réessaie";
+                        });
+                    }
+                    ResumeWakeWordIfIdle();
+                    continue;
+                }
 
                 Ui(() =>
                 {
@@ -627,6 +667,15 @@ internal sealed class MuseTabletForm : Form
         }
     }
 
+    internal static bool IsUnsupportedLanguageReply(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        string lower = text.Trim().ToLowerInvariant();
+        return lower.Contains("can't chat in ")
+            || lower.Contains("cannot chat in ")
+            || (lower.Contains("sorry") && lower.Contains("english, french"));
+    }
+
     internal static bool LooksLikeQuestion(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
@@ -670,6 +719,9 @@ internal sealed class MuseTabletForm : Form
         object bufLock = new();
         bool heardSpeech = false;
         int speechFrames = 0;
+        int capturedFrames = 0;
+        double noiseFloor = 0.0;
+        int noiseSamples = 0;
         DateTime lastSpeechUtc = DateTime.UtcNow;
         DateTime recordStartUtc = DateTime.UtcNow;
 
@@ -682,71 +734,118 @@ internal sealed class MuseTabletForm : Form
                 : $"Parle à {_renderer.MuseName}… (appuie pour envoyer)";
         });
 
+        int captureSampleRate = _wakeListener is not null ? OpenWakeWordEngine.SampleRate : MuseVoiceCall.SampleRate;
+        int requiredConsecutiveFrames = _wakeListener is not null ? 3 : 5; // ~240 ms de vraie parole (ignore les petits bruits)
+        double minSpeechRms = isFollowUp ? 500.0 : 380.0;
+
+        void OnMicFrame(byte[] pcm)
+        {
+            Interlocked.Increment(ref capturedFrames);
+            double rms = ComputeMicRms(pcm);
+            _renderer.TargetRms = Math.Clamp(rms / 4000.0, 0.0, 1.0);
+
+            if (!heardSpeech && noiseSamples < 4)
+            {
+                noiseFloor = (noiseFloor * noiseSamples + rms) / (noiseSamples + 1);
+                noiseSamples++;
+            }
+
+            double threshold = Math.Max(minSpeechRms, noiseFloor * 2.2);
+            if (rms >= threshold)
+            {
+                speechFrames++;
+                if (speechFrames >= requiredConsecutiveFrames)
+                {
+                    heardSpeech = true;
+                    _heardSpeechInRecording = true;
+                    lastSpeechUtc = DateTime.UtcNow;
+                }
+            }
+            else
+            {
+                speechFrames = 0;
+            }
+
+            lock (bufLock)
+            {
+                if (pcmBuffer.Length + pcm.Length <= MuseVoiceNoteClient.MaxVoiceBytes - 44)
+                {
+                    pcmBuffer.Write(pcm, 0, pcm.Length);
+                }
+            }
+        }
+
         try
         {
-            // Arrête proprement le micro 16 kHz du wake word hors du thread UI avant d'ouvrir le micro 24 kHz
-            if (_wakeListener is not null)
-            {
-                await Task.Run(() => _wakeListener.Pause(), recCts.Token).ConfigureAwait(false);
-            }
             if (delayBeforeMicMs > 0)
             {
                 await Task.Delay(delayBeforeMicMs, recCts.Token).ConfigureAwait(false);
             }
             recordStartUtc = DateTime.UtcNow;
 
-            using var mic = new MuseMic24k();
-            mic.FrameCaptured += pcm =>
-            {
-                double rms = ComputeMicRms(pcm);
-                _renderer.TargetRms = Math.Clamp(rms / 5000.0, 0.0, 1.0);
-                if (rms >= 450.0)
-                {
-                    speechFrames++;
-                    if (speechFrames >= 2)
-                    {
-                        heardSpeech = true;
-                        _heardSpeechInRecording = true;
-                        lastSpeechUtc = DateTime.UtcNow;
-                    }
-                }
-                else
-                {
-                    speechFrames = 0;
-                }
-                lock (bufLock)
-                {
-                    if (pcmBuffer.Length + pcm.Length <= MuseVoiceNoteClient.MaxVoiceBytes - 44)
-                    {
-                        pcmBuffer.Write(pcm, 0, pcm.Length);
-                    }
-                }
-            };
+            MuseWakeWordListener? sharedMic = _wakeListener;
+            MuseMic24k? fallbackMic = null;
+            bool recoveredStall = false;
 
-            try
+            if (sharedMic is not null)
             {
-                mic.Start();
-            }
-            catch (NAudio.MmException mmEx) when (mmEx.Result == NAudio.MmResult.AlreadyAllocated)
-            {
-                AppendLog($"Mic AlreadyAllocated after retries -> auto AudioRecovery: {mmEx.Message}");
-                Ui(() => _renderer.StatusText = "Réinitialisation du micro…");
-                await Task.Run(() =>
+                if (!sharedMic.BeginRecording(OnMicFrame))
                 {
-                    MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
-                    _speaker.Reinitialize();
-                }, recCts.Token).ConfigureAwait(false);
-                recordStartUtc = DateTime.UtcNow;
-                Ui(() => _renderer.StatusText = $"Parle à {_renderer.MuseName}… (appuie pour envoyer)");
-                mic.Start();
+                    AppendLog("Shared 16kHz mic unavailable -> auto AudioRecovery");
+                    Ui(() => _renderer.StatusText = "Réinitialisation du micro…");
+                    await Task.Run(() =>
+                    {
+                        sharedMic.HardStop();
+                        MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
+                        _speaker.Reinitialize();
+                    }, recCts.Token).ConfigureAwait(false);
+                    recordStartUtc = DateTime.UtcNow;
+                    Ui(() => _renderer.StatusText = $"Parle à {_renderer.MuseName}… (appuie pour envoyer)");
+                    if (!sharedMic.BeginRecording(OnMicFrame))
+                    {
+                        throw new IOException("Micro indisponible après réinitialisation.");
+                    }
+                    recoveredStall = true;
+                }
             }
+            else
+            {
+                fallbackMic = new MuseMic24k();
+                fallbackMic.FrameCaptured += OnMicFrame;
+                fallbackMic.Start();
+            }
+
             try
             {
                 while (!recCts.IsCancellationRequested && !finishTcs.Task.IsCompleted)
                 {
                     await Task.Delay(80, recCts.Token).ConfigureAwait(false);
                     DateTime now = DateTime.UtcNow;
-                    if (heardSpeech && (now - lastSpeechUtc).TotalMilliseconds >= 2000)
+
+                    // Watchdog Intel SST : si 0 trame reçue en 1,6 s alors que le micro est censé tourner, reset automatique !
+                    if (sharedMic is not null && !recoveredStall
+                        && Volatile.Read(ref capturedFrames) == 0
+                        && (now - recordStartUtc).TotalMilliseconds >= 1600)
+                    {
+                        recoveredStall = true;
+                        AppendLog("Mic watchdog: 0 frames in 1600ms (Intel SST stalled) -> auto AudioRecovery");
+                        Ui(() => _renderer.StatusText = "Micro figé — réinitialisation…");
+                        await Task.Run(() =>
+                        {
+                            sharedMic.HardStop();
+                            MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
+                            _speaker.Reinitialize();
+                        }, recCts.Token).ConfigureAwait(false);
+                        recordStartUtc = DateTime.UtcNow;
+                        Ui(() => _renderer.StatusText = $"Parle à {_renderer.MuseName}… (appuie pour envoyer)");
+                        if (!sharedMic.BeginRecording(OnMicFrame))
+                        {
+                            throw new IOException("Micro toujours indisponible après reset.");
+                        }
+                        continue;
+                    }
+
+                    if (heardSpeech && (now - lastSpeechUtc).TotalMilliseconds >= 1800)
                     {
                         break;
                     }
@@ -763,7 +862,12 @@ internal sealed class MuseTabletForm : Form
             finally
             {
                 _finishRecordingTcs = null;
-                mic.Stop();
+                sharedMic?.EndRecording();
+                if (fallbackMic is not null)
+                {
+                    fallbackMic.Stop();
+                    fallbackMic.Dispose();
+                }
                 _renderer.TargetRms = 0.0;
             }
 
@@ -772,7 +876,7 @@ internal sealed class MuseTabletForm : Form
             byte[] recordedPcm;
             lock (bufLock) { recordedPcm = pcmBuffer.ToArray(); }
 
-            if (!heardSpeech || recordedPcm.Length < MuseVoiceCall.SampleRate / 4)
+            if (!heardSpeech || recordedPcm.Length < captureSampleRate / 2)
             {
                 Ui(() =>
                 {
@@ -790,7 +894,9 @@ internal sealed class MuseTabletForm : Form
                 _renderer.StatusText = $"{_renderer.MuseName} réfléchit…";
             });
 
-            byte[] wav = MuseVoiceNoteClient.BuildWavPcm16Mono(recordedPcm, MuseVoiceCall.SampleRate);
+            _lastSentWasFollowUp = isFollowUp;
+            byte[] cleanPcm = MuseVoiceNoteClient.NormalizeVoicePcm16(recordedPcm, captureSampleRate);
+            byte[] wav = MuseVoiceNoteClient.BuildWavPcm16Mono(cleanPcm, captureSampleRate);
             await link.SendVoiceNoteAsync(wav, recCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -895,26 +1001,38 @@ internal sealed class MuseTabletForm : Form
 
     private void ReinitAudioAndReconnect()
     {
-        _wakeListener?.Pause();
+        if (Interlocked.CompareExchange(ref _reinitInProgress, 1, 0) != 0)
+        {
+            return;
+        }
+        _recordCts?.Cancel();
         InterruptSpeech();
         _speaker.Stop();
         StartOrRestartLiveLink();
         _ = Task.Run(() =>
         {
-            MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
-            Ui(() =>
+            try
             {
-                if (IsDisposed) return;
-                _speaker.Reinitialize();
-                if (_wakeListener is null)
+                _wakeListener?.HardStop();
+                MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
+                Ui(() =>
                 {
-                    InitWakeWord();
-                }
-                else
-                {
-                    ResumeWakeWordIfIdle();
-                }
-            });
+                    if (IsDisposed) return;
+                    _speaker.Reinitialize();
+                    if (_wakeListener is null)
+                    {
+                        InitWakeWord();
+                    }
+                    else
+                    {
+                        ResumeWakeWordIfIdle();
+                    }
+                });
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _reinitInProgress, 0);
+            }
         });
     }
 
