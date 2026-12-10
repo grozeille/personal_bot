@@ -18,7 +18,7 @@ internal sealed class MuseVoiceNoteClient
 {
     public const int MaxVoiceBytes = 2 * 1024 * 1024;
     public const float DefaultPitchFactor = 1.15f; // ~+2,4 demi-tons en WSOLA temporel (voix Patate plus aiguë et naturelle)
-    public const float DefaultRobotMix = 0.52f;    // Timbre petit robot bien audible mais 100 % intelligible (0 = désactivé, 0.52 = défaut, 0.8 = très robot)
+    public const float DefaultRobotMix = 0.45f;    // Timbre petit robot (ring-mod 85 Hz + résonateur métallique 5,2 ms en parallèle, 0..1)
     private static readonly string[] TerminalStatuses = { "completed", "failed", "errored", "cancelled", "canceled" };
 
     /// <summary>Facteur de transposition de hauteur (1.0 = normal, 1.15 = plus aigu naturel type Patate, plage 0.5..2.0).</summary>
@@ -262,8 +262,9 @@ internal sealed class MuseVoiceNoteClient
     }
 
     /// <summary>
-    /// Ajoute une touche subtile de timbre « petit robot mignon » (résonateur en peigne court 2,8 ms +
-    /// micro-harmonique 5,1 ms mixés en parallèle), 100 % intelligible et sans artefact de phase vocoder.
+    /// Ajoute un timbre « petit robot compagnon » net mais 100 % intelligible :
+    /// mixe en parallèle la voix claire (dry) avec une vraie modulation en anneau 85 Hz
+    /// et un résonateur métallique en peigne court (5,2 ms, Q élevé), sans artefact STFT.
     /// </summary>
     internal static byte[] ApplySubtleRobotTimbrePcm16(byte[] pcm16, int sampleRate, float mix)
     {
@@ -274,18 +275,18 @@ internal sealed class MuseVoiceNoteClient
             return pcm16;
         }
 
-        // Deux micro-cavités résonantes courtes (~3,1 ms et ~5,7 ms) + légère modulation en anneau 55 Hz dans la branche wet
-        int d1 = Math.Max(8, (int)Math.Round(sampleRate * 0.00310));
-        int d2 = Math.Max(12, (int)Math.Round(sampleRate * 0.00570));
-        float[] ring1 = new float[d1];
-        float[] ring2 = new float[d2];
-        int p1 = 0, p2 = 0;
-        const float fb1 = 0.68f;
-        const float fb2 = 0.56f;
-        float dry = 1.0f - wet * 0.45f;
-        float wetGain = wet * 1.15f;
-        double modStep = 2.0 * Math.PI * 55.0 / sampleRate;
-        double modPhase = 0.0;
+        // Résonateur métallique court (~5,2 ms -> fondamentale 192 Hz, Q élevé)
+        int delay = Math.Max(16, (int)Math.Round(sampleRate * 0.00520));
+        float[] combBuf = new float[delay];
+        int pos = 0;
+        const float fb = 0.78f;
+
+        // Vraie modulation en anneau (bandes latérales f ± 85 Hz -> signature robot immédiatement audible)
+        double carrierStep = 2.0 * Math.PI * 85.0 / sampleRate;
+        double carrierPhase = 0.0;
+
+        float dryGain = 1.0f - wet * 0.55f;
+        float wetGain = wet * 1.20f;
 
         byte[] output = new byte[n * 2];
         for (int i = 0; i < n; i++)
@@ -293,20 +294,20 @@ internal sealed class MuseVoiceNoteClient
             short raw = (short)(pcm16[i * 2] | (pcm16[i * 2 + 1] << 8));
             float x = raw * (1.0f / 32768.0f);
 
-            float c1 = x * (1.0f - fb1) + ring1[p1] * fb1;
-            ring1[p1] = c1;
-            if (++p1 >= d1) p1 = 0;
+            float delayed = combBuf[pos];
+            float combState = x + delayed * fb;
+            combBuf[pos] = combState;
+            if (++pos >= delay) pos = 0;
+            float combOut = delayed * 0.36f;
 
-            float c2 = x * (1.0f - fb2) + ring2[p2] * fb2;
-            ring2[p2] = c2;
-            if (++p2 >= d2) p2 = 0;
+            float ringMod = x * (float)Math.Sin(carrierPhase);
+            carrierPhase += carrierStep;
 
-            float shimmer = 0.86f + 0.14f * (float)Math.Sin(modPhase);
-            modPhase += modStep;
-            float res = (0.62f * c1 + 0.38f * c2) * shimmer;
-            float y = Math.Clamp(dry * x + wetGain * res, -1.0f, 1.0f);
+            float robot = 0.58f * ringMod + 0.42f * combOut;
+            // Limiteur doux tanh pour éviter tout écrêtage dur
+            float y = MathF.Tanh(dryGain * x + wetGain * robot);
 
-            short s = (short)Math.Round(y * 32767.0f);
+            short s = (short)Math.Round(Math.Clamp(y, -1.0f, 1.0f) * 32767.0f);
             output[i * 2] = (byte)(s & 0xFF);
             output[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
         }

@@ -176,7 +176,7 @@ internal sealed class MuseTabletForm : Form
             });
             _wakeListener = listener;
             listener.Start();
-            AppendLog($"WakeWord ready: model={engine.ModelName} threshold={_wakeThreshold:F2} listening={listener.IsListening}");
+            AppendLog($"WakeWord ready: model={engine.ModelName} threshold={_wakeThreshold:F2} listening={listener.IsListening} audioPitch={_ttsPlayer.PitchFactor:F2} robotMix={_ttsPlayer.RobotMix:F2}");
         }
         catch (Exception ex)
         {

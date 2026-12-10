@@ -745,6 +745,27 @@ public sealed class MuseProtocolAndClientTests
         Assert.False(MuseTablet.UI.MuseTabletForm.LooksLikeQuestion(""));
     }
 
+    [Fact]
+    public void MuseVoiceNoteClient_RobotTimbre_ProducesAudibleModulation_And_PreservesLength()
+    {
+        byte[] tone = CreateTonePcm16(24000 / 2, amplitude: 12000);
+        byte[] robotic = MuseVoiceNoteClient.ApplySubtleRobotTimbrePcm16(tone, 24000, MuseVoiceNoteClient.DefaultRobotMix);
+        Assert.Equal(tone.Length, robotic.Length);
+
+        // Compute normalized RMS difference vs dry signal -> must be clearly audible (> 0.15)
+        double diffSq = 0, refSq = 0;
+        for (int i = 0; i < tone.Length; i += 2)
+        {
+            short a = (short)(tone[i] | (tone[i + 1] << 8));
+            short b = (short)(robotic[i] | (robotic[i + 1] << 8));
+            double d = a - b;
+            diffSq += d * d;
+            refSq += (double)a * a;
+        }
+        double relDiff = Math.Sqrt(diffSq / refSq);
+        Assert.InRange(relDiff, 0.20, 0.95);
+    }
+
     // -------------------------------------------------------------------------
     // Helpers & Fakes
     // -------------------------------------------------------------------------
