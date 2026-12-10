@@ -1,56 +1,207 @@
+using System.Diagnostics;
 using NAudio.Wave;
 
 namespace MuseTablet.Muse;
 
+/// <summary>
+/// Réinitialisation matérielle Intel SST / Audiosrv au démarrage sur Dell Venue 8 Pro
+/// via la tâche planifiée sans UAC `MuseTabletResetAudio` (no-op instantané sur tout autre PC).
+/// </summary>
+internal static class MuseAudioRecovery
+{
+    public const string ScheduledTaskName = "MuseTabletResetAudio";
+
+    public static bool TryResetBeforeAudioInit(Action<string>? log = null)
+    {
+        try
+        {
+            string taskFile = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                "System32", "Tasks", ScheduledTaskName);
+            if (!File.Exists(taskFile))
+            {
+                return false;
+            }
+
+            log?.Invoke($"AudioRecovery: running scheduled task '{ScheduledTaskName}'...");
+            using var run = Process.Start(new ProcessStartInfo
+            {
+                FileName = "schtasks.exe",
+                Arguments = $"/run /tn \"{ScheduledTaskName}\"",
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            });
+            if (run is null) return false;
+            run.WaitForExit(3000);
+            if (run.ExitCode != 0)
+            {
+                log?.Invoke($"AudioRecovery: schtasks /run exit={run.ExitCode}");
+                return false;
+            }
+
+            // Attendre la fin du cycle Intel SST + Audiosrv (typiquement 4..6 s, plafond 10 s)
+            var sw = Stopwatch.StartNew();
+            Thread.Sleep(1500);
+            while (sw.ElapsedMilliseconds < 10000)
+            {
+                using var q = Process.Start(new ProcessStartInfo
+                {
+                    FileName = "schtasks.exe",
+                    Arguments = $"/query /tn \"{ScheduledTaskName}\" /fo CSV /nh",
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                });
+                string output = q?.StandardOutput.ReadToEnd() ?? "";
+                q?.WaitForExit(2000);
+                if (!output.Contains("Running", StringComparison.OrdinalIgnoreCase)
+                    && !output.Contains("En cours", StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+                Thread.Sleep(400);
+            }
+            Thread.Sleep(400);
+            log?.Invoke($"AudioRecovery: completed in {sw.ElapsedMilliseconds} ms.");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"AudioRecovery skipped: {ex.Message}");
+            return false;
+        }
+    }
+}
+
 /// <summary>Haut-parleur streaming PCM16LE mono 24 kHz (format natif de Muse /voice/realtime).</summary>
 internal sealed class MuseSpeaker : IMuseAudioSink, IDisposable
 {
-    private readonly WaveOutEvent _output = new() { DesiredLatency = 160, NumberOfBuffers = 3 };
-    private readonly BufferedWaveProvider _buffer;
+    private readonly object _lock = new();
+    private WaveOutEvent? _output;
+    private BufferedWaveProvider _buffer;
     private bool _disposed;
 
-    public int BufferedBytes => _buffer.BufferedBytes;
+    public int BufferedBytes
+    {
+        get { lock (_lock) return _buffer.BufferedBytes; }
+    }
 
     public MuseSpeaker()
     {
-        _buffer = new BufferedWaveProvider(new WaveFormat(MuseVoiceCall.SampleRate, 16, 1))
-        {
-            BufferDuration = TimeSpan.FromSeconds(90),
-            DiscardOnBufferOverflow = true,
-        };
-        _output.Init(_buffer);
+        _buffer = CreateBuffer();
+    }
+
+    private static BufferedWaveProvider CreateBuffer() => new(new WaveFormat(MuseVoiceCall.SampleRate, 16, 1))
+    {
+        BufferDuration = TimeSpan.FromSeconds(90),
+        DiscardOnBufferOverflow = true,
+    };
+
+    private void EnsureOutputLocked()
+    {
+        if (_output is not null || _disposed) return;
+        var waveOut = new WaveOutEvent { DesiredLatency = 160, NumberOfBuffers = 3 };
+        waveOut.Init(_buffer);
+        _output = waveOut;
     }
 
     public void Start()
     {
-        if (!_disposed && _output.PlaybackState != PlaybackState.Playing)
+        lock (_lock)
         {
-            _output.Play();
+            if (_disposed) return;
+            try
+            {
+                EnsureOutputLocked();
+                if (_output is not null && _output.PlaybackState != PlaybackState.Playing)
+                {
+                    _output.Play();
+                }
+            }
+            catch
+            {
+                DisposeOutputLocked();
+            }
+        }
+    }
+
+    public void Reinitialize()
+    {
+        lock (_lock)
+        {
+            if (_disposed) return;
+            DisposeOutputLocked();
+            _buffer = CreateBuffer();
+            try
+            {
+                EnsureOutputLocked();
+                _output?.Play();
+            }
+            catch
+            {
+                DisposeOutputLocked();
+            }
         }
     }
 
     public void Stop()
     {
-        if (_output.PlaybackState != PlaybackState.Stopped)
+        lock (_lock)
         {
-            _output.Stop();
+            if (_output is not null && _output.PlaybackState != PlaybackState.Stopped)
+            {
+                try { _output.Stop(); } catch { }
+            }
         }
     }
 
     public void WritePcm24k(byte[] pcm24k)
     {
-        if (_disposed || pcm24k.Length == 0) return;
-        _buffer.AddSamples(pcm24k, 0, pcm24k.Length);
+        if (pcm24k.Length == 0) return;
+        lock (_lock)
+        {
+            if (_disposed) return;
+            if (_output is null || _output.PlaybackState != PlaybackState.Playing)
+            {
+                try
+                {
+                    EnsureOutputLocked();
+                    _output?.Play();
+                }
+                catch
+                {
+                    DisposeOutputLocked();
+                    return;
+                }
+            }
+            _buffer.AddSamples(pcm24k, 0, pcm24k.Length);
+        }
     }
 
-    public void Flush() => _buffer.ClearBuffer();
+    public void Flush()
+    {
+        lock (_lock) _buffer.ClearBuffer();
+    }
+
+    private void DisposeOutputLocked()
+    {
+        if (_output is null) return;
+        try { _output.Stop(); } catch { }
+        try { _output.Dispose(); } catch { }
+        _output = null;
+    }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        Stop();
-        _output.Dispose();
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            DisposeOutputLocked();
+        }
     }
 }
 

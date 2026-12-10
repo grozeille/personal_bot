@@ -3,6 +3,7 @@ using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using MuseTablet.Muse;
 using SkiaSharp.Views.Desktop;
 
@@ -173,6 +174,7 @@ internal sealed class MuseTabletForm : Form
         _sensors.Start();
 
         KeyDown += OnKeyDown;
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
         Shown += (_, _) =>
         {
             if (windowSize is null)
@@ -181,10 +183,18 @@ internal sealed class MuseTabletForm : Form
                 Bounds = Screen.FromControl(this).Bounds;
             }
             SetThreadExecutionState(EsContinuous | EsDisplayRequired | EsSystemRequired);
-            _speaker.Start();
             _ttsWorkerTask = Task.Run(() => RunTtsPlaybackLoopAsync(_appCts.Token));
             StartOrRestartLiveLink();
-            InitWakeWord();
+            _ = Task.Run(() =>
+            {
+                MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
+                Ui(() =>
+                {
+                    if (IsDisposed) return;
+                    _speaker.Start();
+                    InitWakeWord();
+                });
+            });
         };
     }
 
@@ -523,7 +533,7 @@ internal sealed class MuseTabletForm : Form
 
         if (MuseCanvasRenderer.RefreshButtonRect(ClientSize.Width).Contains(up.X, up.Y))
         {
-            StartOrRestartLiveLink();
+            ReinitAudioAndReconnect();
             return;
         }
 
@@ -823,8 +833,43 @@ internal sealed class MuseTabletForm : Form
         }
     }
 
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume)
+        {
+            AppendLog("PowerModes.Resume -> reinit audio & reconnect");
+            Ui(ReinitAudioAndReconnect);
+        }
+    }
+
+    private void ReinitAudioAndReconnect()
+    {
+        _wakeListener?.Pause();
+        InterruptSpeech();
+        _speaker.Stop();
+        StartOrRestartLiveLink();
+        _ = Task.Run(() =>
+        {
+            MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
+            Ui(() =>
+            {
+                if (IsDisposed) return;
+                _speaker.Reinitialize();
+                if (_wakeListener is null)
+                {
+                    InitWakeWord();
+                }
+                else
+                {
+                    ResumeWakeWordIfIdle();
+                }
+            });
+        });
+    }
+
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _appCts.Cancel();
         _recordCts?.Cancel();
         _wakeListener?.Dispose();
