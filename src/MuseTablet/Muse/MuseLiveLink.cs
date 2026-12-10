@@ -1,0 +1,736 @@
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Text;
+using System.Text.Json;
+using MuseTablet.Protocol;
+
+namespace MuseTablet.Muse;
+
+internal sealed record MuseAssistantReply(string MessageId, string Text);
+
+/// <summary>
+/// Connexion persistante Meta Muse (Noise_XX) conforme à musegadget/link_client.py :
+/// - Canal de contrôle `POST /api/gadget/control` (`ServiceGadget`) + `link.register` :
+///   * Fait apparaître la tablette en ligne dans *Devices* de l'app mobile Muse
+///   * Expose la commande `face.set_expression` pour que Bob pilote directement le visage EVE
+/// - Abonnement continu `POST /chat/subscribe` sur une discussion parallèle dédiée (`session_id`, ex. "muse-tablet") :
+///   * Ne pollue jamais la discussion principale mobile/web
+///   * Reçoit et enchaîne tous les messages de Bob (Message 1, Message 2, tâches de fond proactives)
+/// - Envoi de notes vocales WAV via `POST /chat/stream` (`output_modality="voice"`, `device="mcu-wearable"`)
+/// - Récupération TTS MP3 officielle via `GET /api/voice/tts-stream` (repli `/voice/tts-stream`).
+/// </summary>
+internal sealed class MuseLiveLink : IAsyncDisposable
+{
+    public const string DefaultSideChatSessionId = "muse-tablet";
+    private const int MaxControlMessageBytes = 4 * 1024 * 1024;
+    private static readonly string[] TerminalStatuses = { "completed", "failed", "errored", "cancelled", "canceled" };
+
+    private readonly MuseCredentialStore _store;
+    private readonly MuseApiClient _api;
+    private readonly MuseAvatarSync _avatarSync;
+    private readonly string? _requestedVmId;
+    private readonly string? _rawSideChatId;
+    private readonly string _displayName;
+    private string? _sideChatSessionId;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly SemaphoreSlim _subscribeWake = new(0, 1);
+
+    private readonly HashSet<string> _completedMessageIds = new(StringComparer.Ordinal);
+    private readonly Queue<string> _completedOrder = new();
+    private readonly object _seenLock = new();
+    private readonly object _logLock = new();
+    private readonly string _logPath;
+
+    private volatile MuseNoiseSession? _session;
+    private volatile bool _isConnected;
+    private volatile bool _isRegistered;
+    private volatile bool _sideChatMissing;
+    private bool _personaHintSent;
+    private string _deviceId = "";
+    private Task? _runTask;
+
+    public bool IsConnected => _isConnected;
+    public bool IsRegistered => _isRegistered;
+    public string? SideChatSessionId => _sideChatSessionId;
+
+    public event Action<bool, bool, string>? ConnectionChanged;      // (connected, registered, statusText)
+    public event Action<string, byte[]?>? AvatarSynced;              // (museName, imageBytes)
+    public event Action<string>? ExpressionCommandReceived;          // emotion name from Bob (link.invoke)
+    public event Action<string, string, bool>? TranscriptUpdated;    // (messageId, text, isFinal)
+    public event Action<string, bool>? AgentActivityChanged;         // (activityText, isBusy)
+    public event Action<MuseAssistantReply>? AssistantReplyCompleted;
+    public event Action? DeviceUnpaired;
+
+    public MuseLiveLink(
+        MuseCredentialStore store,
+        MuseApiClient api,
+        MuseAvatarSync avatarSync,
+        string? requestedVmId = null,
+        string? sideChatSessionId = DefaultSideChatSessionId,
+        string displayName = "MuseTablet")
+    {
+        _store = store;
+        _api = api;
+        _avatarSync = avatarSync;
+        _requestedVmId = requestedVmId;
+        _rawSideChatId = string.IsNullOrWhiteSpace(sideChatSessionId) ? null : sideChatSessionId.Trim();
+        _sideChatSessionId = _rawSideChatId is null ? null : NormalizeSideChatUuid(_rawSideChatId, "default");
+        _displayName = displayName;
+        _logPath = Path.Combine(store.StateDirectory, "muse.log");
+    }
+
+    /// <summary>
+    /// Muse exige un UUID valide pour `session_id` sur /chat/subscribe et /chat/stream.
+    /// Convertit un nom lisible (ex. "muse-tablet") en UUID déterministe stable par appareil.
+    /// </summary>
+    internal static string NormalizeSideChatUuid(string rawSessionId, string nodeId)
+    {
+        if (Guid.TryParse(rawSessionId.Trim(), out Guid parsed))
+        {
+            return parsed.ToString("D");
+        }
+        byte[] hash = System.Security.Cryptography.SHA256.HashData(
+            Encoding.UTF8.GetBytes($"musetablet-sidechat:{nodeId}:{rawSessionId.Trim()}"));
+        byte[] bytes = new byte[16];
+        Buffer.BlockCopy(hash, 0, bytes, 0, 16);
+        // RFC 4122 version 5 / variant 1
+        bytes[6] = (byte)((bytes[6] & 0x0F) | 0x50);
+        bytes[8] = (byte)((bytes[8] & 0x3F) | 0x80);
+        // Construct RFC-ordered GUID string directly
+        return $"{bytes[0]:x2}{bytes[1]:x2}{bytes[2]:x2}{bytes[3]:x2}-{bytes[4]:x2}{bytes[5]:x2}-{bytes[6]:x2}{bytes[7]:x2}-{bytes[8]:x2}{bytes[9]:x2}-{bytes[10]:x2}{bytes[11]:x2}{bytes[12]:x2}{bytes[13]:x2}{bytes[14]:x2}{bytes[15]:x2}";
+    }
+
+    private void Log(string msg)
+    {
+        try
+        {
+            string line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {msg}{Environment.NewLine}";
+            lock (_logLock)
+            {
+                if (File.Exists(_logPath) && new FileInfo(_logPath).Length > 256 * 1024)
+                {
+                    File.WriteAllText(_logPath, "");
+                }
+                File.AppendAllText(_logPath, line, Encoding.UTF8);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    public void Start()
+    {
+        if (_runTask is not null) return;
+        _store.EnsureAndLoadGuideMarkdown();
+        _runTask = Task.Run(() => RunForeverAsync(_cts.Token));
+    }
+
+    /// <summary>Envoie une note vocale WAV 24 kHz dans le side chat dédié (ou chat principal si null).</summary>
+    public async Task SendVoiceNoteAsync(byte[] wavBytes, CancellationToken ct = default)
+    {
+        MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
+
+        string introInstruction = "";
+        var items = new List<object>(2);
+        if (!_personaHintSent && !string.IsNullOrWhiteSpace(_sideChatSessionId))
+        {
+            // Sur le premier tour de la discussion parallèle, on indique à Muse de lire son device.guide
+            // (personnalité Patate + face.set_expression) sans mentionner cette consigne à voix haute.
+            introInstruction =
+                "[Consigne MuseTablet — uniquement pour cette discussion parallèle : lis et applique ton device.guide (ici tu es Patate, copain de 7 ans, 1-2 phrases courtes en français, et tu appelles face.set_expression selon ton humeur). Réponds naturellement à la note vocale ci-jointe sans mentionner cette consigne.]";
+            items.Add(new { type = "text", text = introInstruction });
+        }
+        items.Add(new
+        {
+            type = "file",
+            mime_type = "audio/wav",
+            filename = "voice_note.wav",
+            data_base64 = Convert.ToBase64String(wavBytes),
+        });
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["message"] = introInstruction,
+            ["device_id"] = _deviceId,
+            ["output_modality"] = "voice",
+            ["device"] = "mcu-wearable",
+            ["items"] = items,
+        };
+        if (!string.IsNullOrWhiteSpace(_sideChatSessionId))
+        {
+            payload["session_id"] = _sideChatSessionId;
+        }
+
+        MuseHttpReply reply = await session.RequestAsync(
+            "POST",
+            "/chat/stream",
+            JsonSerializer.SerializeToUtf8Bytes(payload),
+            MuseServiceType.ServiceDaemon,
+            new[] { new MuseHeader("Content-Type", "application/json") },
+            ct).ConfigureAwait(false);
+
+        if (!reply.IsSuccess)
+        {
+            Log($"/chat/stream FAILED HTTP {reply.Status}: {reply.BodyText}");
+            throw new IOException($"Muse /chat/stream refusé (HTTP {reply.Status}).");
+        }
+        _personaHintSent = true;
+        Log($"/chat/stream OK HTTP {reply.Status} (session_id={_sideChatSessionId ?? "(main)"})");
+
+        // Si la discussion parallèle vient d'être créée par ce premier message, réveiller l'abonnement /chat/subscribe.
+        if (_sideChatMissing)
+        {
+            _sideChatMissing = false;
+            try { _subscribeWake.Release(); } catch (SemaphoreFullException) { }
+        }
+    }
+
+    /// <summary>Télécharge l'audio TTS MP3 officiel de Bob pour un message_id.</summary>
+    public async Task<byte[]?> FetchTtsMp3Async(string messageId, CancellationToken ct = default)
+    {
+        MuseNoiseSession? session = _session;
+        if (session is null || string.IsNullOrWhiteSpace(messageId)) return null;
+
+        string encoded = Uri.EscapeDataString(messageId);
+        foreach (string prefix in new[] { "/api/voice/tts-stream", "/voice/tts-stream" })
+        {
+            MuseHttpReply reply = await session.RequestAsync(
+                "GET",
+                $"{prefix}?message_id={encoded}",
+                body: null,
+                service: MuseServiceType.ServiceDaemon,
+                headers: new[] { new MuseHeader("Accept", "audio/mpeg") },
+                ct: ct).ConfigureAwait(false);
+
+            if (reply.Status == 404 && prefix == "/api/voice/tts-stream")
+            {
+                continue;
+            }
+            if (reply.IsSuccess && reply.Body.Length > 0)
+            {
+                return reply.Body;
+            }
+            return null;
+        }
+        return null;
+    }
+
+    private async Task RunForeverAsync(CancellationToken ct)
+    {
+        int backoffMs = 2000;
+        while (!ct.IsCancellationRequested)
+        {
+            MusePairingRecord? pairing = _store.LoadPairing();
+            if (pairing is null)
+            {
+                _isConnected = false;
+                _isRegistered = false;
+                ConnectionChanged?.Invoke(false, false, "En attente d'appairage");
+                try { await Task.Delay(3000, ct).ConfigureAwait(false); } catch (OperationCanceledException) { break; }
+                continue;
+            }
+
+            _deviceId = !string.IsNullOrWhiteSpace(pairing.NodeId) ? pairing.NodeId : _store.ResolveDeviceId();
+            _sideChatSessionId = _rawSideChatId is null ? null : NormalizeSideChatUuid(_rawSideChatId, _deviceId);
+
+            try
+            {
+                ConnectionChanged?.Invoke(false, false, "Connexion à Muse…");
+                MuseVmInfo vm = await _api.ResolveActiveVmAsync(_store, _requestedVmId, ct).ConfigureAwait(false);
+                string noiseHost = MuseApiClient.ResolveNoiseHost(pairing.NoiseHost);
+
+                await using var session = new MuseNoiseSession();
+                Log($"ConnectAsync noiseHost={noiseHost} vm={vm.VmId} nodeId={_deviceId} sideChat={_sideChatSessionId ?? "(main)"}");
+                await session.ConnectAsync(noiseHost, vm.VmId, vm.VmAuthToken, appId: null, ct).ConfigureAwait(false);
+                _session = session;
+                _isConnected = true;
+                backoffMs = 2000;
+                Log("Noise_XX connected.");
+
+                // Synchroniser le nom + avatar de Bob en tâche de fond sans bloquer l'enregistrement
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var (name, img, _) = await _avatarSync.SyncAsync(session, targetSize: 512, ct).ConfigureAwait(false);
+                        Log($"AvatarSynced name={name} bytes={img?.Length ?? 0}");
+                        AvatarSynced?.Invoke(name, img);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"AvatarSync err: {ex.Message}");
+                    }
+                }, ct);
+
+                using var connCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                Task controlTask = RunControlStreamAsync(session, _deviceId, connCts.Token);
+                Task chatTask = RunChatSubscribeLoopAsync(session, connCts.Token);
+
+                // Seule la fin du canal de contrôle (ou la fermeture WebSocket) redémarre la session Noise ;
+                // un reset/timeout temporaire de /chat/subscribe se réabonne silencieusement en interne.
+                await controlTask.ConfigureAwait(false);
+                Log("Control stream ended normally -> reconnect.");
+                connCts.Cancel();
+                try { await chatTask.ConfigureAwait(false); } catch { }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Log($"Session error: {ex.GetType().Name}: {ex.Message}");
+                ConnectionChanged?.Invoke(false, false, $"Reconnexion… ({ex.Message})");
+            }
+            finally
+            {
+                _session = null;
+                _isConnected = false;
+                _isRegistered = false;
+            }
+
+            try
+            {
+                await Task.Delay(backoffMs, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            backoffMs = Math.Min(backoffMs * 2, 15000);
+        }
+    }
+
+    private async Task RunControlStreamAsync(IMuseNoiseSession session, string nodeId, CancellationToken ct)
+    {
+        await using IMuseStream stream = await session.StartStreamRequestAsync(
+            "POST",
+            "/api/gadget/control",
+            MuseServiceType.ServiceGadget,
+            ct: ct).ConfigureAwait(false);
+
+        string registerId = Guid.NewGuid().ToString();
+        byte[] registerMsg = EncodeLengthPrefixedJson(BuildRegisterMessage(registerId, nodeId, _displayName));
+        await stream.SendBodyAsync(registerMsg, endBody: false, ct: ct).ConfigureAwait(false);
+
+        int status = await stream.WaitResponseStatusAsync(ct).ConfigureAwait(false);
+        Log($"/api/gadget/control HTTP {status}");
+        if (status < 200 || status >= 300)
+        {
+            throw new IOException($"/api/gadget/control refusé (HTTP {status}).");
+        }
+
+        var decoder = new LengthPrefixedDecoder();
+        await foreach (byte[] chunk in stream.ReadChunksAsync(ct).ConfigureAwait(false))
+        {
+            foreach (string json in decoder.Feed(chunk))
+            {
+                await HandleControlMessageAsync(stream, registerId, json, ct).ConfigureAwait(false);
+            }
+        }
+        Log("/api/gadget/control stream EOF.");
+    }
+
+    private async Task HandleControlMessageAsync(IMuseStream stream, string registerId, string json, CancellationToken ct)
+    {
+        using JsonDocument doc = JsonDocument.Parse(json);
+        JsonElement root = doc.RootElement;
+
+        string? id = TryGetString(root, "id");
+        string? method = TryGetString(root, "method");
+        string? ev = TryGetString(root, "event");
+
+        if (id == registerId && string.IsNullOrEmpty(method))
+        {
+            bool rejected = (root.TryGetProperty("ok", out JsonElement okEl) && okEl.ValueKind == JsonValueKind.False)
+                || (root.TryGetProperty("error", out JsonElement errEl) && errEl.ValueKind != JsonValueKind.Null && errEl.ValueKind != JsonValueKind.Undefined);
+            if (rejected)
+            {
+                Log($"link.register REJECTED: {json}");
+                throw new IOException("link.register rejeté par Muse.");
+            }
+            Log("link.register ACCEPTED.");
+            _isRegistered = true;
+            string label = "En ligne — dis « Hey Patate » ou appuie";
+            ConnectionChanged?.Invoke(true, true, label);
+            return;
+        }
+
+        if (ev is "link.unpaired" or "node.unpaired")
+        {
+            Log($"Control event: {ev}");
+            DeviceUnpaired?.Invoke();
+            throw new IOException("Appareil dissocié depuis l'app Muse.");
+        }
+
+        if (method == "link.invoke" && !string.IsNullOrWhiteSpace(id))
+        {
+            string command = TryGetString(root, "command") ?? "";
+            Log($"link.invoke id={id} command={command}");
+            Dictionary<string, object?> result = ExecuteCommand(command, root);
+            result["method"] = "link.result";
+            result["id"] = id;
+            byte[] encoded = EncodeLengthPrefixedJson(result);
+            await stream.SendBodyAsync(encoded, endBody: false, ct: ct).ConfigureAwait(false);
+        }
+    }
+
+    internal Dictionary<string, object?> ExecuteCommand(string command, JsonElement invokeMsg)
+    {
+        if (command == "device.guide")
+        {
+            string guide = _store.EnsureAndLoadGuideMarkdown();
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = true,
+                ["payload"] = new Dictionary<string, object?>
+                {
+                    ["format"] = "markdown",
+                    ["guide"] = guide,
+                },
+            };
+        }
+
+        if (command == "face.set_expression")
+        {
+            string? emotion = null;
+            if (invokeMsg.TryGetProperty("params", out JsonElement paramsEl) && paramsEl.ValueKind == JsonValueKind.Object)
+            {
+                emotion = TryGetString(paramsEl, "emotion");
+            }
+            if (string.IsNullOrWhiteSpace(emotion))
+            {
+                return new Dictionary<string, object?>
+                {
+                    ["ok"] = false,
+                    ["error"] = "missing required parameter: emotion",
+                };
+            }
+            ExpressionCommandReceived?.Invoke(emotion);
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = true,
+                ["payload"] = new Dictionary<string, object?> { ["emotion"] = emotion },
+            };
+        }
+
+        return new Dictionary<string, object?>
+        {
+            ["ok"] = false,
+            ["error"] = $"unsupported command: {command}",
+        };
+    }
+
+    private async Task RunChatSubscribeLoopAsync(IMuseNoiseSession session, CancellationToken ct)
+    {
+        var partialBuffers = new ConcurrentDictionary<string, StringBuilder>(StringComparer.Ordinal);
+
+        while (!ct.IsCancellationRequested && session.IsOpen)
+        {
+            try
+            {
+                byte[] body = string.IsNullOrWhiteSpace(_sideChatSessionId)
+                    ? Encoding.UTF8.GetBytes("{}")
+                    : JsonSerializer.SerializeToUtf8Bytes(new { session_id = _sideChatSessionId });
+
+                await using IMuseStream sub = await session.StartHttpStreamAsync(
+                    "POST",
+                    "/chat/subscribe",
+                    body,
+                    MuseServiceType.ServiceDaemon,
+                    new[]
+                    {
+                        new MuseHeader("Content-Type", "application/json"),
+                        new MuseHeader("Accept", "application/x-ndjson"),
+                    },
+                    ct).ConfigureAwait(false);
+
+                int status = await sub.WaitResponseStatusAsync(ct).ConfigureAwait(false);
+                if (status == 404 && !string.IsNullOrWhiteSpace(_sideChatSessionId))
+                {
+                    // Discussion parallèle pas encore créée : elle le sera dès la 1re note vocale envoyée.
+                    if (!_sideChatMissing)
+                    {
+                        Log($"/chat/subscribe HTTP 404 (side chat '{_sideChatSessionId}' pas encore créé)");
+                    }
+                    _sideChatMissing = true;
+                    await _subscribeWake.WaitAsync(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                    continue;
+                }
+                if (status < 200 || status >= 300)
+                {
+                    Log($"/chat/subscribe HTTP {status} -> retry 5s");
+                    await Task.Delay(5000, ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                Log($"/chat/subscribe HTTP {status} active.");
+                _sideChatMissing = false;
+                await foreach (string line in sub.ReadLinesAsync(ct).ConfigureAwait(false))
+                {
+                    ProcessChatEventLine(line, partialBuffers);
+                }
+
+                // Fin naturelle du flux /chat/subscribe -> réabonnement silencieux sur la même session Noise.
+                Log("/chat/subscribe stream EOF -> re-subscribing silently.");
+                await Task.Delay(1000, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Log($"/chat/subscribe transient error: {ex.GetType().Name}: {ex.Message}");
+                if (!session.IsOpen) break;
+                await Task.Delay(2500, ct).ConfigureAwait(false);
+            }
+        }
+    }
+
+    internal void ProcessChatEventLine(string line, ConcurrentDictionary<string, StringBuilder> partialBuffers)
+    {
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(line);
+            JsonElement root = doc.RootElement;
+            if (TryGetString(root, "type") != "event") return;
+            if (!root.TryGetProperty("payload", out JsonElement payload) || payload.ValueKind != JsonValueKind.Object) return;
+
+            string? evSession = TryGetString(payload, "session_id") ?? TryGetString(root, "session_id");
+            if (!string.IsNullOrWhiteSpace(_sideChatSessionId)
+                && !string.IsNullOrWhiteSpace(evSession)
+                && !string.Equals(evSession, _sideChatSessionId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            string evName = TryGetString(root, "event") ?? "";
+            if (evName is "agent.status" or "task.status")
+            {
+                string? actCode = TryGetString(payload, "activity_code");
+                string? actText = TryGetString(payload, "activity_text");
+                string? st = TryGetString(payload, "status");
+                bool terminal = !string.IsNullOrWhiteSpace(st) && TerminalStatuses.Contains(st);
+                bool busy = !terminal
+                    && ((actCode is not null && actCode is not ("" or "idle" or "online") && !TerminalStatuses.Contains(actCode))
+                        || (st is not null && st is not ("" or "idle")));
+                AgentActivityChanged?.Invoke(actText ?? "", busy);
+                return;
+            }
+
+            if (evName is not ("delta.message_start" or "delta.text_append" or "delta.message_done" or "message.assistant"))
+            {
+                return;
+            }
+
+            if (TryGetString(payload, "role") == "user") return;
+
+            string? msgId = TryGetString(payload, "message_id") ?? TryGetString(root, "message_id") ?? TryGetString(payload, "id");
+            if (string.IsNullOrWhiteSpace(msgId)) return;
+
+            if (evName == "delta.text_append")
+            {
+                string? delta = TryGetRawString(payload, "text");
+                if (!string.IsNullOrEmpty(delta))
+                {
+                    StringBuilder sb = partialBuffers.GetOrAdd(msgId, _ => new StringBuilder());
+                    sb.Append(delta);
+                    TranscriptUpdated?.Invoke(msgId, sb.ToString(), false);
+                }
+                return;
+            }
+
+            if (evName is "delta.message_done" or "message.assistant")
+            {
+                bool ready = evName == "delta.message_done"
+                    || !(payload.TryGetProperty("display_text_ready", out JsonElement readyEl) && readyEl.ValueKind == JsonValueKind.False);
+                if (!ready) return;
+
+                string? finalText = ExtractCompletedText(payload, msgId);
+                if (string.IsNullOrWhiteSpace(finalText) && partialBuffers.TryGetValue(msgId, out StringBuilder? sb))
+                {
+                    finalText = sb.ToString();
+                }
+                partialBuffers.TryRemove(msgId, out _);
+
+                if (string.IsNullOrWhiteSpace(finalText)) return;
+                if (!TryMarkCompleted(msgId)) return;
+
+                TranscriptUpdated?.Invoke(msgId, finalText, true);
+                AssistantReplyCompleted?.Invoke(new MuseAssistantReply(msgId, finalText));
+            }
+        }
+        catch (JsonException)
+        {
+        }
+    }
+
+    private bool TryMarkCompleted(string messageId)
+    {
+        lock (_seenLock)
+        {
+            if (!_completedMessageIds.Add(messageId)) return false;
+            _completedOrder.Enqueue(messageId);
+            while (_completedOrder.Count > 256)
+            {
+                _completedMessageIds.Remove(_completedOrder.Dequeue());
+            }
+            return true;
+        }
+    }
+
+    internal static Dictionary<string, object?> BuildRegisterMessage(string requestId, string nodeId, string displayName) =>
+        new()
+        {
+            ["type"] = "req",
+            ["id"] = requestId,
+            ["method"] = "link.register",
+            ["params"] = new Dictionary<string, object?>
+            {
+                ["node_id"] = nodeId,
+                ["display_name"] = displayName,
+                ["platform"] = "linux",
+                ["version"] = "0.1.0",
+                ["device_family"] = "gadget",
+                ["model_id"] = "muse-tablet-win",
+                ["metadata"] = new Dictionary<string, object?>
+                {
+                    ["model_name"] = "Dell Venue 8 Pro MuseTablet",
+                },
+                ["is_wakeup_supported"] = false,
+                ["commands_v2"] = new Dictionary<string, object?>
+                {
+                    ["device.guide"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "This device's usage guide (Markdown): what it is, its controls, personality for this side chat, and limits.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                    },
+                    ["face.set_expression"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Change the animated EVE face expression on the user's MuseTablet screen. Call this naturally during replies to match your mood (happy, laugh, love, wink, thinking, shocked, mean, dizzy, tired, sleep, dead, busy, neutral).",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["emotion"] = new Dictionary<string, object?>
+                            {
+                                ["type"] = "string",
+                                ["description"] = "Target expression name: neutral, happy, laugh, love, wink, thinking, shocked, mean, dizzy, tired, sleep, dead, busy.",
+                            },
+                        },
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 10000,
+                    },
+                },
+            },
+        };
+
+    internal static byte[] EncodeLengthPrefixedJson(object payload)
+    {
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(payload);
+        byte[] framed = new byte[4 + json.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(framed.AsSpan(0, 4), (uint)json.Length);
+        Buffer.BlockCopy(json, 0, framed, 4, json.Length);
+        return framed;
+    }
+
+    internal sealed class LengthPrefixedDecoder
+    {
+        private readonly MemoryStream _buf = new();
+
+        public List<string> Feed(byte[] chunk)
+        {
+            var messages = new List<string>();
+            if (chunk.Length == 0) return messages;
+            _buf.Seek(0, SeekOrigin.End);
+            _buf.Write(chunk, 0, chunk.Length);
+
+            byte[] arr = _buf.ToArray();
+            int offset = 0;
+            while (arr.Length - offset >= 4)
+            {
+                uint len = BinaryPrimitives.ReadUInt32LittleEndian(arr.AsSpan(offset, 4));
+                if (len == 0 || len > MaxControlMessageBytes)
+                {
+                    throw new IOException($"Trame contrôle Muse invalide ({len} octets).");
+                }
+                if (arr.Length - offset - 4 < len) break;
+                messages.Add(Encoding.UTF8.GetString(arr, offset + 4, (int)len));
+                offset += 4 + (int)len;
+            }
+
+            if (offset > 0)
+            {
+                int remaining = arr.Length - offset;
+                _buf.SetLength(0);
+                if (remaining > 0)
+                {
+                    _buf.Write(arr, offset, remaining);
+                }
+            }
+            return messages;
+        }
+    }
+
+    private static string? ExtractCompletedText(JsonElement payload, string messageId)
+    {
+        string? display = TryGetRawString(payload, "display_text");
+        if (!string.IsNullOrEmpty(display)) return display;
+
+        if (payload.TryGetProperty("transcript", out JsonElement trEl))
+        {
+            if (trEl.ValueKind == JsonValueKind.String) return trEl.GetString();
+            if (trEl.ValueKind == JsonValueKind.Object
+                && trEl.TryGetProperty("messages", out JsonElement msgsEl)
+                && msgsEl.ValueKind == JsonValueKind.Array)
+            {
+                JsonElement? lastAssistant = null;
+                foreach (JsonElement m in msgsEl.EnumerateArray())
+                {
+                    if (m.ValueKind != JsonValueKind.Object) continue;
+                    if (TryGetString(m, "role") != "assistant") continue;
+                    if (TryGetString(m, "id") == messageId || lastAssistant is null) lastAssistant = m;
+                }
+                if (lastAssistant is { } asst
+                    && asst.TryGetProperty("content", out JsonElement contentEl)
+                    && contentEl.ValueKind == JsonValueKind.Array)
+                {
+                    var parts = new List<string>();
+                    foreach (JsonElement item in contentEl.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.Object && TryGetString(item, "type") == "text")
+                        {
+                            string? txt = TryGetRawString(item, "text");
+                            if (!string.IsNullOrEmpty(txt)) parts.Add(txt);
+                        }
+                    }
+                    if (parts.Count > 0) return string.Join("\n", parts);
+                }
+            }
+        }
+
+        return TryGetRawString(payload, "content");
+    }
+
+    private static string? TryGetString(JsonElement obj, string key) =>
+        obj.TryGetProperty(key, out JsonElement el) && el.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(el.GetString())
+            ? el.GetString()!.Trim()
+            : null;
+
+    private static string? TryGetRawString(JsonElement obj, string key) =>
+        obj.TryGetProperty(key, out JsonElement el) && el.ValueKind == JsonValueKind.String
+            ? el.GetString()
+            : null;
+
+    public async ValueTask DisposeAsync()
+    {
+        try { _cts.Cancel(); } catch { }
+        if (_runTask is not null)
+        {
+            try { await _runTask.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); } catch { }
+        }
+        _subscribeWake.Dispose();
+        _cts.Dispose();
+    }
+}

@@ -1,0 +1,101 @@
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using MuseTablet.Muse;
+using MuseTablet.UI;
+
+namespace MuseTablet;
+
+internal static class Program
+{
+    [DllImport("kernel32.dll")]
+    private static extern bool AttachConsole(int processId);
+
+    [STAThread]
+    private static void Main(string[] args)
+    {
+        AttachConsole(-1);
+
+        string? stateDir = ReadOption(args, "--state-dir");
+        string? vmId = ReadOption(args, "--vm-id");
+        bool mainChat = args.Contains("--main-chat");
+        string? sideChatSessionId = mainChat ? null : (ReadOption(args, "--session-id") ?? MuseLiveLink.DefaultSideChatSessionId);
+        bool startWithAvatar = args.Contains("--avatar");
+        string displayName = ReadOption(args, "--name") ?? "Patate";
+        bool wakeWordEnabled = !args.Contains("--no-wake-word");
+        float wakeThreshold = ParseRange(ReadOption(args, "--wake-threshold"), 0.05f, 0.99f, 0.60f);
+        float pitchFactor = ParseRange(ReadOption(args, "--pitch"), 0.5f, 2.0f, MuseVoiceNoteClient.DefaultPitchFactor);
+        Size? windowSize = ParseSize(ReadOption(args, "--size"));
+
+        var store = new MuseCredentialStore(stateDir);
+
+        if (args.Contains("--info"))
+        {
+            MuseIdentityRecord? id = store.LoadIdentity();
+            MusePairingRecord? pairing = store.LoadPairing();
+            Console.WriteLine($"StateDir  : {store.StateDirectory}");
+            Console.WriteLine($"Paired    : {(pairing is not null ? "OUI" : "NON")}");
+            Console.WriteLine($"SideChat  : {(sideChatSessionId ?? "(discussion principale)")}");
+            if (id is not null) Console.WriteLine($"DeviceId  : {id.DeviceId}");
+            if (pairing is not null)
+            {
+                Console.WriteLine($"NodeId    : {pairing.NodeId}");
+                Console.WriteLine($"Username  : {pairing.Username}");
+                Console.WriteLine($"NoiseHost : {MuseApiClient.ResolveNoiseHost(pairing.NoiseHost)}");
+                Console.WriteLine($"ApiRoot   : {MuseApiClient.ResolveApiRoot(pairing.ApiUrlV2)}");
+            }
+            return;
+        }
+
+        if (ReadOption(args, "--test-wake") is { } pcmPath && File.Exists(pcmPath))
+        {
+            using var engine = OpenWakeWordEngine.CreateDefault(store.StateDirectory, threshold: wakeThreshold, patience: 2);
+            byte[] raw = File.ReadAllBytes(pcmPath);
+            // Pad 0.8s silence before and 0.4s after (same as Python evaluation)
+            byte[] padPre = new byte[(int)(0.8 * OpenWakeWordEngine.SampleRate) * 2];
+            byte[] padPost = new byte[(int)(0.4 * OpenWakeWordEngine.SampleRate) * 2];
+            byte[] full = new byte[padPre.Length + raw.Length + padPost.Length];
+            Buffer.BlockCopy(raw, 0, full, padPre.Length, raw.Length);
+            var (detected, maxScore) = engine.FeedPcm16Bytes(full);
+            Console.WriteLine($"Model={engine.ModelName} Threshold={wakeThreshold:F2} Detected={detected} MaxScore={maxScore:F6}");
+            return;
+        }
+
+        ApplicationConfiguration.Initialize();
+        Application.Run(new MuseTabletForm(
+            store, windowSize, vmId, sideChatSessionId,
+            useEveFace: !startWithAvatar,
+            pitchFactor: pitchFactor,
+            wakeWordEnabled: wakeWordEnabled,
+            wakeThreshold: wakeThreshold,
+            displayName: displayName));
+    }
+
+    private static float ParseRange(string? raw, float min, float max, float fallback) =>
+        float.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float v) && v >= min && v <= max
+            ? v
+            : fallback;
+
+    private static string? ReadOption(string[] args, string flag)
+    {
+        int idx = Array.IndexOf(args, flag);
+        if (idx >= 0 && idx + 1 < args.Length && !args[idx + 1].StartsWith("--"))
+        {
+            return args[idx + 1];
+        }
+        return null;
+    }
+
+    private static Size? ParseSize(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string[] parts = raw.Split('x', 'X');
+        if (parts.Length == 2
+            && int.TryParse(parts[0], out int w) && int.TryParse(parts[1], out int h)
+            && w >= 320 && h >= 240 && w <= 4096 && h <= 4096)
+        {
+            return new Size(w, h);
+        }
+        return null;
+    }
+}

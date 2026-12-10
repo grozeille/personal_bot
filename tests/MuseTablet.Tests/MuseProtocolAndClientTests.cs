@@ -1,0 +1,921 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using MuseTablet.Muse;
+using MuseTablet.Protocol;
+using Xunit;
+
+namespace MuseTablet.Tests;
+
+public sealed class MuseProtocolAndClientTests
+{
+    // -------------------------------------------------------------------------
+    // 1. X25519 (RFC 7748 Section 6.1 test vectors + low-order point rejection)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void X25519_Rfc7748_Vector1_And_Vector2_MatchExactHex()
+    {
+        // RFC 7748 Section 6.1, test vector 1
+        byte[] s1 = Convert.FromHexString("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+        byte[] u1 = Convert.FromHexString("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+        byte[] expected1 = Convert.FromHexString("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+
+        Assert.Equal(expected1, X25519.ScalarMult(s1, u1));
+
+        // RFC 7748 Section 6.1, test vector 2
+        byte[] s2 = Convert.FromHexString("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d");
+        byte[] u2 = Convert.FromHexString("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493");
+        byte[] expected2 = Convert.FromHexString("95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957");
+
+        Assert.Equal(expected2, X25519.ScalarMult(s2, u2));
+    }
+
+    [Fact]
+    public void X25519_DiffieHellman_Symmetric_And_RejectsAllZeroPoint()
+    {
+        var alice = X25519.GenerateKeyPair();
+        var bob = X25519.GenerateKeyPair();
+
+        byte[] sharedA = X25519.DiffieHellman(alice.PrivateKey, bob.PublicKey);
+        byte[] sharedB = X25519.DiffieHellman(bob.PrivateKey, alice.PublicKey);
+
+        Assert.Equal(32, sharedA.Length);
+        Assert.Equal(sharedA, sharedB);
+
+        byte[] lowOrderZero = new byte[32];
+        Assert.Throws<NoiseProtocolException>(() => X25519.DiffieHellman(alice.PrivateKey, lowOrderZero));
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Noise_XX_25519_AESGCM_SHA256 handshake & AEAD transport
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void NoiseXX_Handshake_And_BidirectionalAead_Succeeds_And_DetectsTampering()
+    {
+        byte[] serverPayload = Encoding.UTF8.GetBytes("muse-vm-hello");
+        var initiator = new NoiseXXInitiator();
+        var responder = new NoiseXXResponder(serverPayload);
+
+        initiator.Initialize();
+        responder.Initialize();
+
+        byte[] msg1 = initiator.WriteMessage1();
+        byte[] msg2 = responder.ReadMessage1AndWriteMessage2(msg1);
+        byte[] receivedPayload = initiator.ReadMessage2(msg2);
+        Assert.Equal(serverPayload, receivedPayload);
+
+        byte[] msg3 = initiator.WriteMessage3();
+        responder.ReadMessage3(msg3);
+
+        Assert.Equal(initiator.HandshakeHash, responder.HandshakeHash);
+
+        var (cSend, cRecv) = initiator.Split();
+        var (sSend, sRecv) = responder.Split();
+        using (cSend)
+        using (cRecv)
+        using (sSend)
+        using (sRecv)
+        {
+            byte[] pt1 = Encoding.UTF8.GetBytes("bonjour muse");
+            byte[] ct1 = cSend.EncryptWithAd(ReadOnlySpan<byte>.Empty, pt1);
+            Assert.Equal(pt1, sRecv.DecryptWithAd(ReadOnlySpan<byte>.Empty, ct1));
+
+            byte[] pt2 = Encoding.UTF8.GetBytes("salut depuis la VM");
+            byte[] ct2 = sSend.EncryptWithAd(ReadOnlySpan<byte>.Empty, pt2);
+            Assert.Equal(pt2, cRecv.DecryptWithAd(ReadOnlySpan<byte>.Empty, ct2));
+
+            // Tampered ciphertext must throw NoiseProtocolException and poison cipher state
+            byte[] ct3 = sSend.EncryptWithAd(ReadOnlySpan<byte>.Empty, pt2);
+            ct3[0] ^= 0xFF;
+            Assert.Throws<NoiseProtocolException>(() => cRecv.DecryptWithAd(ReadOnlySpan<byte>.Empty, ct3));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. NoiseProto & NoiseTransport fragmentation, multiplexing & round-trip
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void NoiseTransport_RoundTrips_LargeFragmentedRequest_StreamChunks_And_Response()
+    {
+        var initiator = new NoiseXXInitiator();
+        var responder = new NoiseXXResponder();
+        initiator.Initialize();
+        responder.Initialize();
+        byte[] m1 = initiator.WriteMessage1();
+        byte[] m2 = responder.ReadMessage1AndWriteMessage2(m1);
+        initiator.ReadMessage2(m2);
+        byte[] m3 = initiator.WriteMessage3();
+        responder.ReadMessage3(m3);
+
+        var (cSend, cRecv) = initiator.Split();
+        var (sSend, sRecv) = responder.Split();
+        using var transport = new NoiseTransport(cSend, cRecv);
+        using (sSend)
+        using (sRecv)
+        {
+            // Payload > 65489 bytes forces multi-chunk NoiseTransportFrame fragmentation (2+ chunks)
+            byte[] largeBody = new byte[NoiseProto.MaxChunkPayload + 4096];
+            Random.Shared.NextBytes(largeBody);
+
+            var (streamId, encFrames) = transport.EncryptHttpRequest(
+                "POST",
+                "/api/gadget/identity",
+                largeBody,
+                MuseServiceType.ServiceGadget,
+                new[] { new MuseHeader("x-app-id", "musegadget") });
+
+            Assert.Equal(1, streamId);
+            Assert.True(encFrames.Count >= 2);
+
+            var serverDecoder = new NoiseFrameDecoder();
+            byte[]? assembled = null;
+            foreach (byte[] ct in encFrames)
+            {
+                byte[] plain = sRecv.DecryptWithAd(ReadOnlySpan<byte>.Empty, ct);
+                assembled = serverDecoder.Decode(plain);
+            }
+            Assert.NotNull(assembled);
+
+            var (svc, svcPayload) = NoiseProto.DecodeServiceRequest(assembled!);
+            Assert.Equal(MuseServiceType.ServiceGadget, svc);
+            MuseServiceFrame decodedReq = NoiseProto.DecodeServiceFrame(svcPayload);
+            Assert.Equal(MuseFrameKind.Request, decodedReq.Kind);
+            Assert.Equal(streamId, decodedReq.StreamId);
+            Assert.Equal("POST", decodedReq.Request!.Verb);
+            Assert.Equal("/api/gadget/identity", decodedReq.Request.Path);
+            Assert.True(decodedReq.Request.EndBody);
+            Assert.Equal(largeBody, decodedReq.Request.Body);
+
+            // Server sends fragmented ServiceResponse back to client
+            byte[] respBody = Encoding.UTF8.GetBytes("{\"ok\":true}");
+            var respFrame = new MuseServiceFrame(
+                streamId,
+                MuseFrameKind.Response,
+                Response: new MuseApplicationResponse(200, new[] { new MuseHeader("content-type", "application/json") }, respBody, EndBody: true));
+            byte[] respBytes = NoiseProto.EncodeServiceResponse(NoiseProto.EncodeServiceFrame(respFrame));
+            List<byte[]> protoRespFrames = NoiseProto.EncodeNoiseFrames(respBytes);
+            Assert.Single(protoRespFrames);
+
+            byte[] encResp = sSend.EncryptWithAd(ReadOnlySpan<byte>.Empty, protoRespFrames[0]);
+            MuseServiceFrame? clientFrame = transport.DecryptFrame(encResp);
+            Assert.NotNull(clientFrame);
+            Assert.Equal(MuseFrameKind.Response, clientFrame!.Kind);
+            Assert.Equal(200, clientFrame.Response!.Status);
+            Assert.Equal(respBody, clientFrame.Response.Body);
+
+            // BodyChunk + Reset round-trip
+            List<byte[]> chunkFrames = transport.EncryptBodyChunk(streamId, Encoding.UTF8.GetBytes("{\"a\":1}\n"), endBody: false);
+            byte[] chunkPlain = sRecv.DecryptWithAd(ReadOnlySpan<byte>.Empty, chunkFrames[0]);
+            byte[]? chunkAsm = serverDecoder.Decode(chunkPlain);
+            var (_, chunkPayload) = NoiseProto.DecodeServiceRequest(chunkAsm!);
+            MuseServiceFrame chunkDecoded = NoiseProto.DecodeServiceFrame(chunkPayload);
+            Assert.Equal(MuseFrameKind.BodyChunk, chunkDecoded.Kind);
+            Assert.Equal("{\"a\":1}\n", Encoding.UTF8.GetString(chunkDecoded.BodyChunk!.Data));
+
+            List<byte[]> resetFrames = transport.EncryptReset(streamId, MuseServiceType.ServiceDaemon, "bye", MuseResetCode.Cancelled);
+            byte[] resetPlain = sRecv.DecryptWithAd(ReadOnlySpan<byte>.Empty, resetFrames[0]);
+            var (_, resetPayload) = NoiseProto.DecodeServiceRequest(serverDecoder.Decode(resetPlain)!);
+            MuseServiceFrame resetDecoded = NoiseProto.DecodeServiceFrame(resetPayload);
+            Assert.Equal(MuseFrameKind.Reset, resetDecoded.Kind);
+            Assert.Equal(MuseResetCode.Cancelled, resetDecoded.Reset!.Code);
+            Assert.Equal("bye", resetDecoded.Reset.Reason);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. MuseCredentialStore compatibility with musegadget JSON schema
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void CredentialStore_LoadsAndSaves_MuseGadgetSchema_And_ResolvesDeviceId()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "musetablet-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new MuseCredentialStore(dir);
+            Assert.Null(store.LoadPairing());
+            Assert.Null(store.LoadIdentity());
+
+            store.SaveIdentity(new MuseIdentityRecord { Mac = "AA:BB:CC:DD:EE:FF" });
+            store.SavePairing(new MusePairingRecord
+            {
+                AccessToken = "tok-access-1",
+                RefreshToken = "hatch_refresh:tok-refresh-1",
+                Username = "mathias",
+                ApiUrlV2 = "https://api.muse.ai",
+                NoiseHost = "hatch.metaaivm.com",
+                NodeId = "node-123",
+                PreferredVmId = "vm-42",
+            });
+
+            MuseIdentityRecord? loadedId = store.LoadIdentity();
+            MusePairingRecord? loadedPairing = store.LoadPairing();
+
+            Assert.NotNull(loadedId);
+            Assert.Equal("hatch-link:aa:bb:cc:dd:ee:ff", store.ResolveDeviceId());
+            Assert.NotNull(loadedPairing);
+            Assert.Equal("mathias", loadedPairing!.Username);
+            Assert.Equal("vm-42", loadedPairing.PreferredVmId);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. MuseApiClient: fetch_vms, hatch_refresh deduplication & 401 auto-refresh
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task MuseApiClient_AutoRefreshesOn401_DeduplicatesRefreshPrefix_And_PersistsTokens()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "musetablet-api-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new MuseCredentialStore(dir);
+            store.SaveIdentity(new MuseIdentityRecord { Mac = "11:22:33:44:55:66" });
+            store.SavePairing(new MusePairingRecord
+            {
+                AccessToken = "expired-access",
+                RefreshToken = "hatch_refresh:my-raw-refresh",
+                NodeId = "node-1",
+                ApiUrlV2 = "https://api.muse.ai",
+            });
+            File.WriteAllText(store.SdkTokenPath, "mgst_fake_token");
+
+            string? capturedRefreshAuth = null;
+            string? capturedRefreshBody = null;
+            int fetchCount = 0;
+
+            var handler = new StubHttpHandler(async (req, ct) =>
+            {
+                if (req.RequestUri!.AbsolutePath == "/fetch_vms")
+                {
+                    fetchCount++;
+                    string auth = req.Headers.Authorization?.ToString() ?? "";
+                    if (auth == "Bearer expired-access")
+                    {
+                        return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                    }
+                    Assert.Equal("Bearer fresh-access", auth);
+                    string vmsJson = """
+                        {
+                          "vm_list": [
+                            { "vm_id": "vm-1", "vm_name": "Primary", "vm_ws_url": "wss://hatch.metaaivm.com/v1/noise", "vm_auth_token": "vm-tok-1", "default": true }
+                          ]
+                        }
+                        """;
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(vmsJson, Encoding.UTF8, "application/json"),
+                    };
+                }
+
+                if (req.RequestUri.AbsolutePath == "/device_token/refresh")
+                {
+                    capturedRefreshAuth = req.Headers.Authorization?.ToString();
+                    capturedRefreshBody = await req.Content!.ReadAsStringAsync(ct);
+                    string refreshJson = """
+                        { "payload": { "access_token": "fresh-access", "refresh_token": "fresh-refresh" } }
+                        """;
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(refreshJson, Encoding.UTF8, "application/json"),
+                    };
+                }
+
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+
+            using var api = new MuseApiClient(new HttpClient(handler));
+            MuseVmInfo vm = await api.ResolveActiveVmAsync(store);
+
+            Assert.Equal("vm-1", vm.VmId);
+            Assert.Equal("vm-tok-1", vm.VmAuthToken);
+            Assert.Equal(2, fetchCount);
+            // Prefix must NOT be doubled as hatch_refresh:hatch_refresh:...
+            Assert.Equal("Bearer hatch_refresh:my-raw-refresh", capturedRefreshAuth);
+            Assert.Contains("hatch-link:11:22:33:44:55:66", capturedRefreshBody);
+            Assert.Contains("mgst_fake_token", capturedRefreshBody);
+
+            MusePairingRecord? persisted = store.LoadPairing();
+            Assert.Equal("fresh-access", persisted!.AccessToken);
+            Assert.Equal("fresh-refresh", persisted.RefreshToken);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. MuseAvatarSync: /api/gadget/identity parsing, rendition sizing & cache
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task MuseAvatarSync_SelectsRendition_DownloadsOnce_And_SkipsUnchangedRevision()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "musetablet-avatar-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new MuseCredentialStore(dir);
+            byte[] fakeWebp = new byte[] { 0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00 };
+            int downloadCalls = 0;
+            string? requestedImageUrl = null;
+
+            var handler = new StubHttpHandler((req, _) =>
+            {
+                downloadCalls++;
+                requestedImageUrl = req.RequestUri!.ToString();
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(fakeWebp),
+                });
+            });
+
+            string identityJson = """
+                {
+                  "result": {
+                    "name": "Nova",
+                    "updated_ms": 1740000001234,
+                    "avatar": {
+                      "image": {
+                        "light": "https://cdn.muse.ai/avatar/123?sig=abc",
+                        "dark": "https://cdn.muse.ai/avatar/123-dark?sig=abc"
+                      },
+                      "still_renditions": [128, 256, 512, 1024]
+                    }
+                  }
+                }
+                """;
+
+            var fakeSession = new FakeMuseNoiseSession(identityJson);
+            var sync = new MuseAvatarSync(store, new HttpClient(handler));
+
+            var first = await sync.SyncAsync(fakeSession, targetSize: 400);
+            Assert.True(first.Updated);
+            Assert.Equal("Nova", first.MuseName);
+            Assert.Equal(fakeWebp, first.ImageBytes);
+            Assert.Equal("https://cdn.muse.ai/avatar/123-dark?sig=abc&size=512&format=webp", requestedImageUrl);
+            Assert.Equal(1, downloadCalls);
+            Assert.Equal(MuseServiceType.ServiceGadget, fakeSession.LastRequestService);
+
+            // Second sync with identical updated_ms must hit local cache without HTTP download
+            var second = await sync.SyncAsync(fakeSession, targetSize: 400);
+            Assert.False(second.Updated);
+            Assert.Equal("Nova", second.MuseName);
+            Assert.Equal(fakeWebp, second.ImageBytes);
+            Assert.Equal(1, downloadCalls);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. MuseVoiceCall: full NDJSON voice lifecycle, barge-in & end-call cleanup
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task MuseVoiceCall_RunsRealtimeLifecycle_BargeIn_And_SendsEndCall()
+    {
+        var fakeStream = new FakeMuseStream(status: 200);
+        var fakeSession = new FakeMuseNoiseSession("{}", fakeStream);
+        var sink = new RecordingAudioSink();
+
+        var call = new MuseVoiceCall(fakeSession, "hatch-link:aa:bb:cc:dd:ee:ff", halfDuplex: false, micThreshold: 100);
+        var states = new List<MuseCallState>();
+        var transcripts = new List<(string Text, bool Final)>();
+        double maxRms = 0;
+
+        call.StateChanged += s => states.Add(s);
+        call.TranscriptReceived += (t, f) => transcripts.Add((t, f));
+        call.SpeechRms += r => maxRms = Math.Max(maxRms, r);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Task<string> runTask = call.RunAsync(sink, cts.Token);
+
+        // Wait until admission + capability offer are sent by client
+        await fakeStream.WaitSentCountAsync(2, cts.Token);
+        Assert.Contains("hatch.voice.call.start", fakeStream.SentLines[0]);
+        Assert.Contains("hatch.voice.capability.offer", fakeStream.SentLines[1]);
+
+        // Server signals session ready
+        fakeStream.PushServerEvent("""{"type":"hatch.voice.session","session_id":"sess-99","thread_id":"thr-7"}""");
+        await WaitUntilAsync(() => call.SessionId == "sess-99", cts.Token);
+        Assert.Equal("thr-7", call.ThreadId);
+
+        // Push loud mic PCM frame (24 kHz, 40 ms) and verify input_audio_buffer.append is transmitted
+        byte[] loudMic = CreateTonePcm16(samples: MuseVoiceCall.FrameSamples, amplitude: 4000);
+        call.PushMicPcm24k(loudMic);
+        await fakeStream.WaitSentCountAsync(3, cts.Token);
+        Assert.Contains("input_audio_buffer.append", fakeStream.SentLines[2]);
+
+        // Server starts a response with audio delta + live transcript
+        fakeStream.PushServerEvent("""{"type":"response.created","response":{"id":"resp-42"}}""");
+        byte[] speakerPcm = CreateTonePcm16(samples: 480, amplitude: 3000);
+        string audioB64 = Convert.ToBase64String(speakerPcm);
+        fakeStream.PushServerEvent($"{{\"type\":\"continuous_audio_video.delta\",\"audio_delta\":{{\"audio_frames\":\"{audioB64}\"}}}}");
+        fakeStream.PushServerEvent("""{"type":"response.output_audio_transcript.delta","delta":"Bonjour "}""");
+        fakeStream.PushServerEvent("""{"type":"response.output_audio_transcript.done","transcript":"Bonjour Mathias !"}""");
+
+        await WaitUntilAsync(() => sink.TotalBytes >= speakerPcm.Length && transcripts.Any(t => t.Final), cts.Token);
+        Assert.True(maxRms > 0.1);
+        Assert.Contains(states, s => s == MuseCallState.Speaking);
+        Assert.Contains(transcripts, t => t.Final && t.Text == "Bonjour Mathias !");
+
+        // Trigger barge-in -> must flush speaker sink and send response.cancel for resp-42
+        int beforeBargeCount = fakeStream.SentLines.Count;
+        await call.BargeInAsync(sink, cts.Token);
+        Assert.True(sink.FlushCount >= 1);
+        await WaitUntilAsync(() => fakeStream.SentLines.Skip(beforeBargeCount).Any(l => l.Contains("response.cancel") && l.Contains("resp-42")), cts.Token);
+
+        // Server sends session_control stop -> clean end + POST /voice/end-call
+        fakeStream.PushServerEvent("""{"type":"conversation.item.added","item":{"type":"session_control","name":"stop"}}""");
+        string reason = await runTask;
+
+        Assert.Equal("remote_stop", reason);
+        Assert.True(call.EndCallAcknowledged);
+        Assert.Contains(fakeSession.Requests, r => r.Method == "POST" && r.Path == "/voice/end-call");
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. MuseAvatarSync over ServiceGadget relative path (real Muse API shape)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task MuseAvatarSync_DownloadsRelativeAvatarOverServiceGadget()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "musetablet-avatar-rel-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new MuseCredentialStore(dir);
+            byte[] fakePng = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+            string identityJson = """
+                {
+                  "ok": true,
+                  "result": {
+                    "name": "Bob",
+                    "updated_ms": 1794455976300,
+                    "avatar": {
+                      "image": {
+                        "light": "/api/gadget/identity/avatar?variant=base&media=image&appearance=light",
+                        "dark": "/api/gadget/identity/avatar?variant=base&media=image&appearance=dark"
+                      }
+                    }
+                  }
+                }
+                """;
+
+            var fakeSession = new FakeMuseNoiseSession(identityJson, customHandler: (method, path, service) =>
+            {
+                if (path == "/api/gadget/identity/avatar?variant=base&media=image&appearance=dark"
+                    && service == MuseServiceType.ServiceGadget)
+                {
+                    return new MuseHttpReply(200, Array.Empty<MuseHeader>(), fakePng);
+                }
+                return null;
+            });
+
+            var sync = new MuseAvatarSync(store);
+            var res = await sync.SyncAsync(fakeSession);
+
+            Assert.True(res.Updated);
+            Assert.Equal("Bob", res.MuseName);
+            Assert.Equal(fakePng, res.ImageBytes);
+            Assert.Contains(fakeSession.Requests, r =>
+                r.Method == "GET"
+                && r.Path == "/api/gadget/identity/avatar?variant=base&media=image&appearance=dark"
+                && r.Service == MuseServiceType.ServiceGadget);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. MuseVoiceNoteClient: WAV encoding + /chat/subscribe + /chat/stream + TTS
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task MuseVoiceNoteClient_SendsWav_StreamsReply_And_FetchesTtsFallback()
+    {
+        byte[] pcm = CreateTonePcm16(samples: 960, amplitude: 2000);
+        byte[] wav = MuseVoiceNoteClient.BuildWavPcm16Mono(pcm, 24000);
+        Assert.Equal("RIFF", Encoding.ASCII.GetString(wav, 0, 4));
+        Assert.Equal("WAVE", Encoding.ASCII.GetString(wav, 8, 4));
+        Assert.Equal(44 + pcm.Length, wav.Length);
+
+        var subStream = new FakeMuseStream(status: 200);
+        byte[] fakeMp3 = new byte[] { 0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00 };
+
+        var fakeSession = new FakeMuseNoiseSession("{}", subStream, customHandler: (method, path, _) =>
+        {
+            if (method == "POST" && path == "/chat/stream")
+            {
+                subStream.PushServerEvent("""{"type":"event","event":"delta.text_append","payload":{"session_id":"s1","message_id":"msg-asst-1","reply_to_message_id":"msg-user-1","text":"Salut "}}""");
+                subStream.PushServerEvent("""{"type":"event","event":"delta.message_done","payload":{"session_id":"s1","message_id":"msg-asst-1","reply_to_message_id":"msg-user-1","display_text":"Salut Mathias !"}}""");
+                subStream.PushServerEvent("""{"type":"event","event":"task.status","payload":{"session_id":"s1","reply_to_message_id":"msg-user-1","status":"completed"}}""");
+                return new MuseHttpReply(200, Array.Empty<MuseHeader>(), Encoding.UTF8.GetBytes("""{"ok":true,"result":{"message_id":"msg-user-1","session_id":"s1"}}"""));
+            }
+            if (method == "GET" && path == "/api/voice/tts-stream?message_id=msg-asst-1")
+            {
+                return new MuseHttpReply(404, Array.Empty<MuseHeader>(), Array.Empty<byte>());
+            }
+            if (method == "GET" && path == "/voice/tts-stream?message_id=msg-asst-1")
+            {
+                return new MuseHttpReply(200, Array.Empty<MuseHeader>(), fakeMp3);
+            }
+            return null;
+        });
+
+        var client = new MuseVoiceNoteClient();
+        var seen = new List<(string Text, bool Final)>();
+        client.TranscriptReceived += (t, f) => seen.Add((t, f));
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        MuseVoiceNoteReply reply = await client.SendVoiceAndWaitReplyAsync(fakeSession, "gadget-540d1e", wav, ct: cts.Token);
+
+        Assert.Equal("msg-asst-1", reply.MessageId);
+        Assert.Equal("Salut Mathias !", reply.Text);
+        Assert.Equal(fakeMp3, reply.Mp3Audio);
+        Assert.Contains(seen, x => x.Final && x.Text == "Salut Mathias !");
+        Assert.Contains(fakeSession.Requests, r => r.Method == "POST" && r.Path == "/chat/subscribe");
+        Assert.Contains(fakeSession.Requests, r => r.Method == "POST" && r.Path == "/chat/stream");
+        Assert.Contains(fakeSession.Requests, r => r.Method == "GET" && r.Path == "/voice/tts-stream?message_id=msg-asst-1");
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. MuseLiveLink: link.register, length-prefixed framing & multi-message side chat
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void MuseLiveLink_EncodesRegisterWithFaceExpression_And_DecodesFragmentedFrames()
+    {
+        var reg = MuseLiveLink.BuildRegisterMessage("req-1", "gadget-540d1e", "MuseTablet");
+        byte[] framed = MuseLiveLink.EncodeLengthPrefixedJson(reg);
+
+        // Split across 3 arbitrary chunks to verify reassembly
+        var decoder = new MuseLiveLink.LengthPrefixedDecoder();
+        Assert.Empty(decoder.Feed(framed[..2]));
+        Assert.Empty(decoder.Feed(framed[2..15]));
+        List<string> msgs = decoder.Feed(framed[15..]);
+
+        Assert.Single(msgs);
+        Assert.Contains("\"link.register\"", msgs[0]);
+        Assert.Contains("\"device.guide\"", msgs[0]);
+        Assert.Contains("\"face.set_expression\"", msgs[0]);
+        Assert.Contains("\"gadget-540d1e\"", msgs[0]);
+    }
+
+    [Fact]
+    public void MuseLiveLink_DeviceGuide_CreatesDefault_ReloadsCustom_And_CapsAt4096Bytes()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "musetablet-guide-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new MuseCredentialStore(dir);
+            using var api = new MuseApiClient();
+            var link = new MuseLiveLink(store, api, new MuseAvatarSync(store));
+
+            using JsonDocument invokeDoc = JsonDocument.Parse("""{"method":"link.invoke","id":"inv-1","command":"device.guide","params":{}}""");
+            var res1 = link.ExecuteCommand("device.guide", invokeDoc.RootElement);
+            Assert.Equal(true, res1["ok"]);
+            Assert.True(File.Exists(store.GuidePath));
+
+            var payload1 = Assert.IsType<Dictionary<string, object?>>(res1["payload"]);
+            Assert.Equal("markdown", payload1["format"]);
+            Assert.Contains("Patate", (string)payload1["guide"]!);
+            Assert.Contains("face.set_expression", (string)payload1["guide"]!);
+
+            // Custom oversized guide with multi-byte UTF-8 characters must be truncated safely <= 4096 bytes
+            string custom = "# Ma personnalité\n" + new string('é', 3000);
+            File.WriteAllText(store.GuidePath, custom, new UTF8Encoding(false));
+
+            var res2 = link.ExecuteCommand("device.guide", invokeDoc.RootElement);
+            var payload2 = Assert.IsType<Dictionary<string, object?>>(res2["payload"]);
+            string loaded = (string)payload2["guide"]!;
+            Assert.StartsWith("# Ma personnalité", loaded);
+            Assert.True(Encoding.UTF8.GetByteCount(loaded) <= MuseCredentialStore.MaxGuideUtf8Bytes);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void MuseVoiceNoteClient_PitchShift_PreservesLength_And_ProducesHigherFrequencyTone()
+    {
+        // 0.25 s tone at 440 Hz, 24 kHz mono PCM16LE
+        int samples = 6000;
+        byte[] pcm = new byte[samples * 2];
+        for (int i = 0; i < samples; i++)
+        {
+            short s = (short)(Math.Sin(2.0 * Math.PI * 440.0 * i / 24000.0) * 12000.0);
+            pcm[i * 2] = (byte)(s & 0xFF);
+            pcm[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+        }
+
+        byte[] shifted = MuseVoiceNoteClient.ApplyPitchShiftPcm16(pcm, 24000, 1.26f);
+        Assert.Equal(pcm.Length, shifted.Length);
+
+        // Count zero-crossings in the second half (past STFT startup) -> higher pitch means more zero-crossings
+        static int CountZeroCrossings(byte[] buf, int startSample)
+        {
+            int zc = 0;
+            short prev = 0;
+            for (int i = startSample; i < buf.Length / 2; i++)
+            {
+                short cur = (short)(buf[i * 2] | (buf[i * 2 + 1] << 8));
+                if (i > startSample && ((prev < 0 && cur >= 0) || (prev >= 0 && cur < 0))) zc++;
+                prev = cur;
+            }
+            return zc;
+        }
+
+        int origZc = CountZeroCrossings(pcm, 2500);
+        int shiftedZc = CountZeroCrossings(shifted, 2500);
+        Assert.True(shiftedZc > origZc * 1.15, $"Expected higher pitch zero-crossings ({shiftedZc} vs {origZc})");
+    }
+
+    [Fact]
+    public void MuseLiveLink_FiltersSideChat_And_EmitsMultiMessageRepliesInOrder()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "musetablet-link-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new MuseCredentialStore(dir);
+            using var api = new MuseApiClient();
+            string sideUuid = MuseLiveLink.NormalizeSideChatUuid("muse-tablet", "gadget-540d1e");
+            Assert.True(Guid.TryParse(sideUuid, out _));
+            Assert.Equal(sideUuid, MuseLiveLink.NormalizeSideChatUuid("muse-tablet", "gadget-540d1e"));
+
+            var link = new MuseLiveLink(store, api, new MuseAvatarSync(store), sideChatSessionId: sideUuid);
+
+            var completed = new List<MuseAssistantReply>();
+            link.AssistantReplyCompleted += r => completed.Add(r);
+
+            var buffers = new System.Collections.Concurrent.ConcurrentDictionary<string, StringBuilder>();
+
+            // Event from main chat (different session_id) must be ignored
+            link.ProcessChatEventLine(
+                """{"type":"event","event":"delta.message_done","payload":{"session_id":"00000000-0000-0000-0000-000000000001","message_id":"m-other","display_text":"Ignoré"}}""",
+                buffers);
+
+            // Message 1 of Bob's multi-step turn in muse-tablet side chat
+            link.ProcessChatEventLine(
+                $"{{\"type\":\"event\",\"event\":\"delta.message_done\",\"payload\":{{\"session_id\":\"{sideUuid}\",\"message_id\":\"m-1\",\"display_text\":\"Bonne question, je regarde.\"}}}}",
+                buffers);
+
+            // Duplicate delivery of Message 1 must be deduplicated
+            link.ProcessChatEventLine(
+                $"{{\"type\":\"event\",\"event\":\"message.assistant\",\"payload\":{{\"session_id\":\"{sideUuid}\",\"message_id\":\"m-1\",\"display_text\":\"Bonne question, je regarde.\"}}}}",
+                buffers);
+
+            // Message 2 arriving later after Bob's background tool call
+            link.ProcessChatEventLine(
+                $"{{\"type\":\"event\",\"event\":\"delta.message_done\",\"payload\":{{\"session_id\":\"{sideUuid}\",\"message_id\":\"m-2\",\"display_text\":\"Oui, tu peux changer ma voix !\"}}}}",
+                buffers);
+
+            Assert.Equal(2, completed.Count);
+            Assert.Equal("m-1", completed[0].MessageId);
+            Assert.Equal("Bonne question, je regarde.", completed[0].Text);
+            Assert.Equal("m-2", completed[1].MessageId);
+            Assert.Equal("Oui, tu peux changer ma voix !", completed[1].Text);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 15. OpenWakeWordEngine: loads embedded ONNX models, rejects silence & pure tone
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void OpenWakeWordEngine_LoadsEmbeddedModels_And_RejectsSilenceAndTone()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "musetablet-oww-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            using var engine = OpenWakeWordEngine.CreateDefault(dir, threshold: 0.55f, patience: 2);
+            Assert.Equal("hey_patate", engine.ModelName);
+
+            // 3 seconds of silence must never trigger
+            byte[] silence = new byte[OpenWakeWordEngine.SampleRate * 2 * 3];
+            var (silDetected, silScore) = engine.FeedPcm16Bytes(silence);
+            Assert.False(silDetected);
+            Assert.InRange(silScore, 0.0f, 0.25f);
+
+            // 3 seconds of 440 Hz tone must never trigger
+            engine.Reset();
+            byte[] tone = CreateTonePcm16(OpenWakeWordEngine.SampleRate * 3, amplitude: 8000);
+            var (toneDetected, toneScore) = engine.FeedPcm16Bytes(tone);
+            Assert.False(toneDetected);
+            Assert.InRange(toneScore, 0.0f, 0.35f);
+
+            // Wake chime helper produces valid non-empty PCM16 24kHz audio
+            byte[] chime = MuseWakeWordListener.BuildWakeChimePcm24k();
+            Assert.True(chime.Length > 4000);
+            Assert.Equal(0, chime.Length % 2);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void MuseTabletForm_LooksLikeQuestion_DetectsFrenchQuestions()
+    {
+        Assert.True(MuseTablet.UI.MuseTabletForm.LooksLikeQuestion("Tu veux que je lance un minuteur ?"));
+        Assert.True(MuseTablet.UI.MuseTabletForm.LooksLikeQuestion("Alors, tu la voudrais comment ? »"));
+        Assert.True(MuseTablet.UI.MuseTabletForm.LooksLikeQuestion("Super ! Et sinon, tu as besoin d'autre chose ? 🙂"));
+        Assert.False(MuseTablet.UI.MuseTabletForm.LooksLikeQuestion("C'est noté, bonne soirée !"));
+        Assert.False(MuseTablet.UI.MuseTabletForm.LooksLikeQuestion(""));
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers & Fakes
+    // -------------------------------------------------------------------------
+
+    private static byte[] CreateTonePcm16(int samples, short amplitude)
+    {
+        byte[] buf = new byte[samples * 2];
+        for (int i = 0; i < samples; i++)
+        {
+            short v = (short)(Math.Sin(2.0 * Math.PI * i / 24.0) * amplitude);
+            buf[i * 2] = (byte)(v & 0xFF);
+            buf[i * 2 + 1] = (byte)((v >> 8) & 0xFF);
+        }
+        return buf;
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> predicate, CancellationToken ct)
+    {
+        while (!predicate())
+        {
+            ct.ThrowIfCancellationRequested();
+            await Task.Delay(15, ct);
+        }
+    }
+
+    private sealed class StubHttpHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _fn;
+        public StubHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> fn) => _fn = fn;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => _fn(request, cancellationToken);
+    }
+
+    private sealed class RecordingAudioSink : IMuseAudioSink
+    {
+        public int TotalBytes { get; private set; }
+        public int FlushCount { get; private set; }
+        public void WritePcm24k(byte[] pcm24k) => TotalBytes += pcm24k.Length;
+        public void Flush() => FlushCount++;
+    }
+
+    private sealed class FakeMuseStream : IMuseStream
+    {
+        private readonly int _status;
+        private readonly Channel<string> _incoming = Channel.CreateUnbounded<string>();
+        private readonly List<string> _sent = new();
+        private readonly object _lock = new();
+
+        public long StreamId => 1;
+        public IReadOnlyList<string> SentLines
+        {
+            get { lock (_lock) return _sent.ToList(); }
+        }
+
+        public FakeMuseStream(int status) => _status = status;
+
+        public void PushServerEvent(string jsonLine) => _incoming.Writer.TryWrite(jsonLine);
+
+        public Task<int> WaitResponseStatusAsync(CancellationToken ct) => Task.FromResult(_status);
+
+        public Task SendBodyAsync(byte[] data, bool endBody = false, CancellationToken ct = default)
+        {
+            string text = Encoding.UTF8.GetString(data);
+            lock (_lock)
+            {
+                foreach (string line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    _sent.Add(line.Trim());
+                }
+            }
+            return Task.CompletedTask;
+        }
+
+        public async Task WaitSentCountAsync(int expectedCount, CancellationToken ct)
+        {
+            while (true)
+            {
+                lock (_lock)
+                {
+                    if (_sent.Count >= expectedCount) return;
+                }
+                ct.ThrowIfCancellationRequested();
+                await Task.Delay(10, ct);
+            }
+        }
+
+        public async IAsyncEnumerable<byte[]> ReadChunksAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await foreach (string line in _incoming.Reader.ReadAllAsync(ct))
+            {
+                yield return Encoding.UTF8.GetBytes(line + "\n");
+            }
+        }
+
+        public async IAsyncEnumerable<string> ReadLinesAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await foreach (string line in _incoming.Reader.ReadAllAsync(ct))
+            {
+                yield return line;
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            _incoming.Writer.TryComplete();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class FakeMuseNoiseSession : IMuseNoiseSession
+    {
+        private readonly string _identityJson;
+        private readonly FakeMuseStream? _stream;
+        private readonly Func<string, string, MuseServiceType, MuseHttpReply?>? _customHandler;
+
+        public bool IsOpen => true;
+        public MuseServiceType LastRequestService { get; private set; }
+        public List<(string Method, string Path, MuseServiceType Service)> Requests { get; } = new();
+
+        public FakeMuseNoiseSession(
+            string identityJson,
+            FakeMuseStream? stream = null,
+            Func<string, string, MuseServiceType, MuseHttpReply?>? customHandler = null)
+        {
+            _identityJson = identityJson;
+            _stream = stream;
+            _customHandler = customHandler;
+        }
+
+        public Task<MuseHttpReply> RequestAsync(
+            string method,
+            string path,
+            byte[]? body = null,
+            MuseServiceType service = MuseServiceType.ServiceDaemon,
+            IReadOnlyList<MuseHeader>? headers = null,
+            CancellationToken ct = default)
+        {
+            LastRequestService = service;
+            Requests.Add((method, path, service));
+            if (_customHandler?.Invoke(method, path, service) is { } custom)
+            {
+                return Task.FromResult(custom);
+            }
+            byte[] replyBody = path == "/api/gadget/identity"
+                ? Encoding.UTF8.GetBytes(_identityJson)
+                : Encoding.UTF8.GetBytes("{\"ok\":true}");
+            return Task.FromResult(new MuseHttpReply(200, Array.Empty<MuseHeader>(), replyBody));
+        }
+
+        public Task<IMuseStream> StartStreamRequestAsync(
+            string method,
+            string path,
+            MuseServiceType service = MuseServiceType.ServiceDaemon,
+            IReadOnlyList<MuseHeader>? headers = null,
+            CancellationToken ct = default)
+        {
+            Requests.Add((method, path, service));
+            return Task.FromResult<IMuseStream>(_stream ?? new FakeMuseStream(200));
+        }
+
+        public Task<IMuseStream> StartHttpStreamAsync(
+            string method,
+            string path,
+            byte[]? body = null,
+            MuseServiceType service = MuseServiceType.ServiceDaemon,
+            IReadOnlyList<MuseHeader>? headers = null,
+            CancellationToken ct = default)
+        {
+            Requests.Add((method, path, service));
+            return Task.FromResult<IMuseStream>(_stream ?? new FakeMuseStream(200));
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+}

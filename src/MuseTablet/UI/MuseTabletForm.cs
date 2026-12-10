@@ -1,0 +1,741 @@
+using System.Diagnostics;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Threading.Channels;
+using System.Windows.Forms;
+using MuseTablet.Muse;
+using SkiaSharp.Views.Desktop;
+
+namespace MuseTablet.UI;
+
+internal sealed class MuseTabletForm : Form
+{
+    [DllImport("kernel32.dll")]
+    private static extern uint SetThreadExecutionState(uint esFlags);
+
+    private const uint EsContinuous = 0x80000000;
+    private const uint EsDisplayRequired = 0x00000002;
+    private const uint EsSystemRequired = 0x00000001;
+
+    private readonly MuseCredentialStore _store;
+    private readonly MuseApiClient _api = new();
+    private readonly MuseAvatarSync _avatarSync;
+    private readonly MuseCanvasRenderer _renderer = new();
+    private readonly MuseTabletSensors _sensors = new();
+    private readonly MuseSpeaker _speaker = new();
+    private readonly MuseVoiceNoteClient _ttsPlayer = new();
+    private readonly SKControl _canvas;
+    private readonly System.Windows.Forms.Timer _frameTimer;
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private readonly string? _requestedVmId;
+    private readonly string? _sideChatSessionId;
+    private readonly string _displayName;
+    private readonly bool _wakeWordEnabled;
+    private readonly float _wakeThreshold;
+
+    private readonly Channel<MuseAssistantReply> _ttsQueue = Channel.CreateBounded<MuseAssistantReply>(new BoundedChannelOptions(16)
+    {
+        SingleReader = true,
+        SingleWriter = false,
+        FullMode = BoundedChannelFullMode.DropOldest,
+    });
+    private readonly CancellationTokenSource _appCts = new();
+
+    private MuseLiveLink? _liveLink;
+    private MuseWakeWordListener? _wakeListener;
+    private Task? _ttsWorkerTask;
+    private double _prevSec;
+    private volatile bool _recording;
+    private volatile bool _isFollowUpListening;
+    private volatile bool _heardSpeechInRecording;
+    private volatile bool _speaking;
+    private volatile bool _agentBusy;
+    private volatile bool _faceDown;
+    private CancellationTokenSource? _recordCts;
+    private CancellationTokenSource? _playbackCts;
+    private TaskCompletionSource? _finishRecordingTcs;
+    private Point _downPoint;
+    private DateTime _downAt;
+    private bool _pointerDown;
+    private DateTime _lastQuitTap = DateTime.MinValue;
+
+    public MuseTabletForm(
+        MuseCredentialStore store,
+        Size? windowSize,
+        string? vmId,
+        string? sideChatSessionId,
+        bool useEveFace = true,
+        float pitchFactor = MuseVoiceNoteClient.DefaultPitchFactor,
+        bool wakeWordEnabled = true,
+        float wakeThreshold = 0.60f,
+        string displayName = "Patate")
+    {
+        _store = store;
+        _requestedVmId = vmId;
+        _sideChatSessionId = sideChatSessionId;
+        _displayName = string.IsNullOrWhiteSpace(displayName) ? "Patate" : displayName.Trim();
+        _wakeWordEnabled = wakeWordEnabled;
+        _wakeThreshold = wakeThreshold;
+        _avatarSync = new MuseAvatarSync(store);
+        _ttsPlayer.PitchFactor = pitchFactor;
+        _renderer.MuseName = _displayName;
+
+        Text = "MuseTablet — Natif Meta Muse";
+        BackColor = Color.Black;
+        KeyPreview = true;
+
+        if (windowSize is { } sz)
+        {
+            FormBorderStyle = FormBorderStyle.Sizable;
+            StartPosition = FormStartPosition.CenterScreen;
+            ClientSize = sz;
+        }
+        else
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            WindowState = FormWindowState.Maximized;
+            TopMost = true;
+        }
+
+        _renderer.StateDirectory = _store.StateDirectory;
+        _renderer.UseEveFace = useEveFace;
+
+        _ttsPlayer.SpeechRms += rms => _renderer.TargetRms = rms;
+
+        _canvas = new SKControl { Dock = DockStyle.Fill };
+        _canvas.PaintSurface += OnPaintSurface;
+        _canvas.MouseDown += OnCanvasMouseDown;
+        _canvas.MouseUp += OnCanvasMouseUp;
+        Controls.Add(_canvas);
+
+        // 60 FPS fluide (halo de bordure sans flou gaussien plein écran -> < 1 ms/frame sur Atom)
+        _frameTimer = new System.Windows.Forms.Timer { Interval = 16 };
+        _frameTimer.Tick += (_, _) => _canvas.Invalidate();
+        _frameTimer.Start();
+
+        _sensors.Shaken += () => Ui(() => _renderer.TriggerShake(_clock.Elapsed));
+        _sensors.FlipChanged += down => Ui(() =>
+        {
+            _faceDown = down;
+            _renderer.SetFaceDown(down, _clock.Elapsed);
+            if (down)
+            {
+                _wakeListener?.Pause();
+                InterruptSpeech();
+                _recordCts?.Cancel();
+                _renderer.StatusText = "Mode silencieux (face contre table)";
+            }
+            else
+            {
+                ResumeWakeWordIfIdle();
+                if (_liveLink is { IsRegistered: true })
+                {
+                    _renderer.StatusText = "En ligne — dis « Hey Patate » ou appuie";
+                }
+            }
+        });
+        _sensors.Start();
+
+        KeyDown += OnKeyDown;
+        Shown += (_, _) =>
+        {
+            if (windowSize is null)
+            {
+                WindowState = FormWindowState.Normal;
+                Bounds = Screen.FromControl(this).Bounds;
+            }
+            SetThreadExecutionState(EsContinuous | EsDisplayRequired | EsSystemRequired);
+            _speaker.Start();
+            _ttsWorkerTask = Task.Run(() => RunTtsPlaybackLoopAsync(_appCts.Token));
+            StartOrRestartLiveLink();
+            InitWakeWord();
+        };
+    }
+
+    private void InitWakeWord()
+    {
+        if (!_wakeWordEnabled || _wakeListener is not null) return;
+        try
+        {
+            var engine = OpenWakeWordEngine.CreateDefault(_store.StateDirectory, threshold: _wakeThreshold, patience: 2);
+            var listener = new MuseWakeWordListener(engine);
+            listener.WakeDetected += score => Ui(() =>
+            {
+                if (_faceDown || _recording || _speaking)
+                {
+                    ResumeWakeWordIfIdle();
+                    return;
+                }
+                AppendLog($"WakeWord detected: model={engine.ModelName} score={score:F3}");
+                _speaker.WritePcm24k(MuseWakeWordListener.BuildWakeChimePcm24k());
+                _renderer.WakeUp(_clock.Elapsed);
+                _ = RecordAndSendVoiceNoteAsync(delayBeforeMicMs: 180);
+            });
+            _wakeListener = listener;
+            listener.Start();
+            AppendLog($"WakeWord ready: model={engine.ModelName} threshold={_wakeThreshold:F2} listening={listener.IsListening}");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"WakeWord init failed: {ex.GetType().Name}: {ex.Message}");
+            // Dégradation gracieuse : le tap tactile fonctionne toujours même sans wake word
+        }
+    }
+
+    private void AppendLog(string msg)
+    {
+        try
+        {
+            string logPath = Path.Combine(_store.StateDirectory, "muse.log");
+            File.AppendAllText(logPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {msg}{Environment.NewLine}");
+        }
+        catch
+        {
+        }
+    }
+
+    private void ResumeWakeWordIfIdle()
+    {
+        if (!_faceDown && !_recording && !_speaking)
+        {
+            _wakeListener?.Resume();
+        }
+    }
+
+    private void StartOrRestartLiveLink()
+    {
+        MusePairingRecord? pairing = _store.LoadPairing();
+        _renderer.IsPaired = pairing is not null;
+        var (_, cachedImg) = _avatarSync.LoadCached();
+        _renderer.MuseName = _displayName;
+        _renderer.SetAvatarBytes(cachedImg);
+        _renderer.StatusText = pairing is not null ? $"Connexion à {_displayName}…" : "En attente d'appairage";
+
+        MuseLiveLink? prev = _liveLink;
+        _liveLink = null;
+        if (prev is not null)
+        {
+            _ = prev.DisposeAsync();
+        }
+
+        if (pairing is null) return;
+
+        var link = new MuseLiveLink(
+            _store,
+            _api,
+            _avatarSync,
+            requestedVmId: _requestedVmId,
+            sideChatSessionId: _sideChatSessionId,
+            displayName: "MuseTablet");
+
+        link.ConnectionChanged += (connected, registered, status) => Ui(() =>
+        {
+            _renderer.IsOnline = connected && registered;
+            if (!_recording && !_speaking)
+            {
+                _renderer.StatusText = status;
+                if (!connected)
+                {
+                    _renderer.CallState = MuseCallState.Connecting;
+                }
+                else if (registered && _renderer.CallState == MuseCallState.Connecting)
+                {
+                    _renderer.CallState = MuseCallState.Idle;
+                }
+            }
+        });
+
+        link.AvatarSynced += (_, imgBytes) => Ui(() =>
+        {
+            if (imgBytes is { Length: > 0 })
+            {
+                _renderer.SetAvatarBytes(imgBytes);
+            }
+        });
+
+        link.ExpressionCommandReceived += emotion => Ui(() =>
+        {
+            _renderer.SetEmotionFromMuse(emotion, _clock.Elapsed, holdSeconds: 10.0);
+        });
+
+        link.TranscriptUpdated += (_, text, _) => Ui(() =>
+        {
+            if (!_faceDown)
+            {
+                _renderer.WakeUp(_clock.Elapsed);
+            }
+            _renderer.CaptionText = text;
+        });
+
+        link.AgentActivityChanged += (activityText, isBusy) => Ui(() =>
+        {
+            _agentBusy = isBusy;
+            if (!_recording && !_speaking)
+            {
+                _renderer.CallState = isBusy ? MuseCallState.Working : MuseCallState.Idle;
+                if (isBusy)
+                {
+                    _renderer.StatusText = !string.IsNullOrWhiteSpace(activityText)
+                        ? activityText
+                        : $"{_renderer.MuseName} réfléchit…";
+                }
+                else
+                {
+                    _renderer.StatusText = _wakeListener is not null
+                        ? "En ligne — dis « Hey Patate » ou appuie"
+                        : "En ligne — appuie pour parler";
+                }
+            }
+        });
+
+        link.AssistantReplyCompleted += reply =>
+        {
+            _ttsQueue.Writer.TryWrite(reply);
+        };
+
+        link.DeviceUnpaired += () => Ui(() =>
+        {
+            _renderer.IsOnline = false;
+            _renderer.StatusText = "Appareil dissocié depuis l'app Muse";
+        });
+
+        _liveLink = link;
+        link.Start();
+    }
+
+    private async Task RunTtsPlaybackLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            await foreach (MuseAssistantReply reply in _ttsQueue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                if (_faceDown) continue;
+
+                // Si un 2e message proactif arrive pendant l'écoute de suivi silencieuse, on cède la place à Patate.
+                if (_recording && _isFollowUpListening && !_heardSpeechInRecording)
+                {
+                    try { _recordCts?.Cancel(); } catch { }
+                    for (int w = 0; w < 20 && _recording; w++)
+                    {
+                        await Task.Delay(25, ct).ConfigureAwait(false);
+                    }
+                }
+                if (_recording) continue;
+
+                Ui(() =>
+                {
+                    _renderer.WakeUp(_clock.Elapsed);
+                    _renderer.CaptionText = reply.Text;
+                });
+
+                MuseLiveLink? link = _liveLink;
+                if (link is null || !link.IsConnected) continue;
+
+                byte[]? mp3 = null;
+                try
+                {
+                    mp3 = await link.FetchTtsMp3Async(reply.MessageId, ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+
+                if (mp3 is not { Length: > 0 } || _faceDown || _recording)
+                {
+                    // Message texte proactif sans TTS (ou mode silencieux) : le sous-titre reste affiché.
+                    if (!_recording && !_speaking)
+                    {
+                        Ui(() => _renderer.CallState = _agentBusy ? MuseCallState.Working : MuseCallState.Idle);
+                    }
+                    continue;
+                }
+
+                using var playCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                _playbackCts = playCts;
+                _speaking = true;
+                _wakeListener?.Pause();
+                bool playedToEnd = false;
+                Ui(() =>
+                {
+                    _renderer.CallState = MuseCallState.Speaking;
+                    _renderer.StatusText = $"{_renderer.MuseName} parle… (appuie pour couper)";
+                });
+
+                try
+                {
+                    await _ttsPlayer.PlayMp3Async(mp3, _speaker, playCts.Token).ConfigureAwait(false);
+                    playedToEnd = !playCts.IsCancellationRequested;
+                }
+                catch (OperationCanceledException)
+                {
+                    _speaker.Flush();
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    _speaking = false;
+                    _playbackCts = null;
+                    _renderer.TargetRms = 0.0;
+
+                    bool shouldFollowUp = playedToEnd
+                        && !_faceDown
+                        && !_recording
+                        && !_agentBusy
+                        && _ttsQueue.Reader.Count == 0
+                        && !ct.IsCancellationRequested;
+
+                    if (shouldFollowUp)
+                    {
+                        bool isQuestion = LooksLikeQuestion(reply.Text);
+                        double timeoutSec = isQuestion ? 12.0 : 7.5;
+                        _ = RecordAndSendVoiceNoteAsync(
+                            delayBeforeMicMs: 260,
+                            noSpeechTimeoutSeconds: timeoutSec,
+                            isFollowUp: true,
+                            isQuestionFollowUp: isQuestion);
+                    }
+                    else
+                    {
+                        ResumeWakeWordIfIdle();
+                        Ui(() =>
+                        {
+                            if (!_recording)
+                            {
+                                _renderer.CallState = _agentBusy ? MuseCallState.Working : MuseCallState.Idle;
+                                _renderer.StatusText = _agentBusy
+                                    ? $"{_renderer.MuseName} travaille encore…"
+                                    : "En ligne — dis « Hey Patate » ou appuie";
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private void InterruptSpeech()
+    {
+        try { _playbackCts?.Cancel(); } catch { }
+        _speaker.Flush();
+        _renderer.TargetRms = 0.0;
+    }
+
+    private void OnCanvasMouseDown(object? sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        _pointerDown = true;
+        _downPoint = e.Location;
+        _downAt = DateTime.UtcNow;
+    }
+
+    private void OnCanvasMouseUp(object? sender, MouseEventArgs e)
+    {
+        if (!_pointerDown || e.Button != MouseButtons.Left) return;
+        _pointerDown = false;
+
+        Point up = e.Location;
+        if (MuseCanvasRenderer.QuitButtonRect().Contains(up.X, up.Y))
+        {
+            if ((DateTime.UtcNow - _lastQuitTap).TotalSeconds < 2.5)
+            {
+                Close();
+            }
+            else
+            {
+                _lastQuitTap = DateTime.UtcNow;
+                _renderer.StatusText = "Appuie encore sur × pour quitter";
+            }
+            return;
+        }
+
+        if (MuseCanvasRenderer.RefreshButtonRect(ClientSize.Width).Contains(up.X, up.Y))
+        {
+            StartOrRestartLiveLink();
+            return;
+        }
+
+        if (MuseCanvasRenderer.ModeButtonRect(ClientSize.Width).Contains(up.X, up.Y))
+        {
+            _renderer.UseEveFace = !_renderer.UseEveFace;
+            return;
+        }
+
+        if (!_renderer.IsPaired) return;
+
+        double dist = Math.Sqrt(Math.Pow(up.X - _downPoint.X, 2) + Math.Pow(up.Y - _downPoint.Y, 2));
+        if (dist >= 75.0)
+        {
+            _renderer.TriggerPet(_clock.Elapsed);
+            return;
+        }
+
+        if ((DateTime.UtcNow - _downAt).TotalMilliseconds < 380)
+        {
+            HandleFaceTap();
+        }
+    }
+
+    private void HandleFaceTap()
+    {
+        if (_finishRecordingTcs is { Task.IsCompleted: false } tcs)
+        {
+            tcs.TrySetResult();
+            return;
+        }
+
+        if (_speaking)
+        {
+            InterruptSpeech();
+            return;
+        }
+
+        if (!_recording)
+        {
+            _ = RecordAndSendVoiceNoteAsync();
+        }
+    }
+
+    internal static bool LooksLikeQuestion(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        string trimmed = text.TrimEnd();
+        // Retire guillemets / parenthèses / espaces finaux éventuels
+        while (trimmed.Length > 0 && (trimmed[^1] is '"' or '\'' or '»' or ')' or ' ' or '\n' or '\r'))
+        {
+            trimmed = trimmed[..^1];
+        }
+        if (trimmed.EndsWith('?')) return true;
+        int lastSep = trimmed.LastIndexOfAny(new[] { '.', '!', '\n' });
+        string tail = lastSep >= 0 ? trimmed[(lastSep + 1)..] : trimmed;
+        return tail.Contains('?');
+    }
+
+    private async Task RecordAndSendVoiceNoteAsync(
+        int delayBeforeMicMs = 0,
+        double noSpeechTimeoutSeconds = 10.0,
+        bool isFollowUp = false,
+        bool isQuestionFollowUp = false)
+    {
+        if (_recording) return;
+        MuseLiveLink? link = _liveLink;
+        if (link is null || !link.IsConnected)
+        {
+            Ui(() => _renderer.StatusText = $"Connexion à {_displayName} en cours…");
+            ResumeWakeWordIfIdle();
+            return;
+        }
+
+        _recording = true;
+        _isFollowUpListening = isFollowUp;
+        _heardSpeechInRecording = false;
+        _wakeListener?.Pause();
+        InterruptSpeech();
+        using var recCts = CancellationTokenSource.CreateLinkedTokenSource(_appCts.Token);
+        _recordCts = recCts;
+        var finishTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _finishRecordingTcs = finishTcs;
+
+        var pcmBuffer = new MemoryStream();
+        object bufLock = new();
+        bool heardSpeech = false;
+        int speechFrames = 0;
+        DateTime lastSpeechUtc = DateTime.UtcNow;
+        DateTime recordStartUtc = DateTime.UtcNow;
+
+        Ui(() =>
+        {
+            _renderer.WakeUp(_clock.Elapsed);
+            _renderer.CallState = MuseCallState.Listening;
+            _renderer.StatusText = isFollowUp
+                ? (isQuestionFollowUp ? $"{_renderer.MuseName} attend ta réponse…" : $"{_renderer.MuseName} t'écoute encore…")
+                : $"Parle à {_renderer.MuseName}… (appuie pour envoyer)";
+        });
+
+        try
+        {
+            if (delayBeforeMicMs > 0)
+            {
+                await Task.Delay(delayBeforeMicMs, recCts.Token).ConfigureAwait(false);
+                recordStartUtc = DateTime.UtcNow;
+            }
+
+            using var mic = new MuseMic24k();
+            mic.FrameCaptured += pcm =>
+            {
+                double rms = ComputeMicRms(pcm);
+                _renderer.TargetRms = Math.Clamp(rms / 5000.0, 0.0, 1.0);
+                if (rms >= 450.0)
+                {
+                    speechFrames++;
+                    if (speechFrames >= 2)
+                    {
+                        heardSpeech = true;
+                        _heardSpeechInRecording = true;
+                        lastSpeechUtc = DateTime.UtcNow;
+                    }
+                }
+                else
+                {
+                    speechFrames = 0;
+                }
+                lock (bufLock)
+                {
+                    if (pcmBuffer.Length + pcm.Length <= MuseVoiceNoteClient.MaxVoiceBytes - 44)
+                    {
+                        pcmBuffer.Write(pcm, 0, pcm.Length);
+                    }
+                }
+            };
+
+            mic.Start();
+            try
+            {
+                while (!recCts.IsCancellationRequested && !finishTcs.Task.IsCompleted)
+                {
+                    await Task.Delay(80, recCts.Token).ConfigureAwait(false);
+                    DateTime now = DateTime.UtcNow;
+                    if (heardSpeech && (now - lastSpeechUtc).TotalMilliseconds >= 2000)
+                    {
+                        break;
+                    }
+                    if (!heardSpeech && (now - recordStartUtc).TotalSeconds >= noSpeechTimeoutSeconds)
+                    {
+                        break;
+                    }
+                    if ((now - recordStartUtc).TotalSeconds >= 30)
+                    {
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                _finishRecordingTcs = null;
+                mic.Stop();
+                _renderer.TargetRms = 0.0;
+            }
+
+            recCts.Token.ThrowIfCancellationRequested();
+
+            byte[] recordedPcm;
+            lock (bufLock) { recordedPcm = pcmBuffer.ToArray(); }
+
+            if (!heardSpeech || recordedPcm.Length < MuseVoiceCall.SampleRate / 4)
+            {
+                Ui(() =>
+                {
+                    _renderer.CallState = MuseCallState.Idle;
+                    _renderer.StatusText = _wakeListener is not null
+                        ? "En ligne — dis « Hey Patate » ou appuie"
+                        : "Aucun son capté — réessaie";
+                });
+                return;
+            }
+
+            Ui(() =>
+            {
+                _renderer.CallState = MuseCallState.Working;
+                _renderer.StatusText = $"{_renderer.MuseName} réfléchit…";
+            });
+
+            byte[] wav = MuseVoiceNoteClient.BuildWavPcm16Mono(recordedPcm, MuseVoiceCall.SampleRate);
+            await link.SendVoiceNoteAsync(wav, recCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            Ui(() => _renderer.CallState = MuseCallState.Idle);
+        }
+        catch (Exception ex)
+        {
+            Ui(() =>
+            {
+                _renderer.CallState = MuseCallState.Error;
+                _renderer.StatusText = ex.Message;
+            });
+            await Task.Delay(2200).ConfigureAwait(false);
+            Ui(() => _renderer.CallState = MuseCallState.Idle);
+        }
+        finally
+        {
+            _finishRecordingTcs = null;
+            _recordCts = null;
+            _isFollowUpListening = false;
+            _heardSpeechInRecording = false;
+            _recording = false;
+            ResumeWakeWordIfIdle();
+        }
+    }
+
+    private static double ComputeMicRms(byte[] pcm)
+    {
+        int samples = pcm.Length / 2;
+        if (samples == 0) return 0;
+        double sumSq = 0;
+        for (int i = 0; i < samples; i++)
+        {
+            short s = (short)(pcm[i * 2] | (pcm[i * 2 + 1] << 8));
+            sumSq += (double)s * s;
+        }
+        return Math.Sqrt(sumSq / samples);
+    }
+
+    private void OnKeyDown(object? sender, KeyEventArgs e)
+    {
+        switch (e.KeyCode)
+        {
+            case Keys.Escape: Close(); break;
+            case Keys.Space:
+            case Keys.D: HandleFaceTap(); break;
+            case Keys.R: StartOrRestartLiveLink(); break;
+            case Keys.V: _renderer.UseEveFace = !_renderer.UseEveFace; break;
+            case Keys.F6: _sensors.SimulateShake(); break;
+            case Keys.F7: _sensors.SimulateFlipToggle(); break;
+        }
+    }
+
+    private void OnPaintSurface(object? sender, SKPaintSurfaceEventArgs e)
+    {
+        double now = _clock.Elapsed.TotalSeconds;
+        double dt = Math.Clamp(now - _prevSec, 0.001, 0.1);
+        _prevSec = now;
+        _renderer.Draw(e.Surface.Canvas, e.Info.Width, e.Info.Height, now, dt);
+    }
+
+    private void Ui(Action action)
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        if (InvokeRequired)
+        {
+            try { BeginInvoke(action); } catch { }
+        }
+        else
+        {
+            action();
+        }
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        _appCts.Cancel();
+        _recordCts?.Cancel();
+        _wakeListener?.Dispose();
+        InterruptSpeech();
+        _frameTimer.Stop();
+        _sensors.Dispose();
+        if (_liveLink is not null)
+        {
+            try { _liveLink.DisposeAsync().AsTask().Wait(1500); } catch { }
+        }
+        _speaker.Dispose();
+        _renderer.Dispose();
+        _api.Dispose();
+        SetThreadExecutionState(EsContinuous);
+        base.OnFormClosing(e);
+    }
+}

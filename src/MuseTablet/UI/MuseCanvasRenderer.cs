@@ -1,0 +1,604 @@
+using MuseTablet.Muse;
+using SkiaSharp;
+using TabletApp.UI;
+
+namespace MuseTablet.UI;
+
+/// <summary>
+/// Rendu SkiaSharp optimisé pour Intel Atom Z3745D (Dell Venue 8 Pro win-x86) :
+/// - Mode visage EVE animé (par défaut) : réutilise directement FacePainter + Blink/Gaze/Expression/Sleep
+///   piloté par Bob via la commande `face.set_expression` + bouche synchronisée sur la voix RMS.
+/// - Mode avatar Bob (bascule bouton ou touche V) : image circulaire pré-mise à l'échelle une seule fois
+///   (zéro allocation SKImage par frame, zéro dégradé logiciel plein écran).
+/// </summary>
+internal sealed class MuseCanvasRenderer : IDisposable
+{
+    private readonly object _lock = new();
+    private SKImage? _cachedAvatarDisc;
+    private double _smoothRms;
+    private double _petPulse;
+    private double _shakePulse;
+    private bool _faceDown;
+
+    // Contrôleurs du visage EVE (logique pure 100 % issue de TabletApp)
+    private readonly BlinkController _blink = new();
+    private readonly GazeController _gaze = new();
+    private readonly ExpressionController _expression = new();
+    private readonly SleepController _sleep = new();
+    private readonly IdleController _idle = new(IdleOptions.Default.TiredAfter, IdleOptions.Default.SleepAfter);
+    private double _calmX;
+    private double _calmY;
+    private bool _wasConcentrated;
+    private TimeSpan _emotionOverrideUntil = TimeSpan.Zero;
+    private RobotExpression _lastAutomaticExpr = RobotExpression.Neutral;
+    private TimeSpan _captionSetAt = TimeSpan.Zero;
+    private string _captionText = "";
+
+    // Polices & pinceaux réutilisés (zéro GC par frame)
+    private readonly SKFont _nameFont = new(SKTypeface.Default, 26f);
+    private readonly SKFont _statusFont = new(SKTypeface.Default, 17f);
+    private readonly SKFont _captionFont = new(SKTypeface.Default, 20f);
+    private readonly SKFont _iconFont = new(SKTypeface.Default, 22f);
+    private readonly SKFont _smallFont = new(SKTypeface.Default, 14f);
+    private readonly SKPaint _whitePaint = new() { Color = SKColors.White, IsAntialias = true };
+    private readonly SKPaint _mutedPaint = new() { Color = new SKColor(175, 200, 230), IsAntialias = true };
+    private readonly SKPaint _chipBgPaint = new() { Color = new SKColor(22, 32, 52, 175), IsAntialias = true };
+    private readonly SKPaint _captionBgPaint = new() { Color = new SKColor(10, 14, 24, 205), IsAntialias = true };
+    private readonly SKPaint _imgPaint = new() { IsAntialias = true };
+
+    public bool IsPaired { get; set; }
+    public bool IsOnline { get; set; }
+    public bool UseEveFace { get; set; } = true;
+    public string MuseName { get; set; } = "Patate";
+    public string StatusText { get; set; } = "Connexion à Muse…";
+    public string StateDirectory { get; set; } = "";
+    public MuseCallState CallState { get; set; } = MuseCallState.Idle;
+    public double TargetRms { get; set; }
+
+    public string CaptionText
+    {
+        get => _captionText;
+        set
+        {
+            _captionText = value ?? "";
+            _captionSetAt = TimeSpan.Zero; // horodaté au prochain Draw
+        }
+    }
+
+    public RobotExpression CurrentExpression => _expression.Current;
+
+    public void SetAvatarBytes(byte[]? imageBytes)
+    {
+        SKImage? prepared = null;
+        if (imageBytes is { Length: > 0 })
+        {
+            try
+            {
+                using SKBitmap? decoded = SKBitmap.Decode(imageBytes);
+                if (decoded is not null && decoded.Width > 0 && decoded.Height > 0)
+                {
+                    prepared = BuildCircularAvatarCache(decoded, diameter: 360);
+                }
+            }
+            catch
+            {
+                prepared = null;
+            }
+        }
+        lock (_lock)
+        {
+            _cachedAvatarDisc?.Dispose();
+            _cachedAvatarDisc = prepared;
+        }
+    }
+
+    public void SetEmotionFromMuse(string emotion, TimeSpan now, double holdSeconds = 10.0)
+    {
+        if (ExpressionController.TryParse(emotion, out RobotExpression expr))
+        {
+            _sleep.WakeUp(now);
+            _idle.NotifyActivity(now);
+            _expression.SetExpression(expr, now);
+            _emotionOverrideUntil = now + TimeSpan.FromSeconds(holdSeconds);
+        }
+    }
+
+    public void WakeUp(TimeSpan now)
+    {
+        _sleep.WakeUp(now);
+        _idle.NotifyActivity(now);
+    }
+
+    public void TriggerPet(TimeSpan now)
+    {
+        _petPulse = 1.0;
+        _sleep.WakeUp(now);
+        _idle.NotifyActivity(now);
+        _expression.SetExpression(RobotExpression.Love, now);
+        _emotionOverrideUntil = now + TimeSpan.FromSeconds(2.5);
+    }
+
+    public void TriggerShake(TimeSpan now)
+    {
+        _shakePulse = 1.0;
+        _sleep.WakeUp(now);
+        _idle.NotifyActivity(now);
+        _expression.SetExpression(RobotExpression.Dizzy, now);
+        _emotionOverrideUntil = now + TimeSpan.FromSeconds(2.4);
+    }
+
+    public void SetFaceDown(bool faceDown, TimeSpan now)
+    {
+        _faceDown = faceDown;
+        if (faceDown)
+        {
+            _expression.SetExpression(RobotExpression.Sleep, now);
+            _emotionOverrideUntil = TimeSpan.MaxValue;
+        }
+        else
+        {
+            _emotionOverrideUntil = TimeSpan.Zero;
+            _sleep.WakeUp(now);
+            _idle.NotifyActivity(now);
+            _expression.SetExpression(RobotExpression.Neutral, now);
+        }
+    }
+
+    public static SKRect QuitButtonRect() => new(16f, 16f, 68f, 68f);
+    public static SKRect RefreshButtonRect(int width) => new(width - 68f, 16f, width - 16f, 68f);
+    public static SKRect ModeButtonRect(int width) => new(width - 178f, 16f, width - 80f, 68f);
+
+    public void Draw(SKCanvas canvas, int width, int height, double timeSec, double dtSec)
+    {
+        TimeSpan now = TimeSpan.FromSeconds(timeSec);
+        _smoothRms += (TargetRms - _smoothRms) * Math.Min(1.0, dtSec * 14.0);
+        _petPulse = Math.Max(0.0, _petPulse - dtSec * 1.4);
+        _shakePulse = Math.Max(0.0, _shakePulse - dtSec * 1.1);
+
+        if (!string.IsNullOrEmpty(_captionText) && _captionSetAt == TimeSpan.Zero)
+        {
+            _captionSetAt = now;
+        }
+        // Efface automatiquement les sous-titres 12 s après la fin de parole en mode Idle
+        if (!string.IsNullOrEmpty(_captionText)
+            && CallState == MuseCallState.Idle
+            && _captionSetAt != TimeSpan.Zero
+            && (now - _captionSetAt).TotalSeconds > 12.0)
+        {
+            _captionText = "";
+        }
+
+        if (!IsPaired)
+        {
+            canvas.Clear(new SKColor(10, 14, 24));
+            DrawUnpairedGuide(canvas, width, height);
+            DrawTopChrome(canvas, width);
+            return;
+        }
+
+        if (UseEveFace)
+        {
+            DrawEveFace(canvas, width, height, now, timeSec, dtSec);
+        }
+        else
+        {
+            DrawBobAvatar(canvas, width, height, timeSec);
+        }
+
+        // Sous-titres temps réel (captions)
+        if (!string.IsNullOrWhiteSpace(_captionText))
+        {
+            DrawCaptions(canvas, width, height, _captionText);
+        }
+        else if (CallState != MuseCallState.Idle || !IsOnline)
+        {
+            // Barre de statut discrète uniquement quand actif ou en cours de connexion
+            canvas.DrawText(StatusText, width * 0.5f, height - 26f, SKTextAlign.Center, _statusFont, _mutedPaint);
+        }
+
+        DrawTopChrome(canvas, width);
+    }
+
+    private void DrawEveFace(SKCanvas canvas, int width, int height, TimeSpan now, double timeSec, double dtSec)
+    {
+        bool active = CallState is MuseCallState.Listening or MuseCallState.Working or MuseCallState.Speaking or MuseCallState.Connecting;
+        if (active)
+        {
+            _sleep.WakeUp(now);
+            _idle.NotifyActivity(now);
+        }
+
+        // Expression automatique selon l'état si Bob n'a pas posé d'expression explicite
+        if (!_faceDown && now >= _emotionOverrideUntil)
+        {
+            RobotExpression desired = CallState switch
+            {
+                MuseCallState.Working => RobotExpression.Thinking,
+                MuseCallState.Connecting => RobotExpression.Thinking,
+                MuseCallState.Error => RobotExpression.Shocked,
+                _ => RobotExpression.Neutral,
+            };
+            if (desired != _lastAutomaticExpr || (_expression.Current != desired && _sleep.IsAwake && _expression.Current != RobotExpression.Tired))
+            {
+                _lastAutomaticExpr = desired;
+                if (_sleep.IsAwake)
+                {
+                    _expression.SetExpression(desired, now);
+                }
+            }
+        }
+
+        bool busy = active || _faceDown || now < _emotionOverrideUntil;
+        if (!busy && _sleep.IsAwake)
+        {
+            if (_idle.PollTired(now))
+            {
+                _expression.SetExpression(RobotExpression.Tired, now);
+            }
+            if (_idle.SleepDue(now))
+            {
+                _sleep.FallAsleep(now);
+            }
+        }
+
+        _sleep.Update(now);
+        _expression.Update(now);
+
+        double open;
+        double gazeX = 0;
+        double gazeY = 0;
+        MouthOverride? mouthOverride = null;
+
+        bool concentrated = CallState is MuseCallState.Listening or MuseCallState.Speaking;
+        if (_sleep.IsAwake)
+        {
+            if (concentrated)
+            {
+                if (!_wasConcentrated)
+                {
+                    _calmX = _gaze.X;
+                    _calmY = _gaze.Y;
+                    _wasConcentrated = true;
+                }
+                double k = Math.Min(1.0, Math.Max(0.0, dtSec) * 6.0);
+                _calmX += (0 - _calmX) * k;
+                _calmY += (0 - _calmY) * k;
+                gazeX = _calmX;
+                gazeY = _calmY;
+                open = 1.0;
+            }
+            else
+            {
+                _wasConcentrated = false;
+                _blink.Update(now);
+                _gaze.Update(now);
+                gazeX = _gaze.X;
+                gazeY = _gaze.Y;
+                open = FacePainter.Blinks(_expression.Current) ? _blink.OpenAmount : 1.0;
+            }
+        }
+        else if (_sleep.Current == SleepController.State.Waking)
+        {
+            open = _sleep.EyeOpen;
+            mouthOverride = new MouthOverride(RobotExpression.Sleep, 1.0);
+        }
+        else if (_sleep.Current == SleepController.State.Yawning)
+        {
+            open = 1.0;
+            mouthOverride = new MouthOverride(RobotExpression.Shocked, Math.Max(0.08, _sleep.MouthOpen));
+        }
+        else
+        {
+            open = 1.0;
+            _expression.SetExpression(RobotExpression.Sleep, now);
+        }
+
+        // Bouche synchronisée sur la voix RMS de Bob quand il parle
+        if (mouthOverride is null && _sleep.IsAwake && CallState == MuseCallState.Speaking)
+        {
+            double mouthOpen = Math.Clamp(0.22 + _smoothRms * 1.15, 0.15, 1.0);
+            mouthOverride = new MouthOverride(RobotExpression.Laugh, mouthOpen);
+        }
+
+        VoiceGlow glow = CallState switch
+        {
+            MuseCallState.Listening => VoiceGlow.Listening,
+            MuseCallState.Working or MuseCallState.Connecting => VoiceGlow.Thinking,
+            _ => VoiceGlow.None,
+        };
+
+        // Légère secousse horizontale sur shake
+        float shakeX = (float)(Math.Sin(timeSec * 36.0) * _shakePulse * 14.0);
+        if (Math.Abs(shakeX) > 0.2f)
+        {
+            canvas.Save();
+            canvas.Translate(shakeX, 0);
+        }
+
+        // On passe glow: VoiceGlow.None à FacePainter pour éviter son SKMaskFilter.CreateBlur(18f)
+        // plein écran (1280x800 en flou gaussien CPU = ~80 ms/frame sur Atom) et on dessine
+        // le halo pulsant en multi-passes vectorielles (< 0,5 ms/frame = 60 FPS fluide).
+        FacePainter.DrawFace(
+            canvas, width, height,
+            open, gazeX, gazeY, _sleep.Yawn, timeSec,
+            _expression.Current, _expression.Previous, _expression.Progress,
+            mouthOverride, _sleep.IsAwake,
+            enableGlow: true, updateAvailable: false, glow: VoiceGlow.None, busyDots: false);
+
+        if (Math.Abs(shakeX) > 0.2f)
+        {
+            canvas.Restore();
+        }
+
+        if (glow != VoiceGlow.None)
+        {
+            DrawFastBorderGlow(canvas, width, height, glow, timeSec);
+        }
+
+        if (_petPulse > 0.05)
+        {
+            DrawPetSparkles(canvas, width * 0.5f, height * 0.45f, Math.Min(width, height) * 0.30f, _petPulse, timeSec);
+        }
+    }
+
+    private static void DrawFastBorderGlow(SKCanvas canvas, int width, int height, VoiceGlow glow, double timeSeconds)
+    {
+        // Halo néon multi-passes sans flou gaussien plein écran (< 0,5 ms CPU sur Atom Z3745D).
+        double breathe = glow == VoiceGlow.Thinking
+            ? 0.5 + 0.5 * Math.Sin(timeSeconds * Math.PI * 2.0)
+            : 0.72 + 0.28 * Math.Sin(timeSeconds * Math.PI * 1.4);
+
+        float baseStroke = Math.Max(4f, Math.Min(width, height) * 0.012f) * (float)(0.75 + 0.55 * breathe);
+        SKColor baseColor = glow == VoiceGlow.Thinking
+            ? new SKColor(142, 220, 233)
+            : new SKColor(58, 225, 255);
+
+        // 5 passes concentriques décroissantes en largeur et croissantes en opacité = dégradé doux sans blur
+        ReadOnlySpan<(float WidthMul, byte Alpha)> passes = stackalloc (float, byte)[]
+        {
+            (3.4f, 18),
+            (2.5f, 34),
+            (1.75f, 58),
+            (1.15f, 95),
+            (0.55f, 155),
+        };
+
+        float inset = Math.Max(10f, baseStroke * 1.6f);
+        var rect = new SKRect(inset, inset, width - inset, height - inset);
+        using var paint = new SKPaint
+        {
+            Style = SKPaintStyle.Stroke,
+            IsAntialias = true,
+        };
+        foreach (var (mul, alpha) in passes)
+        {
+            paint.StrokeWidth = baseStroke * mul;
+            paint.Color = baseColor.WithAlpha((byte)(alpha * (0.65 + 0.35 * breathe)));
+            canvas.DrawRoundRect(rect, 22f, 22f, paint);
+        }
+    }
+
+    private void DrawBobAvatar(SKCanvas canvas, int width, int height, double timeSec)
+    {
+        // Fond uni ultra-rapide (zéro dégradé logiciel sur 1M de pixels à chaque frame)
+        canvas.Clear(new SKColor(10, 14, 24));
+
+        float cx = width * 0.5f;
+        float cy = height * 0.43f;
+        float baseR = Math.Min(width, height) * 0.27f;
+
+        float breath = 1.0f + (float)Math.Sin(timeSec * 2.1) * 0.015f;
+        float rmsBoost = CallState == MuseCallState.Speaking ? (float)(_smoothRms * 0.085) : 0f;
+        float petBoost = (float)(Math.Sin(_petPulse * Math.PI) * 0.075);
+        float shakeX = (float)(Math.Sin(timeSec * 36.0) * _shakePulse * 14.0);
+        float r = baseR * (breath + rmsBoost + petBoost);
+
+        DrawStateRing(canvas, cx + shakeX, cy, r, timeSec);
+
+        SKImage? disc;
+        lock (_lock) { disc = _cachedAvatarDisc; }
+        if (disc is not null)
+        {
+            var dst = new SKRect(cx + shakeX - r, cy - r, cx + shakeX + r, cy + r);
+            canvas.DrawImage(disc, dst, new SKSamplingOptions(SKFilterMode.Linear), _imgPaint);
+        }
+        else
+        {
+            using var fallback = new SKPaint { Color = new SKColor(46, 98, 200), IsAntialias = true };
+            canvas.DrawCircle(cx + shakeX, cy, r, fallback);
+        }
+
+        if (_petPulse > 0.05)
+        {
+            DrawPetSparkles(canvas, cx, cy, r, _petPulse, timeSec);
+        }
+
+        float textY = cy + baseR + 46f;
+        canvas.DrawText(MuseName, cx, textY, SKTextAlign.Center, _nameFont, _whitePaint);
+    }
+
+    private void DrawStateRing(SKCanvas canvas, float cx, float cy, float r, double time)
+    {
+        SKColor color = CallState switch
+        {
+            MuseCallState.Connecting => new SKColor(90, 195, 255),
+            MuseCallState.Listening => new SKColor(38, 225, 255),
+            MuseCallState.Working => new SKColor(255, 192, 62),
+            MuseCallState.Speaking => new SKColor(125, 175, 255),
+            MuseCallState.Error => new SKColor(255, 95, 95),
+            _ => new SKColor(85, 120, 215),
+        };
+
+        float glowExtra = CallState == MuseCallState.Speaking
+            ? 14f + (float)(_smoothRms * 28.0)
+            : (CallState == MuseCallState.Listening ? 14f + (float)Math.Sin(time * 4.0) * 6f : 8f);
+
+        using var outer = new SKPaint
+        {
+            Color = color.WithAlpha(65),
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = glowExtra,
+            IsAntialias = true,
+        };
+        canvas.DrawCircle(cx, cy, r + glowExtra * 0.5f + 4f, outer);
+
+        using var ring = new SKPaint
+        {
+            Color = color.WithAlpha(225),
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = CallState == MuseCallState.Speaking ? 5.5f + (float)(_smoothRms * 4.0) : 4f,
+            IsAntialias = true,
+        };
+        canvas.DrawCircle(cx, cy, r + 5f, ring);
+
+        if (CallState is MuseCallState.Working or MuseCallState.Connecting)
+        {
+            using var orb = new SKPaint { Color = color, IsAntialias = true };
+            for (int i = 0; i < 3; i++)
+            {
+                double a = time * 3.4 + i * (Math.PI * 2.0 / 3.0);
+                canvas.DrawCircle(cx + (float)Math.Cos(a) * (r + 18f), cy + (float)Math.Sin(a) * (r + 18f), 7f, orb);
+            }
+        }
+    }
+
+    private static SKImage BuildCircularAvatarCache(SKBitmap source, int diameter)
+    {
+        var info = new SKImageInfo(diameter, diameter, SKColorType.Rgba8888, SKAlphaType.Premul);
+        using var surface = SKSurface.Create(info);
+        SKCanvas c = surface.Canvas;
+        c.Clear(SKColors.Transparent);
+
+        using var pb = new SKPathBuilder();
+        pb.AddCircle(diameter * 0.5f, diameter * 0.5f, diameter * 0.5f);
+        using SKPath clip = pb.Detach();
+        c.ClipPath(clip, SKClipOperation.Intersect, true);
+
+        float scale = Math.Max((float)diameter / source.Width, (float)diameter / source.Height);
+        float dw = source.Width * scale;
+        float dh = source.Height * scale;
+        var dst = new SKRect((diameter - dw) * 0.5f, (diameter - dh) * 0.5f, (diameter + dw) * 0.5f, (diameter + dh) * 0.5f);
+
+        using SKImage srcImg = SKImage.FromBitmap(source);
+        using var paint = new SKPaint { IsAntialias = true };
+        c.DrawImage(srcImg, dst, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear), paint);
+        return surface.Snapshot();
+    }
+
+    private static void DrawPetSparkles(SKCanvas canvas, float cx, float cy, float r, double pulse, double time)
+    {
+        using var pink = new SKPaint { Color = new SKColor(255, 115, 175, (byte)(pulse * 220)), IsAntialias = true };
+        for (int i = 0; i < 6; i++)
+        {
+            double a = i * (Math.PI / 3.0) + time * 1.2;
+            float dist = r + 18f + (float)((1.0 - pulse) * 48.0);
+            canvas.DrawCircle(cx + (float)Math.Cos(a) * dist, cy + (float)Math.Sin(a) * dist, 7f * (float)pulse, pink);
+        }
+    }
+
+    private void DrawCaptions(SKCanvas canvas, int width, int height, string text)
+    {
+        string trimmed = text.Trim();
+        if (trimmed.Length > 190) trimmed = "…" + trimmed[^189..];
+
+        var lines = WrapText(trimmed, _captionFont, width - 110f, maxLines: 2);
+        float boxH = 22f + lines.Count * 26f;
+        var rect = new SKRect(36f, height - boxH - 18f, width - 36f, height - 18f);
+        canvas.DrawRoundRect(rect, 16f, 16f, _captionBgPaint);
+
+        for (int i = 0; i < lines.Count; i++)
+        {
+            canvas.DrawText(lines[i], width * 0.5f, rect.Top + 29f + i * 26f, SKTextAlign.Center, _captionFont, _whitePaint);
+        }
+    }
+
+    private void DrawUnpairedGuide(SKCanvas canvas, int width, int height)
+    {
+        float cx = width * 0.5f;
+        float cy = height * 0.46f;
+        float cardW = Math.Min(width - 80f, 760f);
+        float cardH = 320f;
+        var card = new SKRect(cx - cardW * 0.5f, cy - cardH * 0.5f, cx + cardW * 0.5f, cy + cardH * 0.5f);
+
+        using var cardBg = new SKPaint { Color = new SKColor(16, 24, 42, 235), IsAntialias = true };
+        using var border = new SKPaint { Color = new SKColor(75, 195, 255), Style = SKPaintStyle.Stroke, StrokeWidth = 2.5f, IsAntialias = true };
+        canvas.DrawRoundRect(card, 22f, 22f, cardBg);
+        canvas.DrawRoundRect(card, 22f, 22f, border);
+
+        float y = card.Top + 56f;
+        canvas.DrawText("MuseTablet — Appairage requis (1 seule fois)", cx, y, SKTextAlign.Center, _nameFont, _whitePaint);
+        y += 50f;
+        canvas.DrawText("1. Lancez .\\Appairer-MuseWsl.cmd sur le PC fixe", card.Left + 36f, y, SKTextAlign.Left, _statusFont, _mutedPaint);
+        y += 38f;
+        canvas.DrawText("2. Copiez identity.json et pairing.json dans :", card.Left + 36f, y, SKTextAlign.Left, _statusFont, _mutedPaint);
+        y += 32f;
+        canvas.DrawText(StateDirectory, card.Left + 46f, y, SKTextAlign.Left, _smallFont, _whitePaint);
+        y += 44f;
+        canvas.DrawText("Puis appuyez sur ↻ en haut à droite (ou touche R).", cx, y, SKTextAlign.Center, _statusFont, _whitePaint);
+    }
+
+    private void DrawTopChrome(SKCanvas canvas, int width)
+    {
+        SKRect quit = QuitButtonRect();
+        canvas.DrawRoundRect(quit, 14f, 14f, _chipBgPaint);
+        canvas.DrawText("×", quit.MidX, quit.MidY + 8f, SKTextAlign.Center, _iconFont, _whitePaint);
+
+        // Pastille d'état en ligne discrète à côté de ×
+        using var dotPaint = new SKPaint
+        {
+            Color = IsOnline ? new SKColor(72, 220, 130) : new SKColor(235, 175, 65),
+            IsAntialias = true,
+        };
+        canvas.DrawCircle(quit.Right + 16f, quit.MidY, 5.5f, dotPaint);
+
+        SKRect refresh = RefreshButtonRect(width);
+        canvas.DrawRoundRect(refresh, 14f, 14f, _chipBgPaint);
+        canvas.DrawText("↻", refresh.MidX, refresh.MidY + 8f, SKTextAlign.Center, _iconFont, _whitePaint);
+
+        SKRect mode = ModeButtonRect(width);
+        canvas.DrawRoundRect(mode, 14f, 14f, _chipBgPaint);
+        canvas.DrawText(UseEveFace ? "Visage EVE" : $"Avatar {MuseName}", mode.MidX, mode.MidY + 5f, SKTextAlign.Center, _smallFont, _whitePaint);
+    }
+
+    private static List<string> WrapText(string text, SKFont font, float maxWidth, int maxLines)
+    {
+        var result = new List<string>();
+        string[] words = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        string current = "";
+        foreach (string w in words)
+        {
+            string candidate = current.Length == 0 ? w : $"{current} {w}";
+            if (font.MeasureText(candidate) <= maxWidth)
+            {
+                current = candidate;
+            }
+            else
+            {
+                if (current.Length > 0) result.Add(current);
+                current = w;
+                if (result.Count >= maxLines - 1) break;
+            }
+        }
+        if (current.Length > 0 && result.Count < maxLines) result.Add(current);
+        return result;
+    }
+
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            _cachedAvatarDisc?.Dispose();
+            _cachedAvatarDisc = null;
+        }
+        _nameFont.Dispose();
+        _statusFont.Dispose();
+        _captionFont.Dispose();
+        _iconFont.Dispose();
+        _smallFont.Dispose();
+        _whitePaint.Dispose();
+        _mutedPaint.Dispose();
+        _chipBgPaint.Dispose();
+        _captionBgPaint.Dispose();
+        _imgPaint.Dispose();
+    }
+}

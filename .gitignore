@@ -2,6 +2,7 @@
 bin/
 obj/
 out/
+publish-*/
 .vs/
 *.user
 *.suo
@@ -35,6 +36,7 @@ logs/
 *.code-workspace
 
 ## Secrets locaux (ne jamais committer)
+MUSE_GADGET_TOKEN
 src/TabletApp/appsettings.Development.json
 src/TabletApp/appsettings.Local.json
 src/LocalVoiceServer/appsettings.Development.json

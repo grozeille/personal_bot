@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <RuntimeIdentifier>win-x86</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>MuseTablet</AssemblyName>
+    <RootNamespace>MuseTablet</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="MuseTablet.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Partage en lecture seule du visage EVE animé de TabletApp (zéro modification de TabletApp) -->
+    <Compile Include="..\TabletApp\UI\RobotExpression.cs" Link="EveFace\RobotExpression.cs" />
+    <Compile Include="..\TabletApp\UI\BlinkController.cs" Link="EveFace\BlinkController.cs" />
+    <Compile Include="..\TabletApp\UI\GazeController.cs" Link="EveFace\GazeController.cs" />
+    <Compile Include="..\TabletApp\UI\SleepController.cs" Link="EveFace\SleepController.cs" />
+    <Compile Include="..\TabletApp\UI\IdleOptions.cs" Link="EveFace\IdleOptions.cs" />
+    <Compile Include="..\TabletApp\UI\IdleController.cs" Link="EveFace\IdleController.cs" />
+    <Compile Include="..\TabletApp\UI\SvgFaceLoader.cs" Link="EveFace\SvgFaceLoader.cs" />
+    <Compile Include="..\TabletApp\UI\UpdateIcon.cs" Link="EveFace\UpdateIcon.cs" />
+    <Compile Include="..\TabletApp\UI\FacePainter.cs" Link="EveFace\FacePainter.cs" />
+    <EmbeddedResource Include="..\..\docs\faces\parts\*.svg">
+      <LogicalName>TabletApp.Faces.Parts.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="..\..\docs\icons\*.svg">
+      <LogicalName>TabletApp.Icons.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="Models\wakeword\*.onnx">
+      <LogicalName>MuseTablet.Models.WakeWord.%(Filename)%(Extension)</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="SkiaSharp" Version="4.157.0" />
+    <PackageReference Include="SkiaSharp.Views.WindowsForms" Version="4.157.0" />
+    <PackageReference Include="Svg.Skia" Version="5.2.3" />
+    <PackageReference Include="NAudio" Version="2.3.0" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
+  </ItemGroup>
+
+</Project>

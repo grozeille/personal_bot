@@ -6,6 +6,6 @@
     <ellipse cx="538" cy="248" rx="31" ry="47"/>
   </g>
   <g id="mouth" fill="none" stroke="#8EDCE9" stroke-width="14" stroke-linecap="round">
-    <path d="M 368 382 L 432 352"/>
+    <path d="M 410 382 L 474 352"/>
   </g>
 </svg>
