@@ -749,6 +749,8 @@ public sealed class MuseProtocolAndClientTests
         Assert.True(MuseTablet.UI.MuseTabletForm.LooksLikeFarewell("Au revoir !"));
         Assert.False(MuseTablet.UI.MuseTabletForm.LooksLikeFarewell("À plus tard, tu veux un dernier jeu ?"));
         Assert.False(MuseTablet.UI.MuseTabletForm.LooksLikeFarewell("Super, on joue au Uno !"));
+        Assert.True(MuseTablet.UI.MuseTabletForm.IsNoiseOnlyReply("..."));
+        Assert.False(MuseTablet.UI.MuseTabletForm.IsNoiseOnlyReply("Coucou !"));
     }
 
     [Fact]
@@ -1145,6 +1147,15 @@ public sealed class MuseProtocolAndClientTests
         Assert.False(played[1].Pcm24k.AsSpan().SequenceEqual(played[2].Pcm24k));
         Assert.Equal("giggle", played[3].SoundName);
         Assert.Contains("laugh", emotions);
+
+        // Verify conversation.stop tool is registered, documented in guide, and fires event
+        Assert.Contains("\"conversation.stop\"", regJson);
+        Assert.Contains("conversation.stop", MuseCredentialStore.DefaultGuideMarkdown);
+        int stopCount = 0;
+        tools.StopConversationRequested += () => stopCount++;
+        var stopRes = await tools.TryExecuteAsync("conversation.stop", p3.RootElement, CancellationToken.None);
+        Assert.Equal(true, stopRes!["ok"]);
+        Assert.Equal(1, stopCount);
     }
 
     [Fact]

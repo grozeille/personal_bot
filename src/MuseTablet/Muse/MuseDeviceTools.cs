@@ -47,6 +47,7 @@ internal sealed class MuseDeviceTools
     public event Action<MuseImageDisplayRequest>? ImageRequested;
     public event Action<MuseVideoDisplayRequest>? VideoRequested;
     public event Action<MuseSoundEffectRequest>? SoundRequested;
+    public event Action? StopConversationRequested;
 
     public MuseDeviceTools(
         IDeviceLocationService? location = null,
@@ -185,6 +186,13 @@ internal sealed class MuseDeviceTools
 
             case "sound.play":
                 return HandleSoundPlay(paramsEl);
+
+            case "conversation.stop":
+                StopConversationRequested?.Invoke();
+                return Ok(new Dictionary<string, object?>
+                {
+                    ["message"] = "Écoute de suivi arrêtée : la tablette repassera en veille 'Hey Patate' dès la fin de ta réponse (dis simplement 'Bye bye !').",
+                });
 
             default:
                 return null;

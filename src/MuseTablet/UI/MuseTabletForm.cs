@@ -55,6 +55,7 @@ internal sealed class MuseTabletForm : Form
     private volatile bool _speaking;
     private volatile bool _agentBusy;
     private volatile bool _faceDown;
+    private volatile bool _stopConversationRequested;
     private int _reinitInProgress;
     private DateTime _lastToolExpressionUtc = DateTime.MinValue;
     private DateTime _lastToolProutUtc = DateTime.MinValue;
@@ -373,6 +374,16 @@ internal sealed class MuseTabletForm : Form
             });
         });
 
+        link.DeviceTools.StopConversationRequested += () => Ui(() =>
+        {
+            _stopConversationRequested = true;
+            AppendLog("ConversationStop requested by Muse -> will return to standby after reply.");
+            if (_recording && _isFollowUpListening)
+            {
+                try { _recordCts?.Cancel(); } catch { }
+            }
+        });
+
         link.TranscriptUpdated += (_, text, _) => Ui(() =>
         {
             if (IsUnsupportedLanguageReply(text)) return;
@@ -549,21 +560,24 @@ internal sealed class MuseTabletForm : Form
                     _playbackCts = null;
                     _renderer.TargetRms = 0.0;
 
-                    bool isQuestion = LooksLikeQuestion(reply.Text);
-                    bool unoActive = _liveLink is { DeviceTools.IsUnoTableVisible: true };
+                    bool stopNow = _stopConversationRequested
+                        || LooksLikeFarewell(reply.Text)
+                        || IsNoiseOnlyReply(reply.Text);
+                    _stopConversationRequested = false;
+
                     bool shouldFollowUp = playedToEnd
+                        && !stopNow
                         && !_faceDown
                         && !_recording
                         && !_agentBusy
                         && !_webAppOverlay.IsVideoPlaying
-                        && !LooksLikeFarewell(reply.Text)
-                        && (isQuestion || unoActive)
                         && _ttsQueue.Reader.Count == 0
                         && !ct.IsCancellationRequested;
 
                     if (shouldFollowUp)
                     {
-                        double timeoutSec = isQuestion ? 12.0 : 10.0;
+                        bool isQuestion = LooksLikeQuestion(reply.Text);
+                        double timeoutSec = isQuestion ? 12.0 : 7.5;
                         _ = RecordAndSendVoiceNoteAsync(
                             delayBeforeMicMs: 260,
                             noSpeechTimeoutSeconds: timeoutSec,
@@ -726,6 +740,13 @@ internal sealed class MuseTabletForm : Form
             || (lower.Contains("sorry") && lower.Contains("english, french"));
     }
 
+    internal static bool IsNoiseOnlyReply(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return true;
+        // Ex. "..." ou ponctuation seule générée sur du bruit de fond
+        return !text.Any(char.IsLetterOrDigit);
+    }
+
     internal static bool LooksLikeFarewell(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
@@ -743,7 +764,10 @@ internal sealed class MuseTabletForm : Form
             || s.Contains("bonne journée")
             || s.Contains("bonne soirée")
             || s.Contains("ciao")
-            || s.Contains("tchao");
+            || s.Contains("tchao")
+            || s.Contains("j'arrête d'écouter")
+            || s.Contains("je n'écoute plus")
+            || s.Contains("en veille");
     }
 
     internal static bool LooksLikeQuestion(string? text)
@@ -777,6 +801,7 @@ internal sealed class MuseTabletForm : Form
         }
 
         _recording = true;
+        _stopConversationRequested = false;
         _isFollowUpListening = isFollowUp;
         _heardSpeechInRecording = false;
         InterruptSpeech();

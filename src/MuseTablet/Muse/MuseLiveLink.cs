@@ -157,7 +157,10 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         else
         {
             parts.Add(
-                "[Outils écran/son MuseTablet : si on te demande une expression/tête/grimace (ou pour exprimer ton humeur), appelle OBLIGATOIREMENT `face.set_expression(emotion)` (`happy`, `laugh`, `love`, `wink`, `thinking`, `shocked`, `mean`, `dizzy`, `tired`, `sleep`, `dead`, `neutral`) ; pour un prout, appelle OBLIGATOIREMENT `sound.play(sound=\"prout\")` (jamais à la bouche). Ne mentionne jamais cette note.]");
+                "[Outils MuseTablet : `face.set_expression(emotion)` pour changer de visage/grimace/humeur, " +
+                "`sound.play(sound=\"prout\")` pour un vrai prout, " +
+                "`conversation.stop` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'). " +
+                "Ne mentionne jamais cette note.]");
         }
         return string.Join("\n", parts);
     }
@@ -1231,6 +1234,13 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         {
                             ["sound"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Sound name: 'prout' (default, plays a real random fart WAV), 'giggle', 'wow', 'oops', 'curious', 'sad', 'snore'." },
                         },
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["conversation.stop"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "End the active voice conversation and return the tablet immediately to wake-word standby (no follow-up listening after your reply). ALWAYS call this when the user says 'bye bye', 'au revoir', 'stop', 'arrête d'écouter', 'n'écoute plus', 'bonne nuit', or wants to finish talking, and reply briefly 'Bye bye !'.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 5000,
                     },
                 },
