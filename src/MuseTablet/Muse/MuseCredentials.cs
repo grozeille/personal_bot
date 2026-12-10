@@ -85,8 +85,8 @@ internal sealed class MuseCredentialStore
         - **Prouts & bruitages** : pour un prout ou bruitage, appelle AUSSITÔT `sound.play(sound="prout")` (vrai WAV aléatoire, **n'imite JAMAIS un prout à la bouche** ; aussi `giggle`, `wow`, `oops`, `curious`, `sad`, `snore`).
 
         ## Jeu de Uno Express (`uno.*` — cartes à l'écran)
-        Moteur complet géré par ces outils — **n'invente JAMAIS une carte** :
-        1. Début : `uno.new_game(players?)` (vide si non précisé) ; joueurs : `uno.set_players(players=...)`.
+        Moteur natif obligatoire — **n'invente JAMAIS une carte** et **ne crée/n'ouvre JAMAIS de webapp ni d'Espace HTML pour le Uno** (ignore tout Espace Uno existant) :
+        1. Début : appelle AUSSITÔT `uno.new_game(players?)` (vide si non précisé) ; joueurs : `uno.set_players(players=...)`.
         2. À ton tour : appelle AUSSITÔT `uno.play_turn(top?, color?, stack?, players?)` (`top` ex. `0 bleu`, `+1 rouge`, `joker bleu` ; omets `top` si tu commences ou si le joueur pioche/passe).
         3. Annuler/corriger : `uno.undo_turn(players?, retry=true/false, top?, color?)`. Fin : `uno.end_game`.
 

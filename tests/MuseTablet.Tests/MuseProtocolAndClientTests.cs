@@ -1152,6 +1152,8 @@ public sealed class MuseProtocolAndClientTests
 
         // Verify conversation.stop tool is registered, documented in guide, and fires event
         Assert.Contains("\"conversation.stop\"", regJson);
+        Assert.Contains("uno.new_game", MuseCredentialStore.DefaultGuideMarkdown);
+        Assert.Contains("JAMAIS de webapp", MuseCredentialStore.DefaultGuideMarkdown);
         Assert.Contains("conversation.stop", MuseCredentialStore.DefaultGuideMarkdown);
         int stopCount = 0;
         tools.StopConversationRequested += () => stopCount++;

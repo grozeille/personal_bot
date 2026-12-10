@@ -157,7 +157,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         else
         {
             parts.Add(
-                "[Outils MuseTablet : `face.set_expression(emotion)` pour changer de visage/grimace/humeur, " +
+                "[Outils MuseTablet : `uno.new_game(players?)` pour lancer une partie de Uno (JAMAIS de webapp/Espace/HTML pour le Uno !), " +
+                "`face.set_expression(emotion)` pour changer de visage/grimace/humeur, " +
                 "`sound.play(sound=\"prout\")` pour un vrai prout, " +
                 "`conversation.stop` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'). " +
                 "Ne mentionne jamais cette note.]");
