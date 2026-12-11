@@ -166,6 +166,18 @@ internal sealed class MuseTabletForm : Form
                 _lastPowerPollUtc = DateTime.UtcNow;
                 CheckBatteryAndChargerState();
                 if (!_recording && !_speaking
+                    && _renderer.CallState == MuseCallState.Connecting
+                    && _liveLink is { IsConnected: true, IsRegistered: true })
+                {
+                    _agentBusy = false;
+                    _renderer.IsOnline = true;
+                    _renderer.CallState = MuseCallState.Idle;
+                    _renderer.StatusText = _wakeListener is not null
+                        ? "En ligne — dis « Hey Patate » ou appuie"
+                        : "En ligne — appuie pour parler";
+                    AppendLog("Cleared stale Connecting halo (link already registered)");
+                }
+                else if (!_recording && !_speaking
                     && (_agentBusy || _renderer.CallState == MuseCallState.Working)
                     && _lastAgentActivityUtc != DateTime.MinValue
                     && (DateTime.UtcNow - _lastAgentActivityUtc).TotalSeconds >= 45.0)
@@ -525,6 +537,7 @@ internal sealed class MuseTabletForm : Form
                 if (IsNoiseOnlyReply(reply.Text))
                 {
                     AppendLog($"Ignored silent/noise reply: {reply.Text}");
+                    _agentBusy = false;
                     Ui(() =>
                     {
                         if (!_recording)
@@ -543,6 +556,7 @@ internal sealed class MuseTabletForm : Form
                 {
                     bool fromFollowUp = _lastSentWasFollowUp;
                     AppendLog($"Ignored unsupported-language reply (fromFollowUp={fromFollowUp}): {reply.Text}");
+                    _agentBusy = false;
                     if (fromFollowUp)
                     {
                         Ui(() =>
@@ -611,10 +625,25 @@ internal sealed class MuseTabletForm : Form
 
                 if (mp3 is not { Length: > 0 } || _faceDown || _recording)
                 {
+                    if (_stopConversationRequested || LooksLikeFarewell(reply.Text))
+                    {
+                        _stopConversationRequested = false;
+                        _agentBusy = false;
+                    }
                     // Message texte proactif sans TTS (ou mode silencieux) : le sous-titre reste affiché.
                     if (!_recording && !_speaking)
                     {
-                        Ui(() => _renderer.CallState = _agentBusy ? MuseCallState.Working : MuseCallState.Idle);
+                        ResumeWakeWordIfIdle();
+                        Ui(() =>
+                        {
+                            _renderer.CallState = _agentBusy ? MuseCallState.Working : MuseCallState.Idle;
+                            if (!_agentBusy)
+                            {
+                                _renderer.StatusText = _wakeListener is not null
+                                    ? "En ligne — dis « Hey Patate » ou appuie"
+                                    : "En ligne — appuie pour parler";
+                            }
+                        });
                     }
                     continue;
                 }
@@ -652,6 +681,10 @@ internal sealed class MuseTabletForm : Form
                         || LooksLikeFarewell(reply.Text)
                         || IsNoiseOnlyReply(reply.Text);
                     _stopConversationRequested = false;
+                    if (stopNow)
+                    {
+                        _agentBusy = false;
+                    }
 
                     bool shouldFollowUp = playedToEnd
                         && !stopNow
@@ -1141,6 +1174,7 @@ internal sealed class MuseTabletForm : Form
             if (!heardSpeech || recordedPcm.Length < captureSampleRate / 2)
             {
                 AppendLog($"Recording discarded: isFollowUp={isFollowUp} heard={heardSpeech} frames={Volatile.Read(ref capturedFrames)} bytes={recordedPcm.Length} peakRms={peakRms:F0}");
+                _agentBusy = false;
                 Ui(() =>
                 {
                     _renderer.CallState = MuseCallState.Idle;
@@ -1165,11 +1199,13 @@ internal sealed class MuseTabletForm : Form
         }
         catch (OperationCanceledException)
         {
+            _agentBusy = false;
             Ui(() => _renderer.CallState = MuseCallState.Idle);
         }
         catch (Exception ex)
         {
             AppendLog($"RecordAndSendVoiceNote error: {ex.GetType().Name}: {ex.Message}");
+            _agentBusy = false;
             Ui(() =>
             {
                 _renderer.CallState = MuseCallState.Error;
@@ -1218,6 +1254,7 @@ internal sealed class MuseTabletForm : Form
         {
             Ui(() =>
             {
+                _lastAgentActivityUtc = DateTime.UtcNow;
                 _renderer.WakeUp(_clock.Elapsed);
                 _renderer.CallState = MuseCallState.Working;
                 _renderer.StatusText = "Photo en cours…";
@@ -1432,6 +1469,7 @@ internal sealed class MuseTabletForm : Form
         {
             return;
         }
+        _agentBusy = false;
         _recordCts?.Cancel();
         InterruptSpeech();
         _speaker.Stop();
