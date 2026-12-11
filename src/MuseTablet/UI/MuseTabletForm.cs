@@ -157,8 +157,9 @@ internal sealed class MuseTabletForm : Form
         };
         Controls.Add(_webAppOverlay);
 
-        // 60 FPS fluide (halo de bordure sans flou gaussien plein écran -> < 1 ms/frame sur Atom)
-        _frameTimer = new System.Windows.Forms.Timer { Interval = 16 };
+        // Framerate adaptatif pour ménager l'Atom Z3745D et laisser toute la marge au wake word ONNX :
+        // ~30 FPS quand actif (parole/écoute/halo), ~15 FPS au repos éveillé, 5 FPS en veille / app web.
+        _frameTimer = new System.Windows.Forms.Timer { Interval = 33 };
         _frameTimer.Tick += (_, _) =>
         {
             if ((DateTime.UtcNow - _lastPowerPollUtc).TotalSeconds >= 5.0)
@@ -189,7 +190,25 @@ internal sealed class MuseTabletForm : Form
                         : "En ligne — appuie pour parler";
                     AppendLog("Cleared stale Working halo after 45s timeout");
                 }
+
+                // Watchdog 0-trame : si WinMM cesse complètement d'appeler DataAvailable (> 6 s)
+                if (!_recording && !_speaking && !_faceDown
+                    && !MuseAudioRecovery.IsRecoveryInProgress
+                    && _wakeListener is { IsListening: true } wl
+                    && !wl.HasRecentFrames(6.0))
+                {
+                    _ = Task.Run(() => RecoverDeadMicInBackground(wl, "0 trame WinMM depuis > 6s"));
+                }
             }
+
+            int targetInterval = _webAppOverlay.IsOpen || _faceDown || (_renderer.IsSleeping && _renderer.CallState == MuseCallState.Idle)
+                ? 200
+                : (_renderer.CallState != MuseCallState.Idle || _renderer.UnoTable is not null ? 33 : 66);
+            if (_frameTimer.Interval != targetInterval)
+            {
+                _frameTimer.Interval = targetInterval;
+            }
+
             if (_webAppOverlay.IsOpen)
             {
                 _webAppOverlay.SetTalkState(_recording, _agentBusy);
@@ -1096,15 +1115,15 @@ internal sealed class MuseTabletForm : Form
                     await Task.Delay(80, recCts.Token).ConfigureAwait(false);
                     DateTime now = DateTime.UtcNow;
 
-                    // Watchdog Intel SST : 0 trame OU zéros numériques purs (peakRms==0) en 1,6 s -> récupération auto !
+                    // Watchdog Intel SST : 0 trame OU signal plat (codec figé en bruit 1-bit ±1 -> peakRms < 1.5) en 1,6 s -> récupération auto !
                     int framesSoFar = Volatile.Read(ref capturedFrames);
-                    bool stalled = framesSoFar == 0 || (framesSoFar >= 18 && peakRms == 0.0);
+                    bool stalled = framesSoFar == 0 || (framesSoFar >= 18 && peakRms < 1.5);
                     if (sharedMic is not null && !recoveredStall
                         && stalled
                         && (now - recordStartUtc).TotalMilliseconds >= 1600)
                     {
                         recoveredStall = true;
-                        string cause = framesSoFar == 0 ? "0 frames" : $"peakRms=0 sur {framesSoFar} trames";
+                        string cause = framesSoFar == 0 ? "0 frames" : $"peakRms={peakRms:F2} (<1.5) sur {framesSoFar} trames";
                         AppendLog($"Mic watchdog: {cause} in 1600ms -> Niveau 1 pur .NET reopen");
                         Ui(() => _renderer.StatusText = "Micro figé — réinitialisation…");
 
@@ -1117,7 +1136,7 @@ internal sealed class MuseTabletForm : Form
                             await Task.Delay(700, recCts.Token).ConfigureAwait(false);
                         }
 
-                        if (!fastOk || Volatile.Read(ref capturedFrames) == 0 || peakRms == 0.0)
+                        if (!fastOk || Volatile.Read(ref capturedFrames) == 0 || peakRms < 1.5)
                         {
                             AppendLog("Mic watchdog: Niveau 1 toujours muet -> Niveau 2 (--reset-audio)");
                             await Task.Run(() =>
@@ -1173,7 +1192,7 @@ internal sealed class MuseTabletForm : Form
 
             if (!heardSpeech || recordedPcm.Length < captureSampleRate / 2)
             {
-                AppendLog($"Recording discarded: isFollowUp={isFollowUp} heard={heardSpeech} frames={Volatile.Read(ref capturedFrames)} bytes={recordedPcm.Length} peakRms={peakRms:F0}");
+                AppendLog($"Recording discarded: isFollowUp={isFollowUp} heard={heardSpeech} frames={Volatile.Read(ref capturedFrames)} bytes={recordedPcm.Length} peakRms={peakRms:F1}");
                 _agentBusy = false;
                 Ui(() =>
                 {

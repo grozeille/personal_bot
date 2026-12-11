@@ -1334,11 +1334,13 @@ public sealed class MuseProtocolAndClientTests
         Assert.Equal(2, events.Count);
         Assert.False(events[1].Dark);
 
-        // Pure-digital-zero frame detector used by Intel SST silent-freeze watchdog
+        // Flat-signal detector used by Intel SST / Realtek silent-freeze watchdog (rejects 0 and ±1..±3 1-bit dither)
         byte[] allZeros = new byte[2560];
-        Assert.False(MuseWakeWordListener.HasNonZeroSample(allZeros, allZeros.Length));
-        allZeros[1024] = 1;
-        Assert.True(MuseWakeWordListener.HasNonZeroSample(allZeros, allZeros.Length));
+        Assert.False(MuseWakeWordListener.HasLiveAnalogSample(allZeros, allZeros.Length));
+        allZeros[1024] = 1; // 1-bit dither from frozen Realtek I2S codec -> still dead
+        Assert.False(MuseWakeWordListener.HasLiveAnalogSample(allZeros, allZeros.Length));
+        allZeros[1024] = 12; // real quiet-room analog floor -> live
+        Assert.True(MuseWakeWordListener.HasLiveAnalogSample(allZeros, allZeros.Length));
     }
 
     [Fact]
@@ -1527,6 +1529,14 @@ public sealed class MuseProtocolAndClientTests
             Assert.NotNull(saved2);
             string[] files = Directory.GetFiles(debugDir, "wake_*.wav");
             Assert.Equal(10, files.Length);
+
+            // Dead Intel SST / Realtek codec 1-bit dither (±1..±2) must NOT be treated as live analog signal
+            byte[] pureZeros = new byte[2560];
+            Assert.False(MuseWakeWordListener.HasLiveAnalogSample(pureZeros, pureZeros.Length));
+            byte[] dither1Bit = CreateTonePcm16(1280, amplitude: 1);
+            Assert.False(MuseWakeWordListener.HasLiveAnalogSample(dither1Bit, dither1Bit.Length));
+            byte[] quietRoomLive = CreateTonePcm16(1280, amplitude: 15);
+            Assert.True(MuseWakeWordListener.HasLiveAnalogSample(quietRoomLive, quietRoomLive.Length));
         }
         finally
         {

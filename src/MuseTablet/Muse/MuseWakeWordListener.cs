@@ -41,6 +41,13 @@ internal sealed class MuseWakeWordListener : IDisposable
     private DateTime _lastDeadAlertUtc = DateTime.MinValue;
     private long _lastFrameTicks;
     private int _consecutiveZeroFrames;
+    private int _healthFrames;
+    private int _healthMaxAbs;
+    private double _healthSumSq;
+    private long _healthSamples;
+    private double _healthInferMsSum;
+    private int _healthInferCount;
+    private bool _healthLoggedSinceOpen;
     private Action<byte[]>? _recordingCallback;
     private volatile int _mode = ModeMuted;
     private int _retryLoopActive;
@@ -110,18 +117,28 @@ internal sealed class MuseWakeWordListener : IDisposable
         return true;
     }
 
-    internal static bool HasNonZeroSample(byte[] buffer, int count)
+    internal const short LiveSignalMinAbsAmplitude = 4;
+
+    /// <summary>
+    /// Retourne true si au moins un échantillon dépasse le bruit numérique 1-2 bits (±1..±2)
+    /// émis par le codec Realtek/Intel SST lorsqu'il est figé en mode muet.
+    /// </summary>
+    internal static bool HasLiveAnalogSample(byte[] buffer, int count, short minAbsAmplitude = LiveSignalMinAbsAmplitude)
     {
         int len = Math.Min(buffer.Length, count) & ~1;
         for (int i = 0; i < len; i += 2)
         {
-            if (buffer[i] != 0 || buffer[i + 1] != 0)
+            short s = (short)(buffer[i] | (buffer[i + 1] << 8));
+            int abs = s == short.MinValue ? 32768 : Math.Abs((int)s);
+            if (abs >= minAbsAmplitude)
             {
                 return true;
             }
         }
         return false;
     }
+
+    internal static bool HasNonZeroSample(byte[] buffer, int count) => HasLiveAnalogSample(buffer, count);
 
     /// <summary>Bascule instantanément le flux 16 kHz continu vers l'enregistrement de note vocale.</summary>
     public bool BeginRecording(Action<byte[]> onFrame)
@@ -229,14 +246,14 @@ internal sealed class MuseWakeWordListener : IDisposable
                     int mode = _mode;
                     if (mode == ModeMuted) return;
 
-                    if (HasNonZeroSample(e.Buffer, e.BytesRecorded))
+                    if (HasLiveAnalogSample(e.Buffer, e.BytesRecorded))
                     {
                         Interlocked.Exchange(ref _consecutiveZeroFrames, 0);
                     }
                     else
                     {
                         int zeros = Interlocked.Increment(ref _consecutiveZeroFrames);
-                        // 75 trames x 80 ms = 6 s de zéros numériques purs -> DSP Intel SST coincé !
+                        // 75 trames x 80 ms = 6 s de signal nul ou bruit 1-bit (±1..±3) -> codec Intel SST/Realtek figé !
                         if (mode == ModeWakeWord && zeros >= 75)
                         {
                             DateTime now = DateTime.UtcNow;
@@ -244,7 +261,7 @@ internal sealed class MuseWakeWordListener : IDisposable
                             {
                                 _lastDeadAlertUtc = now;
                                 Interlocked.Exchange(ref _consecutiveZeroFrames, 0);
-                                MicDeadDetected?.Invoke($"6s de zéros numériques purs ({zeros} trames, Intel SST muet)");
+                                MicDeadDetected?.Invoke($"6s de signal micro plat (|s|<{LiveSignalMinAbsAmplitude} sur {zeros} trames, Intel SST figé)");
                             }
                         }
                     }
@@ -263,6 +280,13 @@ internal sealed class MuseWakeWordListener : IDisposable
                 mic.RecordingStopped += (_, _) => _stoppedEvent.Set();
                 _stoppedEvent.Reset();
                 Interlocked.Exchange(ref _lastFrameTicks, DateTime.UtcNow.Ticks);
+                _healthFrames = 0;
+                _healthMaxAbs = 0;
+                _healthSumSq = 0;
+                _healthSamples = 0;
+                _healthInferMsSum = 0;
+                _healthInferCount = 0;
+                _healthLoggedSinceOpen = false;
                 _waveIn = mic;
                 mic.StartRecording();
                 return true;
@@ -299,9 +323,26 @@ internal sealed class MuseWakeWordListener : IDisposable
             await foreach (byte[] chunk in _chunks.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
                 if (_mode != ModeWakeWord) continue;
+                if (!_healthLoggedSinceOpen)
+                {
+                    AccumulateRawHealth(chunk);
+                }
                 ApplySoftGainInPlace(chunk, WakeInputGain);
                 AppendDebugRing(chunk);
+                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 var (detected, score) = _engine.FeedPcm16Bytes(chunk);
+                if (!_healthLoggedSinceOpen)
+                {
+                    _healthInferMsSum += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    _healthInferCount++;
+                    if (_healthFrames >= 60) // ~4,8 s après ouverture du micro
+                    {
+                        _healthLoggedSinceOpen = true;
+                        double rms = _healthSamples > 0 ? Math.Sqrt(_healthSumSq / _healthSamples) : 0.0;
+                        double avgMs = _healthInferCount > 0 ? _healthInferMsSum / _healthInferCount : 0.0;
+                        LogMessage?.Invoke($"WakeWord health (5s): frames={_healthFrames} maxAbs={_healthMaxAbs} rms={rms:F2} avgInferMs={avgMs:F1}");
+                    }
+                }
                 if (!detected)
                 {
                     if (score >= 0.25f && (DateTime.UtcNow - _lastNearMissLogUtc).TotalSeconds >= 2.0)
@@ -336,6 +377,20 @@ internal sealed class MuseWakeWordListener : IDisposable
         {
             LogMessage?.Invoke($"WakeWord worker error: {ex.GetType().Name}: {ex.Message}");
         }
+    }
+
+    private void AccumulateRawHealth(byte[] pcm16)
+    {
+        _healthFrames++;
+        int samples = pcm16.Length / 2;
+        for (int i = 0; i < samples; i++)
+        {
+            short s = (short)(pcm16[i * 2] | (pcm16[i * 2 + 1] << 8));
+            int abs = s == short.MinValue ? 32768 : Math.Abs((int)s);
+            if (abs > _healthMaxAbs) _healthMaxAbs = abs;
+            _healthSumSq += (double)s * s;
+        }
+        _healthSamples += samples;
     }
 
     internal void AppendDebugRing(byte[] chunk)

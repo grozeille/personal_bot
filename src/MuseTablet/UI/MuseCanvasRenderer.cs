@@ -73,6 +73,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     }
 
     public RobotExpression CurrentExpression => _expression.Current;
+    public bool IsSleeping => !_sleep.IsAwake;
 
     public bool HasOverlayImage
     {
@@ -458,15 +459,14 @@ internal sealed class MuseCanvasRenderer : IDisposable
             canvas.Translate(shakeX, 0);
         }
 
-        // On passe glow: VoiceGlow.None à FacePainter pour éviter son SKMaskFilter.CreateBlur(18f)
-        // plein écran (1280x800 en flou gaussien CPU = ~80 ms/frame sur Atom) et on dessine
-        // le halo pulsant en multi-passes vectorielles (< 0,5 ms/frame = 60 FPS fluide).
+        // enableGlow: false évite le SKMaskFilter.CreateBlur(26f) logiciel sur chaque œil/bouche
+        // (~120 % CPU sur Atom Z3745D) tout en gardant un visage EVE net et le halo vectoriel rapide.
         FacePainter.DrawFace(
             canvas, width, height,
             open, gazeX, gazeY, _sleep.Yawn, timeSec,
             _expression.Current, _expression.Previous, _expression.Progress,
             mouthOverride, _sleep.IsAwake,
-            enableGlow: true, updateAvailable: false, glow: VoiceGlow.None, busyDots: false);
+            enableGlow: false, updateAvailable: false, glow: VoiceGlow.None, busyDots: false);
 
         if (Math.Abs(shakeX) > 0.2f)
         {
