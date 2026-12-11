@@ -9,19 +9,28 @@ namespace MuseTablet.UI;
 /// </summary>
 internal sealed class MuseTabletSensors : IDisposable
 {
+    public const float DarkThresholdLux = 5.0f;
+    public const float BrightThresholdLux = 15.0f;
+    public const double DarkHoldSeconds = 12.0;
+
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private readonly Queue<TimeSpan> _shakeHits = new();
     private Accelerometer? _accel;
     private SimpleOrientationSensor? _orient;
+    private LightSensor? _light;
     private bool _gInit;
     private double _gx, _gy, _gz;
     private TimeSpan _lastShake = TimeSpan.MinValue;
     private bool _faceDown;
+    private bool _ambientDark;
+    private TimeSpan? _darkSince;
 
-    public bool HasHardware => _accel is not null || _orient is not null;
+    public bool HasHardware => _accel is not null || _orient is not null || _light is not null;
+    public bool IsAmbientDark => _ambientDark;
 
     public event Action? Shaken;
     public event Action<bool>? FlipChanged;
+    public event Action<bool, float>? AmbientDarkChanged;
 
     public void Start()
     {
@@ -45,6 +54,22 @@ internal sealed class MuseTabletSensors : IDisposable
             }
         }
         catch { _orient = null; }
+
+        try
+        {
+            _light = LightSensor.GetDefault();
+            if (_light is not null)
+            {
+                _light.ReportInterval = Math.Max(_light.MinimumReportInterval, 1000u);
+                _light.ReadingChanged += OnLightReading;
+                LightSensorReading? initial = _light.GetCurrentReading();
+                if (initial is not null)
+                {
+                    FeedLightLux(initial.IlluminanceInLux, _clock.Elapsed);
+                }
+            }
+        }
+        catch { _light = null; }
     }
 
     public void SimulateShake() => Shaken?.Invoke();
@@ -53,6 +78,53 @@ internal sealed class MuseTabletSensors : IDisposable
     {
         _faceDown = !_faceDown;
         FlipChanged?.Invoke(_faceDown);
+    }
+
+    public void SimulateDarkToggle()
+    {
+        _ambientDark = !_ambientDark;
+        _darkSince = null;
+        AmbientDarkChanged?.Invoke(_ambientDark, _ambientDark ? 1.0f : 60.0f);
+    }
+
+    internal bool FeedLightLux(float lux, TimeSpan now)
+    {
+        if (!float.IsFinite(lux) || lux < 0f) return false;
+
+        if (!_ambientDark)
+        {
+            if (lux < DarkThresholdLux)
+            {
+                _darkSince ??= now;
+                if ((now - _darkSince.Value).TotalSeconds >= DarkHoldSeconds)
+                {
+                    _ambientDark = true;
+                    _darkSince = null;
+                    AmbientDarkChanged?.Invoke(true, lux);
+                    return true;
+                }
+            }
+            else
+            {
+                _darkSince = null;
+            }
+        }
+        else
+        {
+            if (lux >= BrightThresholdLux)
+            {
+                _ambientDark = false;
+                _darkSince = null;
+                AmbientDarkChanged?.Invoke(false, lux);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void OnLightReading(LightSensor sender, LightSensorReadingChangedEventArgs args)
+    {
+        FeedLightLux(args.Reading.IlluminanceInLux, _clock.Elapsed);
     }
 
     private void OnAccelReading(Accelerometer sender, AccelerometerReadingChangedEventArgs args)
@@ -74,11 +146,11 @@ internal sealed class MuseTabletSensors : IDisposable
             Math.Pow(r.AccelerationY - _gy, 2) +
             Math.Pow(r.AccelerationZ - _gz, 2));
 
-        while (_shakeHits.Count > 0 && (now - _shakeHits.Peek()).TotalMilliseconds > 400)
+        while (_shakeHits.Count > 0 && (now - _shakeHits.Peek()).TotalMilliseconds > 450)
         {
             _shakeHits.Dequeue();
         }
-        if (lin > 1.35)
+        if (lin > 0.95)
         {
             _shakeHits.Enqueue(now);
             if (_shakeHits.Count >= 3 && (_lastShake == TimeSpan.MinValue || (now - _lastShake).TotalSeconds >= 2.0))
@@ -111,6 +183,11 @@ internal sealed class MuseTabletSensors : IDisposable
         {
             _orient.OrientationChanged -= OnOrientationChanged;
             _orient = null;
+        }
+        if (_light is not null)
+        {
+            _light.ReadingChanged -= OnLightReading;
+            _light = null;
         }
     }
 }

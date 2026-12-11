@@ -101,11 +101,11 @@ Options CLI :
 
 | Capteur WinRT (`Windows.Devices.Sensors`) | État sur la Dell | Usage actuel dans `MuseTablet` | Idées pour plus tard |
 |---|---|---|---|
-| `Accelerometer` | `PRESENT` | Secousse → visage `Dizzy` (`MuseTabletSensors.cs`, seuil actuel `1.35 g` × 3 pics / 400 ms) | Assouplir le seuil (`~0.85 g`) + ajouter son `oops` pour déclenchement facile par un enfant |
+| `Accelerometer` | `PRESENT` | Secousse → visage `Dizzy` + son `oops` (`MuseTabletSensors.cs`, seuil `0.95 g` × 3 pics / 450 ms) | Détection secousse/tournis combinée avec `Gyrometer` |
 | `SimpleOrientationSensor` | `PRESENT` | Face contre table (`Facedown`) → `Sleep` + mode silencieux | Détection face vers le haut / tranche |
 | `Gyrometer` | `PRESENT` | Non utilisé | Détecter une rotation rapide (tournis → `Dizzy` + son) |
 | `Inclinometer` | `PRESENT` | Non utilisé | Tablette à l'envers (180°) → `Shocked`/`Dizzy` ; regard des yeux EVE qui suit doucement le penchement ; jeux de bille/labyrinthe dans WebView2 (`window.patate`) |
-| `LightSensor` | `PRESENT` | Non utilisé | Chambre sombre / lumière éteinte → passage automatique en `Sleep` ; coucou-caché (main devant le capteur → `Shocked`/`Laugh`) |
+| `LightSensor` | `PRESENT` | Chambre sombre (`< 5 lux` pendant 12 s) → `Sleep` doux (réveillable à la voix/tap) ; lumière (`>= 15 lux`) → réveil `Happy` (dev : `F8`) | Coucou-caché (main devant le capteur → `Shocked`/`Laugh`) |
 | `Compass` | `PRESENT` | Non utilisé | Tool `device.compass` (*« Où est le Nord ? »*) ou mini-app boussole / chasse au trésor |
 | `OrientationSensor` (9-DOF) | `PRESENT` | Non utilisé | Fusion 3D complète (quaternion) pour effets visuels ou mini-apps interactives |
 

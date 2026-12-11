@@ -1304,6 +1304,38 @@ public sealed class MuseProtocolAndClientTests
     }
 
     [Fact]
+    public void MuseTabletSensors_LightHysteresis_EntersDarkAfterHold_And_ExitsOnBrightLight()
+    {
+        using var sensors = new MuseTablet.UI.MuseTabletSensors();
+        var events = new List<(bool Dark, float Lux)>();
+        sensors.AmbientDarkChanged += (dark, lux) => events.Add((dark, lux));
+
+        // Brief dip (5 s) must be ignored
+        Assert.False(sensors.FeedLightLux(2.0f, TimeSpan.FromSeconds(10)));
+        Assert.False(sensors.FeedLightLux(2.0f, TimeSpan.FromSeconds(15)));
+        Assert.False(sensors.FeedLightLux(50.0f, TimeSpan.FromSeconds(16)));
+        Assert.Empty(events);
+
+        // Sustained dark >= 12 s enters Sleep dark mode
+        Assert.False(sensors.FeedLightLux(1.5f, TimeSpan.FromSeconds(20)));
+        Assert.False(sensors.FeedLightLux(3.0f, TimeSpan.FromSeconds(30)));
+        Assert.True(sensors.FeedLightLux(2.5f, TimeSpan.FromSeconds(32.5)));
+        Assert.True(sensors.IsAmbientDark);
+        Assert.Single(events);
+        Assert.True(events[0].Dark);
+
+        // Hysteresis band (5..15 lux) keeps dark mode
+        Assert.False(sensors.FeedLightLux(10.0f, TimeSpan.FromSeconds(40)));
+        Assert.True(sensors.IsAmbientDark);
+
+        // Bright light (>= 15 lux) wakes immediately
+        Assert.True(sensors.FeedLightLux(25.0f, TimeSpan.FromSeconds(41)));
+        Assert.False(sensors.IsAmbientDark);
+        Assert.Equal(2, events.Count);
+        Assert.False(events[1].Dark);
+    }
+
+    [Fact]
     public async Task MuseLiveLink_LetterSpace404_AutomaticallyRequestsUiShowHtmlFallbackOnce()
     {
         string tmpDir = Path.Combine(Path.GetTempPath(), "musetablet-letter-" + Guid.NewGuid().ToString("N"));

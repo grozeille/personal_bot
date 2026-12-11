@@ -23,6 +23,8 @@ internal sealed class MuseCanvasRenderer : IDisposable
     private double _petPulse;
     private double _shakePulse;
     private bool _faceDown;
+    private bool _ambientDark;
+    private TimeSpan _ambientWakeUntil = TimeSpan.Zero;
 
     // Contrôleurs du visage EVE (logique pure 100 % issue de TabletApp)
     private readonly BlinkController _blink = new();
@@ -187,6 +189,30 @@ internal sealed class MuseCanvasRenderer : IDisposable
     {
         _sleep.WakeUp(now);
         _idle.NotifyActivity(now);
+        if (_ambientDark)
+        {
+            _ambientWakeUntil = now + TimeSpan.FromSeconds(15.0);
+        }
+    }
+
+    public void SetAmbientDark(bool dark, TimeSpan now)
+    {
+        _ambientDark = dark;
+        if (dark)
+        {
+            _ambientWakeUntil = TimeSpan.Zero;
+            if (CallState == MuseCallState.Idle && !_faceDown && now >= _emotionOverrideUntil)
+            {
+                _sleep.FallAsleep(now);
+            }
+        }
+        else if (!_faceDown)
+        {
+            _sleep.WakeUp(now);
+            _idle.NotifyActivity(now);
+            _expression.SetExpression(RobotExpression.Happy, now);
+            _emotionOverrideUntil = now + TimeSpan.FromSeconds(2.0);
+        }
     }
 
     public void TriggerPet(TimeSpan now)
@@ -341,13 +367,20 @@ internal sealed class MuseCanvasRenderer : IDisposable
         bool busy = active || _faceDown || now < _emotionOverrideUntil;
         if (!busy && _sleep.IsAwake)
         {
-            if (_idle.PollTired(now))
-            {
-                _expression.SetExpression(RobotExpression.Tired, now);
-            }
-            if (_idle.SleepDue(now))
+            if (_ambientDark && now >= _ambientWakeUntil)
             {
                 _sleep.FallAsleep(now);
+            }
+            else
+            {
+                if (_idle.PollTired(now))
+                {
+                    _expression.SetExpression(RobotExpression.Tired, now);
+                }
+                if (_idle.SleepDue(now))
+                {
+                    _sleep.FallAsleep(now);
+                }
             }
         }
 

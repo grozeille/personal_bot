@@ -176,7 +176,16 @@ internal sealed class MuseTabletForm : Form
         };
         _frameTimer.Start();
 
-        _sensors.Shaken += () => Ui(() => _renderer.TriggerShake(_clock.Elapsed));
+        _sensors.Shaken += () => Ui(() =>
+        {
+            _renderer.TriggerShake(_clock.Elapsed);
+            PlayLocalSoundEffect("oops");
+        });
+        _sensors.AmbientDarkChanged += (dark, lux) => Ui(() =>
+        {
+            AppendLog($"AmbientLight: dark={dark} lux={lux:F1}");
+            _renderer.SetAmbientDark(dark, _clock.Elapsed);
+        });
         _sensors.FlipChanged += down => Ui(() =>
         {
             _faceDown = down;
@@ -1210,6 +1219,7 @@ internal sealed class MuseTabletForm : Form
             case Keys.V: _renderer.UseEveFace = !_renderer.UseEveFace; break;
             case Keys.F6: _sensors.SimulateShake(); break;
             case Keys.F7: _sensors.SimulateFlipToggle(); break;
+            case Keys.F8: _sensors.SimulateDarkToggle(); break;
         }
     }
 
