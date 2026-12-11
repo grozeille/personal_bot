@@ -132,6 +132,10 @@ internal sealed class MuseTabletForm : Form
         _webAppOverlay = new MuseWebAppOverlay(_store.StateDirectory);
         _webAppOverlay.TalkRequested += HandleFaceTap;
         _webAppOverlay.LogMessage += AppendLog;
+        _webAppOverlay.MuseAssetFetcher = (fsPath, ct) =>
+            _liveLink is { IsConnected: true } link
+                ? link.FetchImageFromUrlOrNoiseAsync(fsPath, ct)
+                : Task.FromResult<byte[]?>(null);
         _webAppOverlay.Closed += () =>
         {
             _renderer.WakeUp(_clock.Elapsed);

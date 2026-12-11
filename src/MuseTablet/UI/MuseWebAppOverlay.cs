@@ -1,7 +1,9 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -44,9 +46,18 @@ internal sealed class MuseWebAppOverlay : Panel
 
     private const string VirtualMediaHost = "media.musetablet.local";
     private const string VirtualMediaOrigin = "https://media.musetablet.local/";
+    private const string VirtualMuseFsHost = "musefs.musetablet.local";
+    internal const string VirtualMuseFsOrigin = "https://musefs.musetablet.local/";
+    private const int MaxCachedAssetBytes = 8 * 1024 * 1024;
+
+    private static readonly Regex MetaVmMediaRegex = new(
+        @"https://[a-zA-Z0-9._-]+\.metaaivm\.com/(?:media|fs)/raw/",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private readonly string _userDataFolder;
     private readonly string _mediaFolder;
+    private readonly string _museFsCacheFolder;
+    private readonly SemaphoreSlim _assetFetchGate = new(4, 4);
     private readonly Panel _topBar;
     private readonly RoundedChipButton _backButton;
     private readonly Label _titleLabel;
@@ -68,10 +79,14 @@ internal sealed class MuseWebAppOverlay : Panel
     public event Action<string>? WebMessageToPatate;
     public event Action<string>? LogMessage;
 
+    /// <summary>Téléchargeur asynchrone d'assets VM Muse (/fs/raw/...) via Noise_XX pour les mini-apps.</summary>
+    public Func<string, CancellationToken, Task<byte[]?>>? MuseAssetFetcher { get; set; }
+
     public MuseWebAppOverlay(string stateDirectory)
     {
         _userDataFolder = Path.Combine(stateDirectory, "webview2-cache");
         _mediaFolder = Path.Combine(stateDirectory, "media-tmp");
+        _museFsCacheFolder = Path.Combine(stateDirectory, "musefs-cache");
         Dock = DockStyle.Fill;
         BackColor = Color.Black;
         Visible = false;
@@ -167,12 +182,18 @@ internal sealed class MuseWebAppOverlay : Panel
 
         try
         {
+            Directory.CreateDirectory(_mediaFolder);
+            string preparedHtml = RewriteMuseAssetUrls(WrapIfFragment(html));
+            string stamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
+            string appPath = Path.Combine(_mediaFolder, "app.html");
+            await File.WriteAllTextAsync(appPath, preparedHtml, new UTF8Encoding(false)).ConfigureAwait(true);
+
             WebView2 wv = await EnsureWebViewAsync().ConfigureAwait(true);
             if (!_isOpen || _disposed || wv.CoreWebView2 is null) return;
 
             _loadingLabel.Visible = false;
             wv.Visible = true;
-            wv.CoreWebView2.NavigateToString(WrapIfFragment(html));
+            wv.CoreWebView2.Navigate($"{VirtualMediaOrigin}app.html?v={stamp}");
             LogMessage?.Invoke($"WebApp opened: title='{_titleLabel.Text}' bytes={html.Length}");
         }
         catch (Exception ex)
@@ -375,9 +396,49 @@ internal sealed class MuseWebAppOverlay : Panel
             }
         };
         core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
-        core.WebResourceRequested += (_, e) =>
+        core.WebResourceRequested += async (_, e) =>
         {
             string uri = e.Request.Uri ?? "";
+            if (TryExtractMuseFsPath(uri) is { } fsRawPath)
+            {
+                CoreWebView2Deferral deferral = e.GetDeferral();
+                try
+                {
+                    byte[]? data = await FetchOrReadCachedMuseAssetAsync(fsRawPath).ConfigureAwait(true);
+                    if (!_disposed && _env is not null)
+                    {
+                        if (data is { Length: > 0 })
+                        {
+                            string mime = GuessMimeType(fsRawPath);
+                            var ms = new MemoryStream(data, writable: false);
+                            e.Response = _env.CreateWebResourceResponse(
+                                ms,
+                                200,
+                                "OK",
+                                $"Content-Type: {mime}\r\nCache-Control: public, max-age=86400\r\nAccess-Control-Allow-Origin: *");
+                        }
+                        else
+                        {
+                            LogMessage?.Invoke($"MuseFs asset not found: {fsRawPath}");
+                            e.Response = _env.CreateWebResourceResponse(null, 404, "Not Found", "Access-Control-Allow-Origin: *");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogMessage?.Invoke($"MuseFs proxy error ({fsRawPath}): {ex.Message}");
+                    if (!_disposed && _env is not null)
+                    {
+                        e.Response = _env.CreateWebResourceResponse(null, 502, "Proxy Error", "");
+                    }
+                }
+                finally
+                {
+                    try { deferral.Complete(); } catch { }
+                }
+                return;
+            }
+
             if ((uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
                 || uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                 && !uri.StartsWith(VirtualMediaOrigin, StringComparison.OrdinalIgnoreCase)
@@ -463,6 +524,123 @@ internal sealed class MuseWebAppOverlay : Panel
             """;
     }
 
+    internal static string RewriteMuseAssetUrls(string html)
+    {
+        if (string.IsNullOrEmpty(html)) return html;
+        string rewritten = Regex.Replace(html, @"sandbox://", VirtualMuseFsOrigin, RegexOptions.IgnoreCase);
+        rewritten = MetaVmMediaRegex.Replace(rewritten, VirtualMuseFsOrigin);
+        return rewritten;
+    }
+
+    internal static string? TryExtractMuseFsPath(string uri)
+    {
+        if (string.IsNullOrWhiteSpace(uri)) return null;
+        if (!Uri.TryCreate(uri, UriKind.Absolute, out Uri? parsed)) return null;
+
+        if (string.Equals(parsed.Host, VirtualMuseFsHost, StringComparison.OrdinalIgnoreCase))
+        {
+            string rel = parsed.AbsolutePath.TrimStart('/');
+            if (string.IsNullOrWhiteSpace(rel)) return null;
+            if (rel.StartsWith("fs/raw/", StringComparison.OrdinalIgnoreCase)) return "/" + rel;
+            if (rel.StartsWith("media/raw/", StringComparison.OrdinalIgnoreCase)) return "/fs/raw/" + rel["media/raw/".Length..];
+            return "/fs/raw/" + rel;
+        }
+
+        if (parsed.Host.EndsWith(".metaaivm.com", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(parsed.Host, VirtualMediaHost, StringComparison.OrdinalIgnoreCase))
+        {
+            string p = parsed.AbsolutePath;
+            if (p.StartsWith("/media/raw/", StringComparison.OrdinalIgnoreCase))
+            {
+                return "/fs/raw/" + p["/media/raw/".Length..].TrimStart('/');
+            }
+            if (p.StartsWith("/fs/raw/", StringComparison.OrdinalIgnoreCase))
+            {
+                return p;
+            }
+        }
+
+        return null;
+    }
+
+    internal static string GuessMimeType(string path)
+    {
+        string clean = path.Split('?', '#')[0];
+        return Path.GetExtension(clean).ToLowerInvariant() switch
+        {
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".png" => "image/png",
+            ".webp" => "image/webp",
+            ".gif" => "image/gif",
+            ".svg" => "image/svg+xml",
+            ".ico" => "image/x-icon",
+            ".bmp" => "image/bmp",
+            ".mp3" => "audio/mpeg",
+            ".wav" => "audio/wav",
+            ".ogg" => "audio/ogg",
+            ".mp4" => "video/mp4",
+            ".webm" => "video/webm",
+            ".js" or ".mjs" => "application/javascript; charset=utf-8",
+            ".css" => "text/css; charset=utf-8",
+            ".json" => "application/json; charset=utf-8",
+            ".woff2" => "font/woff2",
+            ".woff" => "font/woff",
+            ".ttf" => "font/ttf",
+            _ => "application/octet-stream",
+        };
+    }
+
+    private async Task<byte[]?> FetchOrReadCachedMuseAssetAsync(string fsRawPath)
+    {
+        string cacheFile = Path.Combine(
+            _museFsCacheFolder,
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fsRawPath))) + ".bin");
+
+        try
+        {
+            if (File.Exists(cacheFile))
+            {
+                byte[] cached = await File.ReadAllBytesAsync(cacheFile).ConfigureAwait(false);
+                if (cached.Length > 0) return cached;
+            }
+        }
+        catch
+        {
+        }
+
+        Func<string, CancellationToken, Task<byte[]?>>? fetcher = MuseAssetFetcher;
+        if (fetcher is null) return null;
+
+        await _assetFetchGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (File.Exists(cacheFile))
+            {
+                byte[] cached = await File.ReadAllBytesAsync(cacheFile).ConfigureAwait(false);
+                if (cached.Length > 0) return cached;
+            }
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+            byte[]? fetched = await fetcher(fsRawPath, cts.Token).ConfigureAwait(false);
+            if (fetched is { Length: > 0 and <= MaxCachedAssetBytes })
+            {
+                try
+                {
+                    Directory.CreateDirectory(_museFsCacheFolder);
+                    await File.WriteAllBytesAsync(cacheFile, fetched).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+            return fetched;
+        }
+        finally
+        {
+            _assetFetchGate.Release();
+        }
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (!_disposed && disposing)
@@ -470,6 +648,7 @@ internal sealed class MuseWebAppOverlay : Panel
             _disposed = true;
             DestroyWebView();
             CleanupMediaFiles();
+            _assetFetchGate.Dispose();
         }
         base.Dispose(disposing);
     }

@@ -861,6 +861,22 @@ public sealed class MuseProtocolAndClientTests
         Assert.Equal("memory-pokemon", MuseDeviceTools.SanitizeAppSlug("  Mémory Pokémon!! / .. "));
         Assert.Contains("<!doctype html>", MuseTablet.UI.MuseWebAppOverlay.WrapIfFragment("<h1>Coucou</h1>"));
 
+        // Verify sandbox:// and *.metaaivm.com/media/raw/ rewriting + musefs path extraction for webapps (e.g. Bingo Demon Slayer)
+        string bingoSnippet = """<img src="sandbox://workspace/user/media_library/image/back.jpeg"><script>var BASE="sandbox://workspace/user/media_library/image/"; var u="https://74e34254.metaaivm.com/media/raw/workspace/a.png";</script>""";
+        string rewritten = MuseTablet.UI.MuseWebAppOverlay.RewriteMuseAssetUrls(bingoSnippet);
+        Assert.DoesNotContain("sandbox://", rewritten);
+        Assert.Contains("https://musefs.musetablet.local/workspace/user/media_library/image/back.jpeg", rewritten);
+        Assert.Contains("var BASE=\"https://musefs.musetablet.local/workspace/user/media_library/image/\";", rewritten);
+        Assert.Contains("https://musefs.musetablet.local/workspace/a.png", rewritten);
+
+        Assert.Equal("/fs/raw/workspace/user/media_library/image/back.jpeg",
+            MuseTablet.UI.MuseWebAppOverlay.TryExtractMuseFsPath("https://musefs.musetablet.local/workspace/user/media_library/image/back.jpeg"));
+        Assert.Equal("/fs/raw/workspace/a.png",
+            MuseTablet.UI.MuseWebAppOverlay.TryExtractMuseFsPath("https://74e34254.metaaivm.com/media/raw/workspace/a.png"));
+        Assert.Null(MuseTablet.UI.MuseWebAppOverlay.TryExtractMuseFsPath("https://evil.example/a.png"));
+        Assert.Equal("image/jpeg", MuseTablet.UI.MuseWebAppOverlay.GuessMimeType("/fs/raw/workspace/back.jpeg"));
+        Assert.Equal("image/png", MuseTablet.UI.MuseWebAppOverlay.GuessMimeType("/fs/raw/workspace/a.png"));
+
         string appsDir = Path.Combine(Path.GetTempPath(), "musetablet-apps-" + Guid.NewGuid().ToString("N"));
         try
         {
