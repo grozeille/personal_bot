@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
@@ -59,13 +60,14 @@ internal static class MuseAudioRecovery
 
         try
         {
-            EnsureMicUnmutedAndReady(log);
-
+            // NE PAS ouvrir CoreAudio/MMDeviceEnumerator avant le reset matériel Intel SST
+            // (un handle COM encore ouvert dans Audiosrv peut provoquer CR_REMOVE_VETOED sur CM_Disable_DevNode).
             string taskFile = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.Windows),
                 "System32", "Tasks", ScheduledTaskName);
             if (!File.Exists(taskFile))
             {
+                EnsureMicUnmutedAndReady(log);
                 return false;
             }
 
@@ -116,7 +118,7 @@ internal static class MuseAudioRecovery
             {
                 Thread.Sleep(300);
             }
-            Thread.Sleep(600);
+            Thread.Sleep(1200);
             EnsureMicUnmutedAndReady(log);
             log?.Invoke($"AudioRecovery: completed in {sw.ElapsedMilliseconds} ms (waveInDevs={WaveInEvent.DeviceCount}).");
             return true;
@@ -134,26 +136,86 @@ internal static class MuseAudioRecovery
 
     /// <summary>
     /// Exécuté par `MuseTablet.exe --reset-audio` (via tâche planifiée élevée sans UAC, zéro .ps1) :
-    /// redémarre Audiosrv et cycle Intel SST Audio Device (WDM) + Realtek I2S Audio Codec en pur Win32/C#.
+    /// 1. Désactive la mise en veille D3 (30 s) du pilote Intel SST dans PowerSettings (qui fige l'ADC Realtek à ±1).
+    /// 2. Arrête proprement Audiosrv, cycle Intel SST + Realtek I2S en pur Win32 (cfgmgr32.dll), puis redémarre Audiosrv.
     /// </summary>
     public static int RunElevatedAudioResetCommand()
     {
         try
         {
+            DisableIntelSstIdlePowerDown();
+
             RunSc("stop Audiosrv");
-            Thread.Sleep(600);
+            WaitForServiceState("Audiosrv", "STOPPED", timeoutMs: 4500);
+            Thread.Sleep(400);
 
             CyclePnpDeviceByFriendlyName("Intel SST Audio Device (WDM)");
             CyclePnpDeviceByFriendlyName("Realtek I2S Audio Codec");
 
             RunSc("start Audiosrv");
-            Thread.Sleep(900);
-            EnsureMicUnmutedAndReady();
+            WaitForServiceState("Audiosrv", "RUNNING", timeoutMs: 5000);
+            Thread.Sleep(1200);
             return 0;
         }
         catch
         {
             return 1;
+        }
+    }
+
+    private static void DisableIntelSstIdlePowerDown()
+    {
+        try
+        {
+            const string audioClassPath = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e96c-e325-11ce-bfc1-08002be10318}";
+            using RegistryKey? classKey = Registry.LocalMachine.OpenSubKey(audioClassPath, writable: false);
+            if (classKey is null) return;
+            foreach (string subName in classKey.GetSubKeyNames())
+            {
+                using RegistryKey? devKey = classKey.OpenSubKey(subName, writable: false);
+                string desc = devKey?.GetValue("DriverDesc")?.ToString() ?? "";
+                if (!desc.Contains("Intel SST", StringComparison.OrdinalIgnoreCase)) continue;
+
+                using RegistryKey? psKey = Registry.LocalMachine.OpenSubKey($@"{audioClassPath}\{subName}\PowerSettings", writable: true);
+                if (psKey is null) continue;
+                psKey.SetValue("ConservationIdleTime", 0, RegistryValueKind.DWord);
+                psKey.SetValue("PerformanceIdleTime", 0, RegistryValueKind.DWord);
+                psKey.SetValue("IdlePowerState", 0, RegistryValueKind.DWord);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void WaitForServiceState(string serviceName, string desiredState, int timeoutMs)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            try
+            {
+                using var p = Process.Start(new ProcessStartInfo
+                {
+                    FileName = "sc.exe",
+                    Arguments = $"query {serviceName}",
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                });
+                string outText = p?.StandardOutput.ReadToEnd() ?? "";
+                p?.WaitForExit(2000);
+                if (outText.Contains(desiredState, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+            }
+            catch
+            {
+                return;
+            }
+            Thread.Sleep(250);
         }
     }
 
@@ -181,6 +243,7 @@ internal static class MuseAudioRecovery
     private const uint CmDrpFriendlyName = 0x0000000D;
     private const uint CmDrpDeviceDesc = 0x00000001;
     private const uint CmDisableStandard = 0x00000000;
+    private const uint CmDisableHardware = 0x00000002;
 
     [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
     private static extern uint CM_Get_Device_ID_List_SizeW(out uint pulLen, string? pszFilter, uint ulFlags);
@@ -220,10 +283,13 @@ internal static class MuseAudioRecovery
             if (string.IsNullOrEmpty(name)) name = ReadDevNodeString(devInst, CmDrpDeviceDesc);
             if (!string.Equals(name, targetName, StringComparison.OrdinalIgnoreCase)) continue;
 
-            CM_Disable_DevNode(devInst, CmDisableStandard);
-            Thread.Sleep(500);
+            if (CM_Disable_DevNode(devInst, CmDisableHardware) != CrSuccess)
+            {
+                CM_Disable_DevNode(devInst, CmDisableStandard);
+            }
+            Thread.Sleep(600);
             CM_Enable_DevNode(devInst, 0);
-            Thread.Sleep(700);
+            Thread.Sleep(900);
         }
     }
 
@@ -318,6 +384,16 @@ internal sealed class MuseSpeaker : IMuseAudioSink, IDisposable
             {
                 try { _output.Stop(); } catch { }
             }
+        }
+    }
+
+    /// <summary>Ferme complètement le périphérique WinMM WaveOut (indispensable avant un reset matériel Intel SST).</summary>
+    public void ReleaseDevice()
+    {
+        lock (_lock)
+        {
+            DisposeOutputLocked();
+            _buffer.ClearBuffer();
         }
     }
 

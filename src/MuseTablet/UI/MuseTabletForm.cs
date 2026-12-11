@@ -283,8 +283,8 @@ internal sealed class MuseTabletForm : Form
                 Ui(() =>
                 {
                     if (IsDisposed) return;
-                    _speaker.Start();
                     InitWakeWord();
+                    _speaker.Start();
                 });
             });
         };
@@ -1089,6 +1089,7 @@ internal sealed class MuseTabletForm : Form
                     await Task.Run(() =>
                     {
                         sharedMic.HardStop();
+                        _speaker.ReleaseDevice();
                         MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
                         _speaker.Reinitialize();
                     }, recCts.Token).ConfigureAwait(false);
@@ -1142,6 +1143,7 @@ internal sealed class MuseTabletForm : Form
                             await Task.Run(() =>
                             {
                                 sharedMic.HardStop();
+                                _speaker.ReleaseDevice();
                                 MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
                                 _speaker.Reinitialize();
                             }, recCts.Token).ConfigureAwait(false);
@@ -1464,12 +1466,13 @@ internal sealed class MuseTabletForm : Form
 
             AppendLog("WakeWord watchdog: toujours 0 après Niveau 1 -> Niveau 2 (--reset-audio)...");
             listener.HardStop();
+            _speaker.ReleaseDevice();
             MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
             Ui(() =>
             {
                 if (IsDisposed) return;
-                _speaker.Reinitialize();
                 ResumeWakeWordIfIdle();
+                _speaker.Reinitialize();
             });
         }
         catch (Exception ex)
@@ -1491,7 +1494,7 @@ internal sealed class MuseTabletForm : Form
         _agentBusy = false;
         _recordCts?.Cancel();
         InterruptSpeech();
-        _speaker.Stop();
+        _speaker.ReleaseDevice();
         StartOrRestartLiveLink();
         _ = Task.Run(() =>
         {
@@ -1502,7 +1505,6 @@ internal sealed class MuseTabletForm : Form
                 Ui(() =>
                 {
                     if (IsDisposed) return;
-                    _speaker.Reinitialize();
                     if (_wakeListener is null)
                     {
                         InitWakeWord();
@@ -1511,6 +1513,7 @@ internal sealed class MuseTabletForm : Form
                     {
                         ResumeWakeWordIfIdle();
                     }
+                    _speaker.Reinitialize();
                 });
             }
             finally
