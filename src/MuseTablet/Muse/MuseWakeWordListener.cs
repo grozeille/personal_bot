@@ -17,9 +17,13 @@ internal sealed class MuseWakeWordListener : IDisposable
     private const int ModeRecording = 1;
     private const int ModeMuted = 2;
     private const float WakeInputGain = 2.4f;
+    private const int DebugRingChunkCapacity = 32; // 32 * 80 ms = 2,56 s d'audio pré-déclenchement en RAM
+    private const int MaxDebugWavFiles = 10;
     private static readonly TimeSpan Cooldown = TimeSpan.FromSeconds(3);
 
     private readonly OpenWakeWordEngine _engine;
+    private readonly string? _debugWavDir;
+    private readonly Queue<byte[]> _debugRing = new(DebugRingChunkCapacity + 1);
     private readonly object _micLock = new();
     private readonly ManualResetEventSlim _stoppedEvent = new(true);
     private readonly Channel<byte[]> _chunks = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(24)
@@ -51,9 +55,10 @@ internal sealed class MuseWakeWordListener : IDisposable
     public event Action<string>? MicDeadDetected;
     public event Action<string>? LogMessage;
 
-    public MuseWakeWordListener(OpenWakeWordEngine engine)
+    public MuseWakeWordListener(OpenWakeWordEngine engine, string? debugWavDirectory = null)
     {
         _engine = engine;
+        _debugWavDir = string.IsNullOrWhiteSpace(debugWavDirectory) ? null : debugWavDirectory;
     }
 
     public void Start()
@@ -295,10 +300,11 @@ internal sealed class MuseWakeWordListener : IDisposable
             {
                 if (_mode != ModeWakeWord) continue;
                 ApplySoftGainInPlace(chunk, WakeInputGain);
+                AppendDebugRing(chunk);
                 var (detected, score) = _engine.FeedPcm16Bytes(chunk);
                 if (!detected)
                 {
-                    if (score >= 0.22f && (DateTime.UtcNow - _lastNearMissLogUtc).TotalSeconds >= 2.0)
+                    if (score >= 0.25f && (DateTime.UtcNow - _lastNearMissLogUtc).TotalSeconds >= 2.0)
                     {
                         _lastNearMissLogUtc = DateTime.UtcNow;
                         LogMessage?.Invoke($"WakeWord near-miss score={score:F3}");
@@ -310,9 +316,16 @@ internal sealed class MuseWakeWordListener : IDisposable
                 if (now - _lastTriggerUtc < Cooldown) continue;
                 _lastTriggerUtc = now;
 
+                string? savedWav = TrySaveDebugWakeWav(score);
+                if (savedWav is not null)
+                {
+                    LogMessage?.Invoke($"WakeWord debug wav saved: {Path.GetFileName(savedWav)}");
+                }
+
                 // Coupe immédiatement le wake word en logiciel avant de notifier l'UI
                 _mode = ModeMuted;
                 _engine.Reset();
+                _debugRing.Clear();
                 WakeDetected?.Invoke(score);
             }
         }
@@ -322,6 +335,52 @@ internal sealed class MuseWakeWordListener : IDisposable
         catch (Exception ex)
         {
             LogMessage?.Invoke($"WakeWord worker error: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    internal void AppendDebugRing(byte[] chunk)
+    {
+        if (_debugWavDir is null) return;
+        _debugRing.Enqueue(chunk);
+        while (_debugRing.Count > DebugRingChunkCapacity)
+        {
+            _debugRing.Dequeue();
+        }
+    }
+
+    internal string? TrySaveDebugWakeWav(float score)
+    {
+        if (_debugWavDir is null || _debugRing.Count == 0) return null;
+        try
+        {
+            Directory.CreateDirectory(_debugWavDir);
+            int totalBytes = 0;
+            foreach (byte[] c in _debugRing) totalBytes += c.Length;
+            byte[] pcm = new byte[totalBytes];
+            int offset = 0;
+            foreach (byte[] c in _debugRing)
+            {
+                Buffer.BlockCopy(c, 0, pcm, offset, c.Length);
+                offset += c.Length;
+            }
+            byte[] wav = MuseVoiceNoteClient.BuildWavPcm16Mono(pcm, OpenWakeWordEngine.SampleRate);
+            string scoreTag = ((int)Math.Round(score * 1000)).ToString("D3");
+            string file = Path.Combine(_debugWavDir, $"wake_{DateTime.Now:yyyyMMdd_HHmmss}_{scoreTag}.wav");
+            File.WriteAllBytes(file, wav);
+
+            // Garde au maximum les 10 derniers déclencheurs
+            string[] existing = Directory.GetFiles(_debugWavDir, "wake_*.wav")
+                .OrderByDescending(f => f, StringComparer.Ordinal)
+                .ToArray();
+            for (int i = MaxDebugWavFiles; i < existing.Length; i++)
+            {
+                try { File.Delete(existing[i]); } catch { }
+            }
+            return file;
+        }
+        catch
+        {
+            return null;
         }
     }
 

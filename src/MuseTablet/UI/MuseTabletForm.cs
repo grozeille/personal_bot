@@ -59,6 +59,7 @@ internal sealed class MuseTabletForm : Form
     private int _reinitInProgress;
     private DateTime _lastToolExpressionUtc = DateTime.MinValue;
     private DateTime _lastToolProutUtc = DateTime.MinValue;
+    private DateTime _lastAgentActivityUtc = DateTime.MinValue;
     private CancellationTokenSource? _recordCts;
     private CancellationTokenSource? _playbackCts;
     private TaskCompletionSource? _finishRecordingTcs;
@@ -85,7 +86,7 @@ internal sealed class MuseTabletForm : Form
         float pitchFactor = MuseVoiceNoteClient.DefaultPitchFactor,
         float robotMix = MuseVoiceNoteClient.DefaultRobotMix,
         bool wakeWordEnabled = true,
-        float wakeThreshold = 0.42f,
+        float wakeThreshold = 0.52f,
         string displayName = "Patate")
     {
         _store = store;
@@ -164,6 +165,18 @@ internal sealed class MuseTabletForm : Form
             {
                 _lastPowerPollUtc = DateTime.UtcNow;
                 CheckBatteryAndChargerState();
+                if (!_recording && !_speaking
+                    && (_agentBusy || _renderer.CallState == MuseCallState.Working)
+                    && _lastAgentActivityUtc != DateTime.MinValue
+                    && (DateTime.UtcNow - _lastAgentActivityUtc).TotalSeconds >= 45.0)
+                {
+                    _agentBusy = false;
+                    _renderer.CallState = MuseCallState.Idle;
+                    _renderer.StatusText = _wakeListener is not null
+                        ? "En ligne — dis « Hey Patate » ou appuie"
+                        : "En ligne — appuie pour parler";
+                    AppendLog("Cleared stale Working halo after 45s timeout");
+                }
             }
             if (_webAppOverlay.IsOpen)
             {
@@ -251,8 +264,10 @@ internal sealed class MuseTabletForm : Form
         if (!_wakeWordEnabled || _wakeListener is not null) return;
         try
         {
-            var engine = OpenWakeWordEngine.CreateDefault(_store.StateDirectory, threshold: _wakeThreshold, patience: 1);
-            var listener = new MuseWakeWordListener(engine);
+            const int wakePatience = 2;
+            var engine = OpenWakeWordEngine.CreateDefault(_store.StateDirectory, threshold: _wakeThreshold, patience: wakePatience);
+            string wakeDebugDir = Path.Combine(_store.StateDirectory, "wake-debug");
+            var listener = new MuseWakeWordListener(engine, wakeDebugDir);
             listener.LogMessage += AppendLog;
             listener.MicDeadDetected += reason =>
             {
@@ -273,7 +288,7 @@ internal sealed class MuseTabletForm : Form
             });
             _wakeListener = listener;
             listener.Start();
-            AppendLog($"WakeWord ready: model={engine.ModelName} threshold={_wakeThreshold:F2} listening={listener.IsListening} audioPitch={_ttsPlayer.PitchFactor:F2} robotMix={_ttsPlayer.RobotMix:F2}");
+            AppendLog($"WakeWord ready: model={engine.ModelName} threshold={_wakeThreshold:F2} patience={wakePatience} listening={listener.IsListening} audioPitch={_ttsPlayer.PitchFactor:F2} robotMix={_ttsPlayer.RobotMix:F2}");
         }
         catch (Exception ex)
         {
@@ -338,8 +353,9 @@ internal sealed class MuseTabletForm : Form
                 {
                     _renderer.CallState = MuseCallState.Connecting;
                 }
-                else if (registered && _renderer.CallState == MuseCallState.Connecting)
+                else if (registered)
                 {
+                    _agentBusy = false;
                     _renderer.CallState = MuseCallState.Idle;
                 }
             }
@@ -438,6 +454,7 @@ internal sealed class MuseTabletForm : Form
         link.TranscriptUpdated += (_, text, _) => Ui(() =>
         {
             if (IsUnsupportedLanguageReply(text)) return;
+            _lastAgentActivityUtc = DateTime.UtcNow;
             if (!_faceDown)
             {
                 _renderer.WakeUp(_clock.Elapsed);
@@ -448,6 +465,10 @@ internal sealed class MuseTabletForm : Form
         link.AgentActivityChanged += (activityText, isBusy) => Ui(() =>
         {
             _agentBusy = isBusy;
+            if (isBusy)
+            {
+                _lastAgentActivityUtc = DateTime.UtcNow;
+            }
             if (!_recording && !_speaking)
             {
                 _renderer.CallState = isBusy ? MuseCallState.Working : MuseCallState.Idle;
@@ -1132,6 +1153,7 @@ internal sealed class MuseTabletForm : Form
 
             Ui(() =>
             {
+                _lastAgentActivityUtc = DateTime.UtcNow;
                 _renderer.CallState = MuseCallState.Working;
                 _renderer.StatusText = $"{_renderer.MuseName} réfléchit…";
             });

@@ -1487,6 +1487,53 @@ public sealed class MuseProtocolAndClientTests
         Assert.Equal(TabletApp.UI.RobotExpression.Tired, tiredExpr);
     }
 
+    [Fact]
+    public void MuseWakeWordListener_DebugRingBuffer_CapsLength_SavesValidWav_And_PrunesOldFiles()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "musetablet-wakedbg-" + Guid.NewGuid().ToString("N"));
+        string stateDir = Path.Combine(dir, "state");
+        string debugDir = Path.Combine(dir, "wake-debug");
+        Directory.CreateDirectory(stateDir);
+        try
+        {
+            using var engine = OpenWakeWordEngine.CreateDefault(stateDir, threshold: 0.52f, patience: 2);
+            Assert.Equal(0.52f, engine.Threshold);
+            Assert.Equal(2, engine.Patience);
+
+            using var listener = new MuseWakeWordListener(engine, debugDir);
+            byte[] chunk = CreateTonePcm16(OpenWakeWordEngine.ChunkSamples, amplitude: 2500);
+            // Push 40 chunks (3.2 s) -> ring buffer must cap at 32 chunks (2.56 s = 81920 bytes PCM)
+            for (int i = 0; i < 40; i++)
+            {
+                listener.AppendDebugRing(chunk);
+            }
+
+            string? saved = listener.TrySaveDebugWakeWav(0.876f);
+            Assert.NotNull(saved);
+            Assert.True(File.Exists(saved));
+            Assert.Contains("_876.wav", Path.GetFileName(saved));
+
+            byte[] wav = File.ReadAllBytes(saved!);
+            Assert.Equal("RIFF", Encoding.ASCII.GetString(wav, 0, 4));
+            Assert.Equal("WAVE", Encoding.ASCII.GetString(wav, 8, 4));
+            Assert.Equal(44 + 32 * OpenWakeWordEngine.ChunkSamples * 2, wav.Length);
+
+            // Create 12 older dummy files + save one more -> rolling cap must leave at most 10 files
+            for (int i = 0; i < 12; i++)
+            {
+                File.WriteAllBytes(Path.Combine(debugDir, $"wake_20250101_0000{i:D2}_500.wav"), new byte[44]);
+            }
+            string? saved2 = listener.TrySaveDebugWakeWav(0.912f);
+            Assert.NotNull(saved2);
+            string[] files = Directory.GetFiles(debugDir, "wake_*.wav");
+            Assert.Equal(10, files.Length);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
     private sealed class StubLocationService(TabletApp.AI.DeviceLocation loc) : TabletApp.AI.IDeviceLocationService
     {
         public Task<TabletApp.AI.DeviceLocation?> GetLocationAsync(CancellationToken ct) => Task.FromResult<TabletApp.AI.DeviceLocation?>(loc);
