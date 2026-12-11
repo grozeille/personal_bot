@@ -233,9 +233,10 @@ internal sealed class MuseWakeWordListener : IDisposable
             if (_disposed) return false;
             try
             {
+                int micDev = MuseAudioRecovery.SelectPreferredMicDeviceNumber(LogMessage);
                 var mic = new WaveInEvent
                 {
-                    DeviceNumber = 0,
+                    DeviceNumber = micDev,
                     WaveFormat = new WaveFormat(OpenWakeWordEngine.SampleRate, 16, 1),
                     BufferMilliseconds = 80, // exactement 1280 échantillons par callback
                 };

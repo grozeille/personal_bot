@@ -20,6 +20,90 @@ internal static class MuseAudioRecovery
 
     public static bool IsRecoveryInProgress => Volatile.Read(ref _inProgress) != 0;
 
+    /// <summary>
+    /// Sélectionne le micro intégré de la tablette (Intel SST / non-Bluetooth Hands-Free)
+    /// pour éviter qu'un haut-parleur Bluetooth (ex. Bose SoundLink) ne bascule en mode
+    /// casque HFP basse qualité dès qu'on ouvre le micro.
+    /// </summary>
+    public static int SelectPreferredMicDeviceNumber(Action<string>? log = null)
+    {
+        try
+        {
+            int count = WaveInEvent.DeviceCount;
+            if (count <= 1) return 0;
+
+            int fallbackNonBt = -1;
+            for (int i = 0; i < count; i++)
+            {
+                string name = WaveInEvent.GetCapabilities(i).ProductName ?? "";
+                if (name.Contains("Intel SST", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("Realtek", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("Array", StringComparison.OrdinalIgnoreCase))
+                {
+                    log?.Invoke($"AudioDevice: selected built-in mic [{i}] '{name}'");
+                    return i;
+                }
+                if (fallbackNonBt < 0 && !IsBluetoothHandsFreeName(name) && !name.Contains("Bose", StringComparison.OrdinalIgnoreCase))
+                {
+                    fallbackNonBt = i;
+                }
+            }
+            if (fallbackNonBt >= 0)
+            {
+                log?.Invoke($"AudioDevice: selected non-HFP mic [{fallbackNonBt}] '{WaveInEvent.GetCapabilities(fallbackNonBt).ProductName}'");
+                return fallbackNonBt;
+            }
+        }
+        catch
+        {
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// Sélectionne la sortie haute qualité (Bluetooth Stereo A2DP en priorité, jamais Hands-Free/Headset).
+    /// </summary>
+    public static int SelectPreferredSpeakerDeviceNumber(Action<string>? log = null)
+    {
+        try
+        {
+            int count = WaveOut.DeviceCount;
+            if (count <= 0) return -1;
+
+            int fallbackGood = -1;
+            for (int i = 0; i < count; i++)
+            {
+                string name = WaveOut.GetCapabilities(i).ProductName ?? "";
+                if (IsBluetoothHandsFreeName(name)) continue;
+                if (name.Contains("Stereo", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("Bose", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("JBL", StringComparison.OrdinalIgnoreCase))
+                {
+                    log?.Invoke($"AudioDevice: selected stereo speaker [{i}] '{name}'");
+                    return i;
+                }
+                if (fallbackGood < 0)
+                {
+                    fallbackGood = i;
+                }
+            }
+            if (fallbackGood >= 0)
+            {
+                return fallbackGood;
+            }
+        }
+        catch
+        {
+        }
+        return -1;
+    }
+
+    private static bool IsBluetoothHandsFreeName(string name) =>
+        name.Contains("Hands-Free", StringComparison.OrdinalIgnoreCase)
+        || name.Contains("Headset", StringComparison.OrdinalIgnoreCase)
+        || name.Contains("AG Audio", StringComparison.OrdinalIgnoreCase)
+        || name.Contains("HFP", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Niveau 1 pur .NET (sans admin) : vérifie que le micro par défaut n'est pas muté ni à volume nul.</summary>
     public static void EnsureMicUnmutedAndReady(Action<string>? log = null)
     {
@@ -332,7 +416,8 @@ internal sealed class MuseSpeaker : IMuseAudioSink, IDisposable
     private void EnsureOutputLocked()
     {
         if (_output is not null || _disposed) return;
-        var waveOut = new WaveOutEvent { DesiredLatency = 160, NumberOfBuffers = 3 };
+        int devNum = MuseAudioRecovery.SelectPreferredSpeakerDeviceNumber();
+        var waveOut = new WaveOutEvent { DeviceNumber = devNum, DesiredLatency = 160, NumberOfBuffers = 3 };
         waveOut.Init(_buffer);
         _output = waveOut;
     }
@@ -469,7 +554,7 @@ internal sealed class MuseMic24k : IDisposable
             {
                 mic = new WaveInEvent
                 {
-                    DeviceNumber = 0,
+                    DeviceNumber = MuseAudioRecovery.SelectPreferredMicDeviceNumber(),
                     WaveFormat = new WaveFormat(MuseVoiceCall.SampleRate, 16, 1),
                     BufferMilliseconds = 40,
                 };
