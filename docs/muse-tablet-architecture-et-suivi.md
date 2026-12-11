@@ -50,6 +50,7 @@
 | **Images cassées dans les mini-apps Web** (*Bingo Demon Slayer*) | URLs `sandbox://` et `/media/raw/` inaccessibles directement depuis WebView2 | Proxy virtuel `musefs.musetablet.local` over Noise_XX + cache disque + préchargement asynchrone (`35cf47a`, `3bd66c4`). |
 | **Muse créait un Espace HTML Uno** au lieu d'utiliser le jeu natif | Absence d'interdiction explicite dans le contexte vocal | Consigne stricte dans `BuildVoiceContextNote()` et `DefaultGuideMarkdown` forçant `uno.new_game` (`052e62e`). |
 | **Espaces « Lettres » (ex. *La Semaine DuckDB*) en 404** | Pas de fichier `ts-spaces/<slug>/index.html` sur la VM | Fallback automatique demandant à Muse un rendu HTML autonome via `ui.show_html`. |
+| **Haut-parleur Bluetooth (Bose) basculé en mode casque HFP basse qualité** | Windows plaçait le micro Bluetooth `Hands-Free` en `WaveIn [0]`, forçant le profil HFP dès l'ouverture du micro | Sélection automatique du micro interne `Intel SST` (jamais `Hands-Free`/`Headset`) et de la sortie Bluetooth **Stereo A2DP** (`309e23e`). |
 | **Blocages SSH `Register-ScheduledTask` / `schtasks /Change`** sur Atom | Appels CIM lents/bloqués + prompt mot de passe | Réutilisation de la tâche existante `MuseTabletLaunchOnce` via `schtasks /Run`, commandes SSH avec `ssh -n` et `powershell -NoProfile -NonInteractive -InputFormat None -EncodedCommand`. |
 
 ---
@@ -62,13 +63,18 @@ Côté usage quotidien sur la tablette, **toutes les fonctionnalités utiles son
    - Confirmer la stabilité du micro après > 1 h d'inactivité et sortie de veille (grâce à la désactivation D3),
    - Vérifier le taux de déclenchement / absence de faux positifs « Hey Patate » (auditer `%LOCALAPPDATA%\MuseTablet\wake-debug\` si besoin),
    - Vérifier la rotation du token Muse sur > 24 h et tester la tête motorisée une fois le Raspberry Pi connecté.
-2. **Découpler `MuseTablet.csproj` de `src/TabletApp/`** *(indispensable avant toute suppression de `TabletApp`)* :
+2. **Écran tactile « Paramètres de son » (nouvelle feature demandée)** :
+   - Panneau **SkiaSharp natif** (ouverture < 10 ms, scroll tactile au doigt, bouton `×` en haut à gauche) avec **2 colonnes** : liste des **Speakers** à gauche, liste des **Micros** à droite (bouton actif mis en évidence, non sélectionnés grisés, bascule à chaud sans redémarrer).
+   - Boutons bonus dans le panneau : **Tester le son** (bip) et **Reset audio** (`--reset-audio`), + persistance du choix dans `%LOCALAPPDATA%\MuseTablet\audio-prefs.json` avec repli auto si le Bluetooth est débranché.
+   - Exposer un tool local **`ui.show_audio_settings`** dans `MuseDeviceTools` + 1 ligne dans `DefaultGuideMarkdown` (≤ 4096 octets UTF-8) pour l'ouvrir à la voix (*« montre-moi les paramètres de son »*).
+   - Ajouter une **icône son (`🔊`)** dans la barre en haut à droite comme filet de sécurité tactile si Patate n'écoute plus.
+3. **Découpler `MuseTablet.csproj` de `src/TabletApp/`** *(indispensable avant toute suppression de `TabletApp`)* :
    - Déplacer les ~15 fichiers actuellement liés par `<Compile Include="..\TabletApp\...">` (`FacePainter`, `SvgFaceLoader`, `Blink/Gaze/Expression/Sleep/IdleController`, `UnoEngine`/`UnoTable`/`UnoAtlas`, `RobotSounds`, `CameraCapture`, `LocalContextTools`, `HeadTcpClient`/`GestureLibrary` + ressources SVG/atlas/sons) dans `src/MuseTablet/` ou une bibliothèque partagée.
-3. **Finaliser Git et le nettoyage** :
+4. **Finaliser Git et le nettoyage** :
    - Mettre à jour le `README.md` racine (remplacer les instructions `TabletApp`/`LocalVoiceServer` par `MuseTablet`),
    - Merger `grozeille/muse-charm` dans `master`,
    - Supprimer l'ancien dossier `TabletApp` sur la Dell une fois la stabilité confirmée.
-4. **Optionnel — Mise à jour OTA (Velopack)** :
+5. **Optionnel — Mise à jour OTA (Velopack)** :
    - Porter `RobotUpdater` / `VelopackUpdateSource` / `Publier-Maj.ps1` uniquement si besoin de mettre à jour la tablette hors du Wi-Fi local (sinon `Deploy-MuseTablet.ps1` via SSH suffit).
 
 ---
