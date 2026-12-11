@@ -86,3 +86,34 @@ Options CLI :
 - `--vm-id <id>` : force un `vm_id` spécifique au lieu de la VM active.
 - `--size 1280x800` : lance en fenêtre redimensionnable (mode dev).
 - `--full-duplex` : active le mode full-duplex dès le démarrage (recommandé avec écouteurs).
+
+---
+
+## Matériel & capteurs vérifiés sur la Dell Venue 8 Pro (pistes d'évolution)
+
+### Connectivité Bluetooth (vérifiée active `Status: OK`)
+- **Radio** : `Qualcomm Atheros UART_H4` (Bluetooth 4.0 intégré)
+- **Profils actifs** :
+  - `Microsoft Bluetooth Enumerator` + `RFCOMM` (enceintes, casques, claviers, souris, port série SPP)
+  - `Microsoft Bluetooth LE Enumerator` (périphériques BLE : boutons, capteurs, ESP32/Pi)
+
+### Hub de capteurs STMicroelectronics (`HID\SMO91D0&COL01`) — 7 capteurs WinRT vérifiés `PRESENT`
+
+| Capteur WinRT (`Windows.Devices.Sensors`) | État sur la Dell | Usage actuel dans `MuseTablet` | Idées pour plus tard |
+|---|---|---|---|
+| `Accelerometer` | `PRESENT` | Secousse → visage `Dizzy` (`MuseTabletSensors.cs`, seuil actuel `1.35 g` × 3 pics / 400 ms) | Assouplir le seuil (`~0.85 g`) + ajouter son `oops` pour déclenchement facile par un enfant |
+| `SimpleOrientationSensor` | `PRESENT` | Face contre table (`Facedown`) → `Sleep` + mode silencieux | Détection face vers le haut / tranche |
+| `Gyrometer` | `PRESENT` | Non utilisé | Détecter une rotation rapide (tournis → `Dizzy` + son) |
+| `Inclinometer` | `PRESENT` | Non utilisé | Tablette à l'envers (180°) → `Shocked`/`Dizzy` ; regard des yeux EVE qui suit doucement le penchement ; jeux de bille/labyrinthe dans WebView2 (`window.patate`) |
+| `LightSensor` | `PRESENT` | Non utilisé | Chambre sombre / lumière éteinte → passage automatique en `Sleep` ; coucou-caché (main devant le capteur → `Shocked`/`Laugh`) |
+| `Compass` | `PRESENT` | Non utilisé | Tool `device.compass` (*« Où est le Nord ? »*) ou mini-app boussole / chasse au trésor |
+| `OrientationSensor` (9-DOF) | `PRESENT` | Non utilisé | Fusion 3D complète (quaternion) pour effets visuels ou mini-apps interactives |
+
+### Déploiement rapide sur la tablette
+```powershell
+# Compile win-x86, copie en SSH, régénère guide.md et redémarre MuseTablet :
+.\Deploy-MuseTablet.ps1
+
+# Avec configuration du démarrage automatique Windows + raccourci Bureau :
+.\Deploy-MuseTablet.ps1 -ConfigureAutostart
+```
