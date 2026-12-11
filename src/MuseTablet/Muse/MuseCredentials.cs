@@ -216,4 +216,27 @@ internal sealed class MuseCredentialStore
         MusePairingRecord? p = LoadPairing();
         return !string.IsNullOrWhiteSpace(p?.NodeId) ? p.NodeId : "hatch-link:02:00:00:00:00:01";
     }
+
+    /// <summary>
+    /// Identifiant de nœud Muse (`gadget-xxxxxx`) attendu par `POST /device_token/refresh`
+    /// (identique à `self.identity.node_id` dans `musegadget/service.py`).
+    /// </summary>
+    public string ResolveNodeId()
+    {
+        MusePairingRecord? p = LoadPairing();
+        if (!string.IsNullOrWhiteSpace(p?.NodeId))
+        {
+            return p.NodeId.Trim();
+        }
+        MuseIdentityRecord? id = LoadIdentity();
+        if (id is not null && !string.IsNullOrWhiteSpace(id.Mac))
+        {
+            string hex = id.Mac.Replace(":", "").Trim().ToLowerInvariant();
+            if (hex.Length >= 6)
+            {
+                return "gadget-" + hex[^6..];
+            }
+        }
+        return ResolveDeviceId();
+    }
 }

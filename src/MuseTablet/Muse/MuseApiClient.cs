@@ -167,7 +167,9 @@ internal sealed class MuseApiClient : IDisposable
         }
     }
 
-    /// <summary>Résout la VM active, avec refresh automatique en cas de 401.</summary>
+    private const long ProactiveRefreshAgeSeconds = 12 * 3600;
+
+    /// <summary>Résout la VM active, avec rotation proactive (&gt;12 h) et refresh automatique sur 401.</summary>
     public async Task<MuseVmInfo> ResolveActiveVmAsync(
         MuseCredentialStore store,
         string? requestedVmId = null,
@@ -176,11 +178,24 @@ internal sealed class MuseApiClient : IDisposable
         MusePairingRecord pairing = store.LoadPairing()
             ?? throw new InvalidOperationException("Aucun appairage Muse trouvé (lance Appairer-MuseWsl.ps1).");
 
+        // Rotation proactive avant expiration (identique à musegadget/service.py : device_id = node_id)
+        long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (pairing.AccessTokenSavedAt > 0 && nowUnix - pairing.AccessTokenSavedAt >= ProactiveRefreshAgeSeconds)
+        {
+            var (proactiveTokens, _) = await TryRefreshWithNodeFallbackAsync(store, pairing, ct).ConfigureAwait(false);
+            if (proactiveTokens is not null)
+            {
+                pairing.AccessToken = proactiveTokens.Value.AccessToken;
+                pairing.RefreshToken = proactiveTokens.Value.RefreshToken;
+                pairing.AccessTokenSavedAt = nowUnix;
+                store.SavePairing(pairing);
+            }
+        }
+
         var (vms, status) = await FetchVmsAsync(pairing.AccessToken, pairing.ApiUrlV2, ct).ConfigureAwait(false);
         if (status == HttpStatusCode.Unauthorized)
         {
-            var (tokens, refreshStatus) = await RefreshDeviceTokenAsync(
-                pairing.RefreshToken, store.ResolveDeviceId(), pairing.ApiUrlV2, store.LoadSdkToken(), ct).ConfigureAwait(false);
+            var (tokens, refreshStatus) = await TryRefreshWithNodeFallbackAsync(store, pairing, ct).ConfigureAwait(false);
             if (tokens is null)
             {
                 throw new InvalidOperationException(
@@ -213,6 +228,28 @@ internal sealed class MuseApiClient : IDisposable
             if (match is not null) return match;
         }
         return vms.FirstOrDefault(v => v.IsDefault) ?? vms[0];
+    }
+
+    private async Task<((string AccessToken, string RefreshToken)? Tokens, HttpStatusCode? Status)> TryRefreshWithNodeFallbackAsync(
+        MuseCredentialStore store,
+        MusePairingRecord pairing,
+        CancellationToken ct)
+    {
+        string nodeId = store.ResolveNodeId();
+        string? sdkToken = store.LoadSdkToken();
+        var primary = await RefreshDeviceTokenAsync(pairing.RefreshToken, nodeId, pairing.ApiUrlV2, sdkToken, ct).ConfigureAwait(false);
+        if (primary.Tokens is not null || primary.Status != HttpStatusCode.Unauthorized)
+        {
+            return primary;
+        }
+
+        // Repli éventuel pour d'anciens appairages identifiés par hatch-link:<mac>
+        string legacyId = store.ResolveDeviceId();
+        if (!string.Equals(legacyId, nodeId, StringComparison.Ordinal))
+        {
+            return await RefreshDeviceTokenAsync(pairing.RefreshToken, legacyId, pairing.ApiUrlV2, sdkToken, ct).ConfigureAwait(false);
+        }
+        return primary;
     }
 
     private static string? GetString(JsonElement obj, string key) =>

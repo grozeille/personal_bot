@@ -300,7 +300,8 @@ public sealed class MuseProtocolAndClientTests
             Assert.Equal(2, fetchCount);
             // Prefix must NOT be doubled as hatch_refresh:hatch_refresh:...
             Assert.Equal("Bearer hatch_refresh:my-raw-refresh", capturedRefreshAuth);
-            Assert.Contains("hatch-link:11:22:33:44:55:66", capturedRefreshBody);
+            // Must send node_id (e.g. gadget-xxxxxx / node-1) like musegadget/service.py, not hatch-link:<mac>
+            Assert.Contains("\"device_id\":\"node-1\"", capturedRefreshBody);
             Assert.Contains("mgst_fake_token", capturedRefreshBody);
 
             MusePairingRecord? persisted = store.LoadPairing();
