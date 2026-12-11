@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Security.Cryptography;
@@ -53,11 +54,21 @@ internal sealed class MuseWebAppOverlay : Panel
     private static readonly Regex MetaVmMediaRegex = new(
         @"https://[a-zA-Z0-9._-]+\.metaaivm\.com/(?:media|fs)/raw/",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex DirectMuseAssetRegex = new(
+        @"https://musefs\.musetablet\.local/[^\s""'`<>()]+\.(?:jpe?g|png|webp|gif|svg)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex MuseBaseDirRegex = new(
+        @"""(https://musefs\.musetablet\.local/[^\s""'`<>()]+/)""|'(https://musefs\.musetablet\.local/[^\s""'`<>()]+/)'",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex QuotedImageFileRegex = new(
+        @"""([A-Za-z0-9._/\-]+\.(?:jpe?g|png|webp|gif|svg))""|'([A-Za-z0-9._/\-]+\.(?:jpe?g|png|webp|gif|svg))'",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private readonly string _userDataFolder;
     private readonly string _mediaFolder;
     private readonly string _museFsCacheFolder;
     private readonly SemaphoreSlim _assetFetchGate = new(4, 4);
+    private readonly ConcurrentDictionary<string, Task<byte[]?>> _inFlightAssets = new(StringComparer.Ordinal);
     private readonly Panel _topBar;
     private readonly RoundedChipButton _backButton;
     private readonly Label _titleLabel;
@@ -67,6 +78,8 @@ internal sealed class MuseWebAppOverlay : Panel
 
     private WebView2? _webView;
     private CoreWebView2Environment? _env;
+    private Task<CoreWebView2Environment>? _envInitTask;
+    private CancellationTokenSource? _prefetchCts;
     private bool _isOpen;
     private bool _isVideoPlaying;
     private bool _disposed;
@@ -195,6 +208,7 @@ internal sealed class MuseWebAppOverlay : Panel
             wv.Visible = true;
             wv.CoreWebView2.Navigate($"{VirtualMediaOrigin}app.html?v={stamp}");
             LogMessage?.Invoke($"WebApp opened: title='{_titleLabel.Text}' bytes={html.Length}");
+            StartBackgroundPrefetch(preparedHtml);
         }
         catch (Exception ex)
         {
@@ -312,6 +326,7 @@ internal sealed class MuseWebAppOverlay : Panel
         if (!_isOpen && _webView is null) return;
         _isOpen = false;
         _isVideoPlaying = false;
+        CancelPrefetch();
         Visible = false;
         DestroyWebView();
         CleanupMediaFiles();
@@ -334,6 +349,41 @@ internal sealed class MuseWebAppOverlay : Panel
         }
     }
 
+    public async Task PrewarmEnvironmentAsync()
+    {
+        if (_disposed || _env is not null) return;
+        try
+        {
+            await EnsureEnvironmentAsync().ConfigureAwait(true);
+            LogMessage?.Invoke("WebView2 environment prewarmed.");
+        }
+        catch (Exception ex)
+        {
+            LogMessage?.Invoke($"WebView2 prewarm skipped: {ex.Message}");
+        }
+    }
+
+    private Task<CoreWebView2Environment> EnsureEnvironmentAsync()
+    {
+        if (_env is not null) return Task.FromResult(_env);
+        if (_envInitTask is not null && !_envInitTask.IsFaulted && !_envInitTask.IsCanceled)
+        {
+            return _envInitTask;
+        }
+        Directory.CreateDirectory(_userDataFolder);
+        Directory.CreateDirectory(_mediaFolder);
+        var opts = new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required");
+        _envInitTask = CreateEnvCoreAsync(opts);
+        return _envInitTask;
+    }
+
+    private async Task<CoreWebView2Environment> CreateEnvCoreAsync(CoreWebView2EnvironmentOptions opts)
+    {
+        CoreWebView2Environment created = await CoreWebView2Environment.CreateAsync(null, _userDataFolder, opts).ConfigureAwait(true);
+        _env = created;
+        return created;
+    }
+
     private async Task<WebView2> EnsureWebViewAsync()
     {
         if (_webView is { CoreWebView2: not null })
@@ -345,12 +395,10 @@ internal sealed class MuseWebAppOverlay : Panel
         _loadingLabel.Text = _isVideoPlaying ? "Chargement de la vidéo…" : "Chargement de la mini-app…";
         _loadingLabel.Visible = true;
 
-        Directory.CreateDirectory(_userDataFolder);
-        Directory.CreateDirectory(_mediaFolder);
-        if (_env is null)
+        CoreWebView2Environment env = await EnsureEnvironmentAsync().ConfigureAwait(true);
+        if (!_isOpen || _disposed)
         {
-            var opts = new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required");
-            _env = await CoreWebView2Environment.CreateAsync(null, _userDataFolder, opts).ConfigureAwait(true);
+            return _webView ?? new WebView2();
         }
 
         var wv = new WebView2
@@ -362,7 +410,7 @@ internal sealed class MuseWebAppOverlay : Panel
         _webView = wv;
         _hostPanel.Controls.Add(wv);
 
-        await wv.EnsureCoreWebView2Async(_env).ConfigureAwait(true);
+        await wv.EnsureCoreWebView2Async(env).ConfigureAwait(true);
         if (!_isOpen || _disposed || wv.CoreWebView2 is null)
         {
             return wv;
@@ -590,54 +638,163 @@ internal sealed class MuseWebAppOverlay : Panel
         };
     }
 
-    private async Task<byte[]?> FetchOrReadCachedMuseAssetAsync(string fsRawPath)
+    internal static IReadOnlyList<string> ExtractPrefetchMuseFsPaths(string preparedHtml, int maxCount = 24)
     {
-        string cacheFile = Path.Combine(
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<string>();
+        if (string.IsNullOrWhiteSpace(preparedHtml)) return result;
+
+        void TryAddUrl(string url)
+        {
+            if (result.Count >= maxCount) return;
+            if (TryExtractMuseFsPath(url) is { } p && seen.Add(p))
+            {
+                result.Add(p);
+            }
+        }
+
+        foreach (Match m in DirectMuseAssetRegex.Matches(preparedHtml))
+        {
+            TryAddUrl(m.Value);
+        }
+
+        var baseDirs = new List<string>();
+        foreach (Match m in MuseBaseDirRegex.Matches(preparedHtml))
+        {
+            string dir = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
+            if (!string.IsNullOrWhiteSpace(dir) && !baseDirs.Any(d => d.Equals(dir, StringComparison.OrdinalIgnoreCase)))
+            {
+                baseDirs.Add(dir);
+            }
+        }
+
+        if (baseDirs.Count > 0)
+        {
+            foreach (Match m in QuotedImageFileRegex.Matches(preparedHtml))
+            {
+                if (result.Count >= maxCount) break;
+                string file = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
+                if (string.IsNullOrWhiteSpace(file)
+                    || file.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                    || file.StartsWith('/'))
+                {
+                    continue;
+                }
+                TryAddUrl(baseDirs[0] + file);
+            }
+        }
+
+        return result;
+    }
+
+    private void CancelPrefetch()
+    {
+        CancellationTokenSource? prev = Interlocked.Exchange(ref _prefetchCts, null);
+        if (prev is not null)
+        {
+            try { prev.Cancel(); } catch { }
+            prev.Dispose();
+        }
+    }
+
+    private void StartBackgroundPrefetch(string preparedHtml)
+    {
+        CancelPrefetch();
+        if (MuseAssetFetcher is null) return;
+        IReadOnlyList<string> paths = ExtractPrefetchMuseFsPaths(preparedHtml);
+        if (paths.Count == 0) return;
+
+        var cts = new CancellationTokenSource();
+        _prefetchCts = cts;
+        CancellationToken ct = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            int fetched = 0;
+            foreach (string fsRawPath in paths)
+            {
+                if (ct.IsCancellationRequested || _disposed) break;
+                string cacheFile = GetMuseCacheFilePath(fsRawPath);
+                if (File.Exists(cacheFile)) continue;
+                try
+                {
+                    byte[]? data = await FetchOrReadCachedMuseAssetAsync(fsRawPath, ct).ConfigureAwait(false);
+                    if (data is { Length: > 0 }) fetched++;
+                }
+                catch
+                {
+                }
+            }
+            if (fetched > 0)
+            {
+                LogMessage?.Invoke($"MuseFs prefetch cached {fetched}/{paths.Count} asset(s).");
+            }
+        }, ct);
+    }
+
+    private string GetMuseCacheFilePath(string fsRawPath) =>
+        Path.Combine(
             _museFsCacheFolder,
             Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fsRawPath))) + ".bin");
 
+    private Task<byte[]?> FetchOrReadCachedMuseAssetAsync(string fsRawPath, CancellationToken ct = default)
+    {
+        string cacheFile = GetMuseCacheFilePath(fsRawPath);
         try
         {
             if (File.Exists(cacheFile))
             {
-                byte[] cached = await File.ReadAllBytesAsync(cacheFile).ConfigureAwait(false);
-                if (cached.Length > 0) return cached;
+                byte[] cached = File.ReadAllBytes(cacheFile);
+                if (cached.Length > 0) return Task.FromResult<byte[]?>(cached);
             }
         }
         catch
         {
         }
 
-        Func<string, CancellationToken, Task<byte[]?>>? fetcher = MuseAssetFetcher;
-        if (fetcher is null) return null;
+        Task<byte[]?> task = _inFlightAssets.GetOrAdd(fsRawPath, key => FetchAndCacheSingleAssetAsync(key, cacheFile));
+        return ct.CanBeCanceled ? task.WaitAsync(ct) : task;
+    }
 
-        await _assetFetchGate.WaitAsync().ConfigureAwait(false);
+    private async Task<byte[]?> FetchAndCacheSingleAssetAsync(string fsRawPath, string cacheFile)
+    {
         try
         {
-            if (File.Exists(cacheFile))
-            {
-                byte[] cached = await File.ReadAllBytesAsync(cacheFile).ConfigureAwait(false);
-                if (cached.Length > 0) return cached;
-            }
+            Func<string, CancellationToken, Task<byte[]?>>? fetcher = MuseAssetFetcher;
+            if (fetcher is null) return null;
 
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(18));
-            byte[]? fetched = await fetcher(fsRawPath, cts.Token).ConfigureAwait(false);
-            if (fetched is { Length: > 0 and <= MaxCachedAssetBytes })
+            await _assetFetchGate.WaitAsync().ConfigureAwait(false);
+            try
             {
-                try
+                if (File.Exists(cacheFile))
                 {
-                    Directory.CreateDirectory(_museFsCacheFolder);
-                    await File.WriteAllBytesAsync(cacheFile, fetched).ConfigureAwait(false);
+                    byte[] cached = await File.ReadAllBytesAsync(cacheFile).ConfigureAwait(false);
+                    if (cached.Length > 0) return cached;
                 }
-                catch
+
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+                byte[]? fetched = await fetcher(fsRawPath, cts.Token).ConfigureAwait(false);
+                if (fetched is { Length: > 0 and <= MaxCachedAssetBytes })
                 {
+                    try
+                    {
+                        Directory.CreateDirectory(_museFsCacheFolder);
+                        await File.WriteAllBytesAsync(cacheFile, fetched).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
                 }
+                return fetched;
             }
-            return fetched;
+            finally
+            {
+                _assetFetchGate.Release();
+            }
         }
         finally
         {
-            _assetFetchGate.Release();
+            _inFlightAssets.TryRemove(fsRawPath, out _);
         }
     }
 
@@ -646,6 +803,7 @@ internal sealed class MuseWebAppOverlay : Panel
         if (!_disposed && disposing)
         {
             _disposed = true;
+            CancelPrefetch();
             DestroyWebView();
             CleanupMediaFiles();
             _assetFetchGate.Dispose();

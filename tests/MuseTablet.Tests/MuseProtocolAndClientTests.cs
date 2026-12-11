@@ -877,6 +877,14 @@ public sealed class MuseProtocolAndClientTests
         Assert.Equal("image/jpeg", MuseTablet.UI.MuseWebAppOverlay.GuessMimeType("/fs/raw/workspace/back.jpeg"));
         Assert.Equal("image/png", MuseTablet.UI.MuseWebAppOverlay.GuessMimeType("/fs/raw/workspace/a.png"));
 
+        // Verify automatic prefetch list extraction (direct URL + JS BASE + relative filenames)
+        string prefetchHtml = MuseTablet.UI.MuseWebAppOverlay.RewriteMuseAssetUrls(
+            """<img src="sandbox://workspace/user/media_library/image/back.jpeg"><script>var BASE="sandbox://workspace/user/media_library/image/"; var c=[{file:"tanjiro.jpg"},{file:"nezuko.jpeg"}];</script>""");
+        var prefetchList = MuseTablet.UI.MuseWebAppOverlay.ExtractPrefetchMuseFsPaths(prefetchHtml);
+        Assert.Contains("/fs/raw/workspace/user/media_library/image/back.jpeg", prefetchList);
+        Assert.Contains("/fs/raw/workspace/user/media_library/image/tanjiro.jpg", prefetchList);
+        Assert.Contains("/fs/raw/workspace/user/media_library/image/nezuko.jpeg", prefetchList);
+
         string appsDir = Path.Combine(Path.GetTempPath(), "musetablet-apps-" + Guid.NewGuid().ToString("N"));
         try
         {

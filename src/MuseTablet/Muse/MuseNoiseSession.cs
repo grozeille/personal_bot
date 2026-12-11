@@ -179,6 +179,8 @@ internal sealed class MuseNoiseSession : IMuseNoiseSession
     private readonly ConcurrentDictionary<long, PendingRequest> _requests = new();
     private readonly ConcurrentDictionary<long, ActiveStream> _streams = new();
     private readonly CancellationTokenSource _cts = new();
+    private readonly byte[] _rxBuf = new byte[65536];
+    private readonly MemoryStream _rxStream = new(65536);
 
     private NoiseTransport? _transport;
     private Task? _readLoop;
@@ -202,6 +204,7 @@ internal sealed class MuseNoiseSession : IMuseNoiseSession
         _ws.Options.SetRequestHeader("Authorization", $"Bearer {vmAuthToken}");
         _ws.Options.SetRequestHeader("User-Agent", MuseApiClient.UserAgent);
         _ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+        _ws.Options.SetBuffer(65536, 65536);
 
         using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         connectCts.CancelAfter(TimeSpan.FromSeconds(20));
@@ -441,16 +444,22 @@ internal sealed class MuseNoiseSession : IMuseNoiseSession
 
     private async Task<byte[]?> TryReceiveBinaryMessageAsync(CancellationToken ct)
     {
-        byte[] buf = new byte[16384];
-        using var ms = new MemoryStream();
+        _rxStream.SetLength(0);
         while (true)
         {
-            WebSocketReceiveResult res = await _ws.ReceiveAsync(buf, ct).ConfigureAwait(false);
+            WebSocketReceiveResult res = await _ws.ReceiveAsync(_rxBuf, ct).ConfigureAwait(false);
             if (res.MessageType == WebSocketMessageType.Close) return null;
             if (res.MessageType != WebSocketMessageType.Binary)
                 throw new NoiseProtocolException("Trame WebSocket texte inattendue sur /v1/noise.");
-            ms.Write(buf, 0, res.Count);
-            if (res.EndOfMessage) return ms.ToArray();
+            if (res.EndOfMessage && _rxStream.Length == 0)
+            {
+                // Chemin rapide : trame complète en un seul ReceiveAsync -> 1 seule copie exacte
+                byte[] direct = new byte[res.Count];
+                Buffer.BlockCopy(_rxBuf, 0, direct, 0, res.Count);
+                return direct;
+            }
+            _rxStream.Write(_rxBuf, 0, res.Count);
+            if (res.EndOfMessage) return _rxStream.ToArray();
         }
     }
 

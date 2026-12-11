@@ -211,6 +211,19 @@ internal sealed class MuseTabletForm : Form
             SetThreadExecutionState(EsContinuous | EsDisplayRequired | EsSystemRequired);
             _ttsWorkerTask = Task.Run(() => RunTtsPlaybackLoopAsync(_appCts.Token));
             StartOrRestartLiveLink();
+            // Préchauffe CoreWebView2Environment 15 s après le boot (une fois AudioRecovery/WakeWord prêts)
+            // pour éliminer les ~15 s de démarrage à froid lors de la 1re ouverture d'une mini-app.
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(15), _appCts.Token).ConfigureAwait(false);
+                    Ui(() => _ = _webAppOverlay.PrewarmEnvironmentAsync());
+                }
+                catch
+                {
+                }
+            });
             _ = Task.Run(() =>
             {
                 MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
