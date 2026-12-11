@@ -14,6 +14,7 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        Velopack.VelopackApp.Build().Run();
         AttachConsole(-1);
 
         if (args.Contains("--reset-audio"))
@@ -33,6 +34,7 @@ internal static class Program
         float pitchFactor = ParseRange(ReadOption(args, "--pitch"), 0.5f, 2.0f, MuseVoiceNoteClient.DefaultPitchFactor);
         float robotMix = ParseRange(ReadOption(args, "--robot"), 0.0f, 1.0f, MuseVoiceNoteClient.DefaultRobotMix);
         Size? windowSize = ParseSize(ReadOption(args, "--size"));
+        string? updateSource = ReadOption(args, "--update-source");
 
         var store = new MuseCredentialStore(stateDir);
 
@@ -76,7 +78,8 @@ internal static class Program
             robotMix: robotMix,
             wakeWordEnabled: wakeWordEnabled,
             wakeThreshold: wakeThreshold,
-            displayName: displayName));
+            displayName: displayName,
+            updateSource: updateSource));
     }
 
     private static float ParseRange(string? raw, float min, float max, float fallback) =>

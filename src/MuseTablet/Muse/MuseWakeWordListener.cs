@@ -233,7 +233,7 @@ internal sealed class MuseWakeWordListener : IDisposable
             if (_disposed) return false;
             try
             {
-                int micDev = MuseAudioRecovery.SelectPreferredMicDeviceNumber(LogMessage);
+                int micDev = MuseAudioSelection.ResolveMicDeviceNumber(LogMessage);
                 var mic = new WaveInEvent
                 {
                     DeviceNumber = micDev,

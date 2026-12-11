@@ -95,6 +95,7 @@ internal sealed class MuseCredentialStore
         - **Mini-app** : HTML/CSS/JS **100 % hors-ligne** (zéro CDN, gros boutons) via `ui.show_html(html, title, save_as?)` (`window.patate.send(texte)`, `ui.list_apps`, `ui.open_app`, `ui.close`).
         - **Lettre / Briefing** : la tablette ne peut pas ouvrir `agent.meta.ai/space/letter-...` ; rends le contenu en HTML autonome lisible (fond sombre, défilement tactile) et appelle AUSSITÔT `ui.show_html(html, title)`.
         - **Image / Vidéo** : `ui.show_image(url?, image_base64?, caption?, duration_seconds?)` et `ui.show_video(url?, title?, auto_close?)` (plein écran fond noir).
+        - **Réglages** : `ui.show_settings` (son + MAJ, ex. « montre-moi les paramètres »).
         """;
 
     public string StateDirectory { get; }
@@ -184,6 +185,15 @@ internal sealed class MuseCredentialStore
             if (string.IsNullOrWhiteSpace(raw))
             {
                 raw = DefaultGuideMarkdown;
+            }
+            else if (!raw.Contains("ui.show_settings", StringComparison.Ordinal)
+                && raw.StartsWith("# MuseTablet — Patate", StringComparison.Ordinal))
+            {
+                // Migration : un guide.md géré par l'app mais antérieur au panneau son
+                // ignorerait sinon l'outil à la voix — on le remplace par le guide
+                // courant (toujours ≤ 4096 o). Les guides personnalisés sont préservés.
+                raw = DefaultGuideMarkdown;
+                File.WriteAllText(GuidePath, raw, new System.Text.UTF8Encoding(false));
             }
             return TruncateUtf8(raw, MaxGuideUtf8Bytes);
         }

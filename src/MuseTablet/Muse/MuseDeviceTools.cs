@@ -53,6 +53,7 @@ internal sealed class MuseDeviceTools
     public event Action<MuseSoundEffectRequest>? SoundRequested;
     public event Action<MuseCameraCaptureResult>? CameraPhotoCaptured;
     public event Action? StopConversationRequested;
+    public event Action? SettingsRequested;
 
     public MuseDeviceTools(
         IDeviceLocationService? location = null,
@@ -210,6 +211,13 @@ internal sealed class MuseDeviceTools
                 return Ok(new Dictionary<string, object?>
                 {
                     ["message"] = "Écoute de suivi arrêtée : la tablette repassera en veille 'Hey Patate' dès la fin de ta réponse (dis simplement 'Bye bye !').",
+                });
+
+            case "ui.show_settings":
+                SettingsRequested?.Invoke();
+                return Ok(new Dictionary<string, object?>
+                {
+                    ["message"] = "Panneau « Paramètres » ouvert sur la tablette : haut-parleurs à gauche, micros à droite (bascule immédiate, choix sauvegardé), boutons test son, reset audio, reconnect et mise à jour.",
                 });
 
             default:

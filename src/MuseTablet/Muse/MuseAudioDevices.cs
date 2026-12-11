@@ -25,17 +25,18 @@ internal static class MuseAudioRecovery
     /// pour éviter qu'un haut-parleur Bluetooth (ex. Bose SoundLink) ne bascule en mode
     /// casque HFP basse qualité dès qu'on ouvre le micro.
     /// </summary>
-    public static int SelectPreferredMicDeviceNumber(Action<string>? log = null)
+    public static int SelectPreferredMicDeviceNumber(Action<string>? log = null, IReadOnlyList<string>? names = null)
     {
         try
         {
-            int count = WaveInEvent.DeviceCount;
+            names ??= EnumerateMicNames();
+            int count = names.Count;
             if (count <= 1) return 0;
 
             int fallbackNonBt = -1;
             for (int i = 0; i < count; i++)
             {
-                string name = WaveInEvent.GetCapabilities(i).ProductName ?? "";
+                string name = names[i] ?? "";
                 if (name.Contains("Intel SST", StringComparison.OrdinalIgnoreCase)
                     || name.Contains("Realtek", StringComparison.OrdinalIgnoreCase)
                     || name.Contains("Array", StringComparison.OrdinalIgnoreCase))
@@ -50,7 +51,7 @@ internal static class MuseAudioRecovery
             }
             if (fallbackNonBt >= 0)
             {
-                log?.Invoke($"AudioDevice: selected non-HFP mic [{fallbackNonBt}] '{WaveInEvent.GetCapabilities(fallbackNonBt).ProductName}'");
+                log?.Invoke($"AudioDevice: selected non-HFP mic [{fallbackNonBt}] '{names[fallbackNonBt]}'");
                 return fallbackNonBt;
             }
         }
@@ -63,17 +64,18 @@ internal static class MuseAudioRecovery
     /// <summary>
     /// Sélectionne la sortie haute qualité (Bluetooth Stereo A2DP en priorité, jamais Hands-Free/Headset).
     /// </summary>
-    public static int SelectPreferredSpeakerDeviceNumber(Action<string>? log = null)
+    public static int SelectPreferredSpeakerDeviceNumber(Action<string>? log = null, IReadOnlyList<string>? names = null)
     {
         try
         {
-            int count = WaveOut.DeviceCount;
+            names ??= EnumerateSpeakerNames();
+            int count = names.Count;
             if (count <= 0) return -1;
 
             int fallbackGood = -1;
             for (int i = 0; i < count; i++)
             {
-                string name = WaveOut.GetCapabilities(i).ProductName ?? "";
+                string name = names[i] ?? "";
                 if (IsBluetoothHandsFreeName(name)) continue;
                 if (name.Contains("Stereo", StringComparison.OrdinalIgnoreCase)
                     || name.Contains("Bose", StringComparison.OrdinalIgnoreCase)
@@ -98,11 +100,49 @@ internal static class MuseAudioRecovery
         return -1;
     }
 
-    private static bool IsBluetoothHandsFreeName(string name) =>
+    internal static bool IsBluetoothHandsFreeName(string name) =>
         name.Contains("Hands-Free", StringComparison.OrdinalIgnoreCase)
         || name.Contains("Headset", StringComparison.OrdinalIgnoreCase)
         || name.Contains("AG Audio", StringComparison.OrdinalIgnoreCase)
         || name.Contains("HFP", StringComparison.OrdinalIgnoreCase);
+
+    internal static List<string> EnumerateSpeakerNames(Action<string>? log = null)
+    {
+        var names = new List<string>();
+        try
+        {
+            int count = WaveOut.DeviceCount;
+            for (int i = 0; i < count; i++)
+            {
+                try { names.Add(WaveOut.GetCapabilities(i).ProductName ?? $"Speaker {i}"); }
+                catch { names.Add($"Speaker {i}"); }
+            }
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"AudioDevice: speaker enum failed: {ex.Message}");
+        }
+        return names;
+    }
+
+    internal static List<string> EnumerateMicNames(Action<string>? log = null)
+    {
+        var names = new List<string>();
+        try
+        {
+            int count = WaveInEvent.DeviceCount;
+            for (int i = 0; i < count; i++)
+            {
+                try { names.Add(WaveInEvent.GetCapabilities(i).ProductName ?? $"Mic {i}"); }
+                catch { names.Add($"Mic {i}"); }
+            }
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"AudioDevice: mic enum failed: {ex.Message}");
+        }
+        return names;
+    }
 
     /// <summary>Niveau 1 pur .NET (sans admin) : vérifie que le micro par défaut n'est pas muté ni à volume nul.</summary>
     public static void EnsureMicUnmutedAndReady(Action<string>? log = null)
@@ -416,7 +456,7 @@ internal sealed class MuseSpeaker : IMuseAudioSink, IDisposable
     private void EnsureOutputLocked()
     {
         if (_output is not null || _disposed) return;
-        int devNum = MuseAudioRecovery.SelectPreferredSpeakerDeviceNumber();
+        int devNum = MuseAudioSelection.ResolveSpeakerDeviceNumber();
         var waveOut = new WaveOutEvent { DeviceNumber = devNum, DesiredLatency = 160, NumberOfBuffers = 3 };
         waveOut.Init(_buffer);
         _output = waveOut;
@@ -554,7 +594,7 @@ internal sealed class MuseMic24k : IDisposable
             {
                 mic = new WaveInEvent
                 {
-                    DeviceNumber = MuseAudioRecovery.SelectPreferredMicDeviceNumber(),
+                    DeviceNumber = MuseAudioSelection.ResolveMicDeviceNumber(),
                     WaveFormat = new WaveFormat(MuseVoiceCall.SampleRate, 16, 1),
                     BufferMilliseconds = 40,
                 };

@@ -261,9 +261,12 @@ internal sealed class MuseCanvasRenderer : IDisposable
     }
 
     public static SKRect QuitButtonRect() => new(16f, 16f, 68f, 68f);
-    public static SKRect RefreshButtonRect(int width) => new(width - 68f, 16f, width - 16f, 68f);
-    public static SKRect ModeButtonRect(int width) => new(width - 178f, 16f, width - 80f, 68f);
-    public static SKRect PhotoButtonRect(int width) => new(width - 242f, 16f, width - 190f, 68f);
+    public static SKRect PhotoButtonRect(int width) => new(width - 132f, 16f, width - 80f, 68f);
+    public static SKRect SettingsButtonRect(int width) => new(width - 68f, 16f, width - 16f, 68f);
+    public static SKRect CloseOverlayButtonRect(int width) => new(width - 244f, 16f, width - 144f, 68f);
+
+    public MuseSettingsPanel SettingsPanel { get; } = new();
+    public bool SettingsOpen { get; set; }
 
     public void Draw(SKCanvas canvas, int width, int height, double timeSec, double dtSec)
     {
@@ -283,6 +286,12 @@ internal sealed class MuseCanvasRenderer : IDisposable
             && (now - _captionSetAt).TotalSeconds > 12.0)
         {
             _captionText = "";
+        }
+
+        if (SettingsOpen)
+        {
+            SettingsPanel.Draw(canvas, width, height);
+            return;
         }
 
         if (!IsPaired)
@@ -709,33 +718,16 @@ internal sealed class MuseCanvasRenderer : IDisposable
         };
         canvas.DrawCircle(quit.Right + 16f, quit.MidY, 5.5f, dotPaint);
 
-        // Bouton reconnecter (flèche circulaire vectorielle — zéro carré Unicode □ sous Windows 10)
-        SKRect refresh = RefreshButtonRect(width);
-        canvas.DrawRoundRect(refresh, 14f, 14f, _chipBgPaint);
-        float rx = refresh.MidX;
-        float ry = refresh.MidY;
-        const float rr = 9.5f;
-        using (var arc = new SKPath())
+        // Bouton contextuel « Fermer / Ranger Uno » (ni switch de visage ni reconnect ici)
+        if (HasOverlayImage || UnoTable is not null)
         {
-            arc.AddArc(new SKRect(rx - rr, ry - rr, rx + rr, ry + rr), -50f, 290f);
-            canvas.DrawPath(arc, iconStroke);
+            SKRect closeOverlay = CloseOverlayButtonRect(width);
+            canvas.DrawRoundRect(closeOverlay, 14f, 14f, _chipBgPaint);
+            string closeLabel = HasOverlayImage ? "Fermer" : "Ranger Uno";
+            canvas.DrawText(closeLabel, closeOverlay.MidX, closeOverlay.MidY + 5f, SKTextAlign.Center, _smallFont, _whitePaint);
         }
-        // Pointe de flèche en haut à droite de l'arc
-        float ax = rx + rr * MathF.Cos(-50f * MathF.PI / 180f);
-        float ay = ry + rr * MathF.Sin(-50f * MathF.PI / 180f);
-        canvas.DrawLine(ax, ay, ax - 5.5f, ay - 0.5f, iconStroke);
-        canvas.DrawLine(ax, ay, ax - 0.5f, ay - 5.5f, iconStroke);
 
-        SKRect mode = ModeButtonRect(width);
-        canvas.DrawRoundRect(mode, 14f, 14f, _chipBgPaint);
-        string modeLabel = HasOverlayImage
-            ? "Fermer"
-            : (UnoTable is not null
-                ? "Ranger Uno"
-                : (UseEveFace ? "Visage EVE" : $"Avatar {MuseName}"));
-        canvas.DrawText(modeLabel, mode.MidX, mode.MidY + 5f, SKTextAlign.Center, _smallFont, _whitePaint);
-
-        // Bouton photo vectoriel discret (caméra) quand appairé
+        // Boutons photo + paramètres quand appairé (le reconnect vit dans le panneau Paramètres)
         if (IsPaired && !HasOverlayImage)
         {
             SKRect photo = PhotoButtonRect(width);
@@ -745,6 +737,22 @@ internal sealed class MuseCanvasRenderer : IDisposable
             canvas.DrawRoundRect(new SKRect(px - 11.5f, py - 7.5f, px + 11.5f, py + 8.5f), 3.5f, 3.5f, iconStroke);
             canvas.DrawLine(px - 5f, py - 10.5f, px + 5f, py - 10.5f, iconStroke);
             canvas.DrawCircle(px, py + 0.5f, 4.2f, iconStroke);
+
+            // Bouton paramètres (engrenage vectoriel) : son, reconnect et MAJ,
+            // filet de sécurité tactile si Patate n'écoute plus
+            SKRect settings = SettingsButtonRect(width);
+            canvas.DrawRoundRect(settings, 14f, 14f, _chipBgPaint);
+            using var iconFill = new SKPaint { Color = SKColors.White, IsAntialias = true };
+            canvas.Save();
+            canvas.Translate(settings.MidX, settings.MidY);
+            for (int i = 0; i < 8; i++)
+            {
+                canvas.DrawRect(-3f, -16f, 6f, 6f, iconFill);
+                canvas.RotateDegrees(45f);
+            }
+            canvas.DrawCircle(0f, 0f, 11f, iconStroke);
+            canvas.DrawCircle(0f, 0f, 4.5f, iconStroke);
+            canvas.Restore();
         }
     }
 
@@ -844,6 +852,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
             _overlayImage?.Dispose();
             _overlayImage = null;
         }
+        SettingsPanel.Dispose();
         _nameFont.Dispose();
         _statusFont.Dispose();
         _captionFont.Dispose();

@@ -1392,6 +1392,13 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 5000,
                     },
+                    ["ui.show_settings"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Open the native touch 'Settings' panel on the tablet screen (speakers on the left, microphones on the right with instant switching, plus test-sound, audio-reset, reconnect and NAS update buttons). Call this when the user asks to see settings ('montre-moi les paramètres', 'paramètres de son', 'change de micro/haut-parleur', 'mets à jour').",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
                 },
             },
         };

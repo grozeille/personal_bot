@@ -20,6 +20,7 @@ internal sealed class MuseTabletForm : Form
     private const uint EsSystemRequired = 0x00000001;
 
     private readonly MuseCredentialStore _store;
+    private readonly MuseUpdater _updater;
     private readonly MuseApiClient _api = new();
     private readonly MuseAvatarSync _avatarSync;
     private readonly MuseCanvasRenderer _renderer = new();
@@ -64,6 +65,9 @@ internal sealed class MuseTabletForm : Form
     private CancellationTokenSource? _playbackCts;
     private TaskCompletionSource? _finishRecordingTcs;
     private Point _downPoint;
+    private int _panelScrollColumn = -1;
+    private bool _panelScrolling;
+    private DateTime _lastDeviceListRefreshUtc = DateTime.MinValue;
     private Point _lastDragPoint;
     private double _dragPathLen;
     private int _dragLastDirX;
@@ -74,6 +78,9 @@ internal sealed class MuseTabletForm : Form
     private bool _pointerDown;
     private DateTime _lastQuitTap = DateTime.MinValue;
     private DateTime _lastPowerPollUtc = DateTime.MinValue;
+    private DateTime _lastUpdateCheckUtc = DateTime.MinValue;
+    private int _updateCheckInProgress;
+    private int _updateApplyInProgress;
     private PowerLineStatus? _lastPowerLine;
     private bool _lowBatteryNotified;
 
@@ -87,9 +94,13 @@ internal sealed class MuseTabletForm : Form
         float robotMix = MuseVoiceNoteClient.DefaultRobotMix,
         bool wakeWordEnabled = true,
         float wakeThreshold = 0.52f,
-        string displayName = "Patate")
+        string displayName = "Patate",
+        string? updateSource = null)
     {
         _store = store;
+        MuseAudioSelection.Load(store.StateDirectory);
+        string feed = string.IsNullOrWhiteSpace(updateSource) ? MuseUpdater.DefaultSource : updateSource.Trim();
+        _updater = new MuseUpdater(new VelopackFileUpdateSource(feed));
         _requestedVmId = vmId;
         _sideChatSessionId = sideChatSessionId;
         _displayName = string.IsNullOrWhiteSpace(displayName) ? "Patate" : displayName.Trim();
@@ -166,6 +177,11 @@ internal sealed class MuseTabletForm : Form
             {
                 _lastPowerPollUtc = DateTime.UtcNow;
                 CheckBatteryAndChargerState();
+                if ((DateTime.UtcNow - _lastUpdateCheckUtc) >= MuseUpdater.DefaultCheckInterval)
+                {
+                    _lastUpdateCheckUtc = DateTime.UtcNow;
+                    _ = Task.Run(CheckForUpdatesInBackground);
+                }
                 if (!_recording && !_speaking
                     && _renderer.CallState == MuseCallState.Connecting
                     && _liveLink is { IsConnected: true, IsRegistered: true })
@@ -482,6 +498,12 @@ internal sealed class MuseTabletForm : Form
             }
         });
 
+        link.DeviceTools.SettingsRequested += () => Ui(() =>
+        {
+            OpenSettings();
+            AppendLog("Settings opened by Muse (ui.show_settings)");
+        });
+
         link.TranscriptUpdated += (_, text, _) => Ui(() =>
         {
             if (IsUnsupportedLanguageReply(text)) return;
@@ -756,6 +778,17 @@ internal sealed class MuseTabletForm : Form
     private void OnCanvasMouseDown(object? sender, MouseEventArgs e)
     {
         if (e.Button != MouseButtons.Left) return;
+        if (_renderer.SettingsOpen)
+        {
+            _pointerDown = true;
+            _downPoint = e.Location;
+            _lastDragPoint = e.Location;
+            _dragPathLen = 0.0;
+            _panelScrolling = false;
+            _panelScrollColumn = _renderer.SettingsPanel.HitTestListColumn(e.X, e.Y, ClientSize.Width, ClientSize.Height);
+            _downAt = DateTime.UtcNow;
+            return;
+        }
         _pointerDown = true;
         _downPoint = e.Location;
         _lastDragPoint = e.Location;
@@ -770,6 +803,18 @@ internal sealed class MuseTabletForm : Form
     private void OnCanvasMouseMove(object? sender, MouseEventArgs e)
     {
         if (!_pointerDown || e.Button != MouseButtons.Left) return;
+        if (_renderer.SettingsOpen)
+        {
+            if (_panelScrollColumn < 0) return;
+            int dragDy = e.Y - _lastDragPoint.Y;
+            _lastDragPoint = e.Location;
+            double dist = Math.Sqrt(Math.Pow(e.X - _downPoint.X, 2) + Math.Pow(e.Y - _downPoint.Y, 2));
+            if (!_panelScrolling && dist < 14.0) return;
+            _panelScrolling = true;
+            _renderer.SettingsPanel.ScrollBy(_panelScrollColumn, dragDy, ClientSize.Height);
+            _canvas.Invalidate();
+            return;
+        }
         int dx = e.X - _lastDragPoint.X;
         int dy = e.Y - _lastDragPoint.Y;
         double step = Math.Sqrt(dx * dx + dy * dy);
@@ -808,6 +853,18 @@ internal sealed class MuseTabletForm : Form
         if (!_pointerDown || e.Button != MouseButtons.Left) return;
         _pointerDown = false;
 
+        if (_renderer.SettingsOpen)
+        {
+            bool scrolled = _panelScrolling;
+            _panelScrollColumn = -1;
+            _panelScrolling = false;
+            if (!scrolled)
+            {
+                HandleSettingsPanelTap(e.Location);
+            }
+            return;
+        }
+
         Point up = e.Location;
         if (MuseCanvasRenderer.QuitButtonRect().Contains(up.X, up.Y))
         {
@@ -823,13 +880,8 @@ internal sealed class MuseTabletForm : Form
             return;
         }
 
-        if (MuseCanvasRenderer.RefreshButtonRect(ClientSize.Width).Contains(up.X, up.Y))
-        {
-            ReinitAudioAndReconnect();
-            return;
-        }
-
-        if (MuseCanvasRenderer.ModeButtonRect(ClientSize.Width).Contains(up.X, up.Y))
+        if ((_renderer.HasOverlayImage || _renderer.UnoTable is not null)
+            && MuseCanvasRenderer.CloseOverlayButtonRect(ClientSize.Width).Contains(up.X, up.Y))
         {
             if (_renderer.HasOverlayImage)
             {
@@ -840,16 +892,18 @@ internal sealed class MuseTabletForm : Form
                 _liveLink?.DeviceTools.CloseUnoGame();
                 _renderer.UnoTable = null;
             }
-            else
-            {
-                _renderer.UseEveFace = !_renderer.UseEveFace;
-            }
             return;
         }
 
         if (_renderer.IsPaired && !_renderer.HasOverlayImage && MuseCanvasRenderer.PhotoButtonRect(ClientSize.Width).Contains(up.X, up.Y))
         {
             _ = CaptureAndSendPhotoAsync("front");
+            return;
+        }
+
+        if (_renderer.IsPaired && !_renderer.HasOverlayImage && MuseCanvasRenderer.SettingsButtonRect(ClientSize.Width).Contains(up.X, up.Y))
+        {
+            OpenSettings();
             return;
         }
 
@@ -877,6 +931,239 @@ internal sealed class MuseTabletForm : Form
             HandleFaceTap();
         }
     }
+
+    private void OpenSettings()
+    {
+        if (_webAppOverlay.IsOpen)
+        {
+            _webAppOverlay.CloseApp();
+        }
+        _renderer.ClearOverlayImage();
+        _renderer.SettingsPanel.Refresh(AppendLog);
+        _renderer.SettingsOpen = true;
+        AppendLog("Settings opened");
+        _canvas.Invalidate();
+    }
+
+    private void HandleSettingsPanelTap(Point at)
+    {
+        SettingsHit hit = _renderer.SettingsPanel.HitTest(at.X, at.Y, ClientSize.Width, ClientSize.Height);
+        switch (hit.Kind)
+        {
+            case SettingsHitKind.Close:
+                _renderer.SettingsOpen = false;
+                break;
+            case SettingsHitKind.Speaker:
+                SwitchPanelSpeaker(hit.DeviceNumber);
+                break;
+            case SettingsHitKind.Mic:
+                SwitchPanelMic(hit.DeviceNumber);
+                break;
+            case SettingsHitKind.TestSound:
+                TestPanelSound();
+                break;
+            case SettingsHitKind.ResetAudio:
+                ResetAudioDevicesInBackground();
+                break;
+            case SettingsHitKind.Reconnect:
+                ReconnectFromPanel();
+                break;
+            case SettingsHitKind.Update:
+                UpdateButtonTapped();
+                break;
+            default:
+                return;
+        }
+        _canvas.Invalidate();
+    }
+
+    private void ReconnectFromPanel()
+    {
+        _renderer.SettingsPanel.ShowNotice("Reconnexion en cours…");
+        AppendLog("Settings: manual reconnect");
+        ReinitAudioAndReconnect();
+    }
+
+    private void UpdateButtonTapped()
+    {
+        if (_updater.UpdateAvailable)
+        {
+            if (Interlocked.CompareExchange(ref _updateApplyInProgress, 1, 0) != 0) return;
+            _ = ApplyUpdatesInBackground();
+        }
+        else
+        {
+            _renderer.SettingsPanel.SetUpdateState("Vérification…", false);
+            _lastUpdateCheckUtc = DateTime.UtcNow;
+            _ = Task.Run(CheckForUpdatesInBackground);
+        }
+    }
+
+    private async Task CheckForUpdatesInBackground()
+    {
+        if (Interlocked.CompareExchange(ref _updateCheckInProgress, 1, 0) != 0) return;
+        try
+        {
+            await _updater.CheckAsync(_appCts.Token).ConfigureAwait(false);
+            Ui(() =>
+            {
+                if (IsDisposed) return;
+                if (_updater.UpdateAvailable)
+                {
+                    _renderer.SettingsPanel.SetUpdateState($"MAJ {_updater.PendingVersion} disponible — touche pour installer", true);
+                    AppendLog($"Update available: {_updater.PendingVersion}");
+                }
+                else
+                {
+                    _renderer.SettingsPanel.SetUpdateState("À jour", false);
+                }
+                if (_renderer.SettingsOpen) _canvas.Invalidate();
+            });
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _updateCheckInProgress, 0);
+        }
+    }
+
+    private async Task ApplyUpdatesInBackground()
+    {
+        try
+        {
+            Ui(() =>
+            {
+                _renderer.SettingsPanel.SetUpdateState("Téléchargement 0 %…", false);
+                _canvas.Invalidate();
+            });
+            bool ok = await _updater.DownloadAndApplyAsync(_appCts.Token, p => Ui(() =>
+            {
+                if (IsDisposed) return;
+                _renderer.SettingsPanel.SetUpdateState($"Téléchargement {p} %…", false);
+                if (_renderer.SettingsOpen) _canvas.Invalidate();
+            })).ConfigureAwait(false);
+            // Succès = Velopack a relancé l'app (on ne revient pas ici).
+            if (!ok)
+            {
+                Ui(() =>
+                {
+                    _renderer.SettingsPanel.SetUpdateState("Échec de la MAJ — réessaie plus tard", false);
+                    AppendLog("Update download/apply failed, staying on current version");
+                    if (_renderer.SettingsOpen) _canvas.Invalidate();
+                });
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _updateApplyInProgress, 0);
+        }
+    }
+
+    private void SwitchPanelSpeaker(int deviceNumber)
+    {
+        string? name = _renderer.SettingsPanel.Speakers.FirstOrDefault(d => d.DeviceNumber == deviceNumber)?.Name;
+        if (name is null) return;
+        MuseAudioSelection.SetSpeaker(name);
+        _speaker.Reinitialize();
+        _renderer.SettingsPanel.Refresh(AppendLog);
+        _renderer.SettingsPanel.ShowNotice($"Sortie : {ShortDeviceName(name)}");
+        AppendLog($"Settings: speaker -> [{deviceNumber}] '{name}'");
+    }
+
+    private void SwitchPanelMic(int deviceNumber)
+    {
+        string? name = _renderer.SettingsPanel.Mics.FirstOrDefault(d => d.DeviceNumber == deviceNumber)?.Name;
+        if (name is null) return;
+        MuseAudioSelection.SetMic(name);
+        AppendLog($"Settings: mic -> [{deviceNumber}] '{name}'");
+        MuseWakeWordListener? listener = _wakeListener;
+        if (listener is null)
+        {
+            _renderer.SettingsPanel.Refresh(AppendLog);
+            _renderer.SettingsPanel.ShowNotice($"Micro : {ShortDeviceName(name)}");
+            return;
+        }
+        _renderer.SettingsPanel.ShowNotice("Basculement du micro…");
+        _ = Task.Run(() =>
+        {
+            bool ok = listener.TryFastDotNetReopen(AppendLog);
+            Ui(() =>
+            {
+                if (IsDisposed) return;
+                _renderer.SettingsPanel.Refresh(AppendLog);
+                _renderer.SettingsPanel.ShowNotice(ok ? $"Micro : {ShortDeviceName(name)}" : "Micro indisponible — repli auto");
+                _canvas.Invalidate();
+            });
+        });
+    }
+
+    private void TestPanelSound()
+    {
+        try
+        {
+            _speaker.Start();
+            _speaker.WritePcm24k(MuseWakeWordListener.BuildWakeChimePcm24k());
+            _renderer.SettingsPanel.ShowNotice("Bip !");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Settings test sound failed: {ex.Message}");
+            _renderer.SettingsPanel.ShowNotice("Sortie audio indisponible");
+        }
+    }
+
+    private void ResetAudioDevicesInBackground()
+    {
+        if (Interlocked.CompareExchange(ref _reinitInProgress, 1, 0) != 0)
+        {
+            _renderer.SettingsPanel.ShowNotice("Réinitialisation déjà en cours…");
+            return;
+        }
+        _recordCts?.Cancel();
+        InterruptSpeech();
+        _renderer.SettingsPanel.ShowNotice("Réinitialisation audio…");
+        _canvas.Invalidate();
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                _wakeListener?.HardStop();
+                _speaker.ReleaseDevice();
+                MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
+                Ui(() =>
+                {
+                    if (IsDisposed) return;
+                    if (_wakeListener is null) InitWakeWord();
+                    else ResumeWakeWordIfIdle();
+                    _speaker.Reinitialize();
+                    _renderer.SettingsPanel.Refresh(AppendLog);
+                    _renderer.SettingsPanel.ShowNotice("Audio réinitialisé");
+                    _canvas.Invalidate();
+                });
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"Settings reset failed: {ex.Message}");
+                Ui(() =>
+                {
+                    _renderer.SettingsPanel.ShowNotice("Échec de la réinitialisation");
+                    _canvas.Invalidate();
+                });
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _reinitInProgress, 0);
+            }
+        });
+    }
+
+    private static string ShortDeviceName(string name) =>
+        name.Trim() is { Length: > 42 } trimmed ? trimmed[..41] + "…" : name.Trim();
 
     private void HandleFaceTap()
     {
@@ -1310,7 +1597,11 @@ internal sealed class MuseTabletForm : Form
         switch (e.KeyCode)
         {
             case Keys.Escape:
-                if (_webAppOverlay.IsOpen)
+                if (_renderer.SettingsOpen)
+                {
+                    _renderer.SettingsOpen = false;
+                }
+                else if (_webAppOverlay.IsOpen)
                 {
                     _webAppOverlay.CloseApp();
                 }
@@ -1522,6 +1813,37 @@ internal sealed class MuseTabletForm : Form
             }
         });
     }
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        const int wmDeviceChange = 0x0219;
+        if (m.Msg == wmDeviceChange)
+        {
+            OnSystemDeviceChange();
+        }
+    }
+
+    /// <summary>
+    /// Windows signale un ajout/retrait de périphérique (ex. Bluetooth) : si le panneau
+    /// son est ouvert, sa liste se réénumère seule (anti-rebond 0,5 s contre les rafales).
+    /// </summary>
+    private void OnSystemDeviceChange()
+    {
+        DateTime now = DateTime.UtcNow;
+        if (!DeviceChangeRefreshDue(_lastDeviceListRefreshUtc, now)) return;
+        _lastDeviceListRefreshUtc = now;
+        AppendLog("WM_DEVICECHANGE: device list changed");
+        if (_renderer.SettingsOpen)
+        {
+            _renderer.SettingsPanel.Refresh(AppendLog);
+            _renderer.SettingsPanel.ShowNotice("Liste mise à jour");
+            _canvas.Invalidate();
+        }
+    }
+
+    internal static bool DeviceChangeRefreshDue(DateTime lastRefreshUtc, DateTime nowUtc) =>
+        lastRefreshUtc == DateTime.MinValue || (nowUtc - lastRefreshUtc).TotalSeconds >= 0.5;
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
