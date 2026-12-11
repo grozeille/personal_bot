@@ -1,20 +1,66 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
 namespace MuseTablet.Muse;
 
 /// <summary>
-/// Réinitialisation matérielle Intel SST / Audiosrv au démarrage sur Dell Venue 8 Pro
-/// via la tâche planifiée sans UAC `MuseTabletResetAudio` (no-op instantané sur tout autre PC).
+/// Réinitialisation audio 100 % pure .NET pour la Dell Venue 8 Pro (Intel SST / Realtek I2S) :
+/// - Niveau 1 (sans droits admin, &lt; 0,4 s) : CoreAudio unmute + vérification volume + réouverture WinMM.
+/// - Niveau 2 (si le DSP noyau Intel SST reste figé à 0) : tâche sans UAC `MuseTabletResetAudio`
+///   exécutant `MuseTablet.exe --reset-audio` (P/Invoke cfgmgr32.dll + Audiosrv, ~3 s, zéro PowerShell/.ps1).
 /// </summary>
 internal static class MuseAudioRecovery
 {
     public const string ScheduledTaskName = "MuseTabletResetAudio";
+    private static int _inProgress;
 
-    public static bool TryResetBeforeAudioInit(Action<string>? log = null)
+    public static bool IsRecoveryInProgress => Volatile.Read(ref _inProgress) != 0;
+
+    /// <summary>Niveau 1 pur .NET (sans admin) : vérifie que le micro par défaut n'est pas muté ni à volume nul.</summary>
+    public static void EnsureMicUnmutedAndReady(Action<string>? log = null)
     {
         try
         {
+            using var enumerator = new MMDeviceEnumerator();
+            using MMDevice mic = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
+            AudioEndpointVolume vol = mic.AudioEndpointVolume;
+            if (vol.Mute)
+            {
+                vol.Mute = false;
+                log?.Invoke($"AudioRecovery(CoreAudio): unmuted default mic '{mic.FriendlyName}'.");
+            }
+            if (vol.MasterVolumeLevelScalar < 0.25f)
+            {
+                vol.MasterVolumeLevelScalar = 0.85f;
+                log?.Invoke($"AudioRecovery(CoreAudio): boosted default mic volume to 85% ('{mic.FriendlyName}').");
+            }
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"AudioRecovery(CoreAudio) skipped: {ex.Message}");
+        }
+    }
+
+    public static bool TryResetBeforeAudioInit(Action<string>? log = null)
+    {
+        if (Interlocked.CompareExchange(ref _inProgress, 1, 0) != 0)
+        {
+            log?.Invoke("AudioRecovery: already running, waiting...");
+            var waitSw = Stopwatch.StartNew();
+            while (IsRecoveryInProgress && waitSw.ElapsedMilliseconds < 30000)
+            {
+                Thread.Sleep(250);
+            }
+            return true;
+        }
+
+        try
+        {
+            EnsureMicUnmutedAndReady(log);
+
             string taskFile = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.Windows),
                 "System32", "Tasks", ScheduledTaskName);
@@ -41,10 +87,9 @@ internal static class MuseAudioRecovery
                 return false;
             }
 
-            // Attendre la fin réelle du cycle Intel SST + Audiosrv (peut prendre 10..25 s en sortie de veille prolongée)
-            // NE JAMAIS ouvrir waveIn/waveOut pendant que Disable-PnpDevice/Restart-Service tourne encore !
+            // Attendre la fin réelle du cycle Intel SST + Audiosrv
             var sw = Stopwatch.StartNew();
-            Thread.Sleep(2000);
+            Thread.Sleep(1200);
             while (sw.ElapsedMilliseconds < 35000)
             {
                 using var q = Process.Start(new ProcessStartInfo
@@ -63,16 +108,16 @@ internal static class MuseAudioRecovery
                 {
                     break;
                 }
-                Thread.Sleep(500);
+                Thread.Sleep(350);
             }
 
-            // Attendre que audiodg ait réénuméré au moins 1 périphérique d'entrée WinMM (max 8 s)
             var enumSw = Stopwatch.StartNew();
             while (enumSw.ElapsedMilliseconds < 8000 && WaveInEvent.DeviceCount <= 0)
             {
-                Thread.Sleep(400);
+                Thread.Sleep(300);
             }
-            Thread.Sleep(800);
+            Thread.Sleep(600);
+            EnsureMicUnmutedAndReady(log);
             log?.Invoke($"AudioRecovery: completed in {sw.ElapsedMilliseconds} ms (waveInDevs={WaveInEvent.DeviceCount}).");
             return true;
         }
@@ -81,6 +126,116 @@ internal static class MuseAudioRecovery
             log?.Invoke($"AudioRecovery skipped: {ex.Message}");
             return false;
         }
+        finally
+        {
+            Interlocked.Exchange(ref _inProgress, 0);
+        }
+    }
+
+    /// <summary>
+    /// Exécuté par `MuseTablet.exe --reset-audio` (via tâche planifiée élevée sans UAC, zéro .ps1) :
+    /// redémarre Audiosrv et cycle Intel SST Audio Device (WDM) + Realtek I2S Audio Codec en pur Win32/C#.
+    /// </summary>
+    public static int RunElevatedAudioResetCommand()
+    {
+        try
+        {
+            RunSc("stop Audiosrv");
+            Thread.Sleep(600);
+
+            CyclePnpDeviceByFriendlyName("Intel SST Audio Device (WDM)");
+            CyclePnpDeviceByFriendlyName("Realtek I2S Audio Codec");
+
+            RunSc("start Audiosrv");
+            Thread.Sleep(900);
+            EnsureMicUnmutedAndReady();
+            return 0;
+        }
+        catch
+        {
+            return 1;
+        }
+    }
+
+    private static void RunSc(string args)
+    {
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo
+            {
+                FileName = "sc.exe",
+                Arguments = args,
+                CreateNoWindow = true,
+                UseShellExecute = false,
+            });
+            p?.WaitForExit(6000);
+        }
+        catch
+        {
+        }
+    }
+
+    private const uint CrSuccess = 0;
+    private const uint CmGetIdListFilterPresent = 0x00000100;
+    private const uint CmLocateDevNodeNormal = 0x00000000;
+    private const uint CmDrpFriendlyName = 0x0000000D;
+    private const uint CmDrpDeviceDesc = 0x00000001;
+    private const uint CmDisableStandard = 0x00000000;
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint CM_Get_Device_ID_List_SizeW(out uint pulLen, string? pszFilter, uint ulFlags);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint CM_Get_Device_ID_ListW(string? pszFilter, char[] buffer, uint bufferLen, uint ulFlags);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint CM_Get_DevNode_Registry_PropertyW(
+        uint dnDevInst, uint ulProperty, out uint pulRegDataType, byte[] buffer, ref uint pulLength, uint ulFlags);
+
+    [DllImport("cfgmgr32.dll")]
+    private static extern uint CM_Disable_DevNode(uint dnDevInst, uint ulFlags);
+
+    [DllImport("cfgmgr32.dll")]
+    private static extern uint CM_Enable_DevNode(uint dnDevInst, uint ulFlags);
+
+    private static void CyclePnpDeviceByFriendlyName(string targetName)
+    {
+        if (CM_Get_Device_ID_List_SizeW(out uint len, null, CmGetIdListFilterPresent) != CrSuccess || len == 0)
+        {
+            return;
+        }
+        char[] buf = new char[len];
+        if (CM_Get_Device_ID_ListW(null, buf, len, CmGetIdListFilterPresent) != CrSuccess)
+        {
+            return;
+        }
+        string[] ids = new string(buf).Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        foreach (string id in ids)
+        {
+            if (CM_Locate_DevNodeW(out uint devInst, id, CmLocateDevNodeNormal) != CrSuccess) continue;
+            string name = ReadDevNodeString(devInst, CmDrpFriendlyName);
+            if (string.IsNullOrEmpty(name)) name = ReadDevNodeString(devInst, CmDrpDeviceDesc);
+            if (!string.Equals(name, targetName, StringComparison.OrdinalIgnoreCase)) continue;
+
+            CM_Disable_DevNode(devInst, CmDisableStandard);
+            Thread.Sleep(500);
+            CM_Enable_DevNode(devInst, 0);
+            Thread.Sleep(700);
+        }
+    }
+
+    private static string ReadDevNodeString(uint devInst, uint property)
+    {
+        uint size = 512;
+        byte[] raw = new byte[size];
+        if (CM_Get_DevNode_Registry_PropertyW(devInst, property, out _, raw, ref size, 0) != CrSuccess || size < 2)
+        {
+            return "";
+        }
+        return Encoding.Unicode.GetString(raw, 0, (int)size).TrimEnd('\0');
     }
 }
 

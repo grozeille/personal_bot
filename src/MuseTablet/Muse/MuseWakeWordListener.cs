@@ -34,7 +34,9 @@ internal sealed class MuseWakeWordListener : IDisposable
     private Task? _worker;
     private DateTime _lastTriggerUtc = DateTime.MinValue;
     private DateTime _lastNearMissLogUtc = DateTime.MinValue;
+    private DateTime _lastDeadAlertUtc = DateTime.MinValue;
     private long _lastFrameTicks;
+    private int _consecutiveZeroFrames;
     private Action<byte[]>? _recordingCallback;
     private volatile int _mode = ModeMuted;
     private int _retryLoopActive;
@@ -43,8 +45,10 @@ internal sealed class MuseWakeWordListener : IDisposable
     public string ModelName => _engine.ModelName;
     public bool IsMicOpen => _waveIn is not null;
     public bool IsListening => _mode == ModeWakeWord && _waveIn is not null;
+    public bool HasLiveSignal => HasRecentFrames(2.0) && Volatile.Read(ref _consecutiveZeroFrames) < 18;
 
     public event Action<float>? WakeDetected;
+    public event Action<string>? MicDeadDetected;
     public event Action<string>? LogMessage;
 
     public MuseWakeWordListener(OpenWakeWordEngine engine)
@@ -76,10 +80,42 @@ internal sealed class MuseWakeWordListener : IDisposable
     {
         _mode = ModeMuted;
         _recordingCallback = null;
+        Interlocked.Exchange(ref _consecutiveZeroFrames, 0);
         lock (_micLock)
         {
             StopMicLocked();
         }
+    }
+
+    /// <summary>Niveau 1 pur .NET (&lt; 0,4 s, sans admin) : dé-mute CoreAudio + ferme et rouvre WinMM proprement.</summary>
+    public bool TryFastDotNetReopen(Action<string>? log = null)
+    {
+        if (_disposed) return false;
+        int prevMode = _mode;
+        Action<byte[]>? prevCb = _recordingCallback;
+        HardStop();
+        MuseAudioRecovery.EnsureMicUnmutedAndReady(log ?? LogMessage);
+        Thread.Sleep(250);
+        if (!EnsureMicOpen())
+        {
+            return false;
+        }
+        _recordingCallback = prevCb;
+        _mode = prevMode == ModeMuted ? ModeWakeWord : prevMode;
+        return true;
+    }
+
+    internal static bool HasNonZeroSample(byte[] buffer, int count)
+    {
+        int len = Math.Min(buffer.Length, count) & ~1;
+        for (int i = 0; i < len; i += 2)
+        {
+            if (buffer[i] != 0 || buffer[i + 1] != 0)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>Bascule instantanément le flux 16 kHz continu vers l'enregistrement de note vocale.</summary>
@@ -187,6 +223,26 @@ internal sealed class MuseWakeWordListener : IDisposable
                     Interlocked.Exchange(ref _lastFrameTicks, DateTime.UtcNow.Ticks);
                     int mode = _mode;
                     if (mode == ModeMuted) return;
+
+                    if (HasNonZeroSample(e.Buffer, e.BytesRecorded))
+                    {
+                        Interlocked.Exchange(ref _consecutiveZeroFrames, 0);
+                    }
+                    else
+                    {
+                        int zeros = Interlocked.Increment(ref _consecutiveZeroFrames);
+                        // 75 trames x 80 ms = 6 s de zéros numériques purs -> DSP Intel SST coincé !
+                        if (mode == ModeWakeWord && zeros >= 75)
+                        {
+                            DateTime now = DateTime.UtcNow;
+                            if ((now - _lastDeadAlertUtc).TotalSeconds >= 45.0)
+                            {
+                                _lastDeadAlertUtc = now;
+                                Interlocked.Exchange(ref _consecutiveZeroFrames, 0);
+                                MicDeadDetected?.Invoke($"6s de zéros numériques purs ({zeros} trames, Intel SST muet)");
+                            }
+                        }
+                    }
 
                     byte[] copy = new byte[e.BytesRecorded];
                     Buffer.BlockCopy(e.Buffer, 0, copy, 0, e.BytesRecorded);

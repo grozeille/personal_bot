@@ -1333,6 +1333,12 @@ public sealed class MuseProtocolAndClientTests
         Assert.False(sensors.IsAmbientDark);
         Assert.Equal(2, events.Count);
         Assert.False(events[1].Dark);
+
+        // Pure-digital-zero frame detector used by Intel SST silent-freeze watchdog
+        byte[] allZeros = new byte[2560];
+        Assert.False(MuseWakeWordListener.HasNonZeroSample(allZeros, allZeros.Length));
+        allZeros[1024] = 1;
+        Assert.True(MuseWakeWordListener.HasNonZeroSample(allZeros, allZeros.Length));
     }
 
     [Fact]

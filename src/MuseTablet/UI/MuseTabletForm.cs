@@ -254,6 +254,11 @@ internal sealed class MuseTabletForm : Form
             var engine = OpenWakeWordEngine.CreateDefault(_store.StateDirectory, threshold: _wakeThreshold, patience: 1);
             var listener = new MuseWakeWordListener(engine);
             listener.LogMessage += AppendLog;
+            listener.MicDeadDetected += reason =>
+            {
+                if (_recording || _speaking || _faceDown || MuseAudioRecovery.IsRecoveryInProgress) return;
+                _ = Task.Run(() => RecoverDeadMicInBackground(listener, reason));
+            };
             listener.WakeDetected += score => Ui(() =>
             {
                 if (_faceDown || _recording || _speaking)
@@ -911,6 +916,11 @@ internal sealed class MuseTabletForm : Form
         bool isQuestionFollowUp = false)
     {
         if (_recording) return;
+        if (MuseAudioRecovery.IsRecoveryInProgress)
+        {
+            Ui(() => _renderer.StatusText = "Réinitialisation du micro en cours…");
+            return;
+        }
         MuseLiveLink? link = _liveLink;
         if (link is null || !link.IsConnected)
         {
@@ -1032,26 +1042,47 @@ internal sealed class MuseTabletForm : Form
                     await Task.Delay(80, recCts.Token).ConfigureAwait(false);
                     DateTime now = DateTime.UtcNow;
 
-                    // Watchdog Intel SST : si 0 trame reçue en 1,6 s alors que le micro est censé tourner, reset automatique !
+                    // Watchdog Intel SST : 0 trame OU zéros numériques purs (peakRms==0) en 1,6 s -> récupération auto !
+                    int framesSoFar = Volatile.Read(ref capturedFrames);
+                    bool stalled = framesSoFar == 0 || (framesSoFar >= 18 && peakRms == 0.0);
                     if (sharedMic is not null && !recoveredStall
-                        && Volatile.Read(ref capturedFrames) == 0
+                        && stalled
                         && (now - recordStartUtc).TotalMilliseconds >= 1600)
                     {
                         recoveredStall = true;
-                        AppendLog("Mic watchdog: 0 frames in 1600ms (Intel SST stalled) -> auto AudioRecovery");
+                        string cause = framesSoFar == 0 ? "0 frames" : $"peakRms=0 sur {framesSoFar} trames";
+                        AppendLog($"Mic watchdog: {cause} in 1600ms -> Niveau 1 pur .NET reopen");
                         Ui(() => _renderer.StatusText = "Micro figé — réinitialisation…");
-                        await Task.Run(() =>
+
+                        bool fastOk = await Task.Run(() => sharedMic.TryFastDotNetReopen(AppendLog), recCts.Token).ConfigureAwait(false);
+                        if (fastOk)
                         {
-                            sharedMic.HardStop();
-                            MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
-                            _speaker.Reinitialize();
-                        }, recCts.Token).ConfigureAwait(false);
+                            Interlocked.Exchange(ref capturedFrames, 0);
+                            peakRms = 0.0;
+                            lock (bufLock) { pcmBuffer.SetLength(0); }
+                            await Task.Delay(700, recCts.Token).ConfigureAwait(false);
+                        }
+
+                        if (!fastOk || Volatile.Read(ref capturedFrames) == 0 || peakRms == 0.0)
+                        {
+                            AppendLog("Mic watchdog: Niveau 1 toujours muet -> Niveau 2 (--reset-audio)");
+                            await Task.Run(() =>
+                            {
+                                sharedMic.HardStop();
+                                MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
+                                _speaker.Reinitialize();
+                            }, recCts.Token).ConfigureAwait(false);
+                            if (!sharedMic.BeginRecording(OnMicFrame))
+                            {
+                                throw new IOException("Micro toujours indisponible après reset.");
+                            }
+                        }
+
+                        Interlocked.Exchange(ref capturedFrames, 0);
+                        peakRms = 0.0;
+                        lock (bufLock) { pcmBuffer.SetLength(0); }
                         recordStartUtc = DateTime.UtcNow;
                         Ui(() => _renderer.StatusText = $"Parle à {_renderer.MuseName}… (appuie pour envoyer)");
-                        if (!sharedMic.BeginRecording(OnMicFrame))
-                        {
-                            throw new IOException("Micro toujours indisponible après reset.");
-                        }
                         continue;
                     }
 
@@ -1334,6 +1365,42 @@ internal sealed class MuseTabletForm : Form
         else if (e.Mode == PowerModes.StatusChange)
         {
             Ui(CheckBatteryAndChargerState);
+        }
+    }
+
+    private void RecoverDeadMicInBackground(MuseWakeWordListener listener, string reason)
+    {
+        if (Interlocked.CompareExchange(ref _reinitInProgress, 1, 0) != 0) return;
+        try
+        {
+            AppendLog($"WakeWord watchdog ({reason}) -> Niveau 1 pur .NET reopen...");
+            if (listener.TryFastDotNetReopen(AppendLog))
+            {
+                Thread.Sleep(2200);
+                if (listener.HasLiveSignal)
+                {
+                    AppendLog("WakeWord watchdog: micro rétabli en pur .NET (Niveau 1).");
+                    return;
+                }
+            }
+
+            AppendLog("WakeWord watchdog: toujours 0 après Niveau 1 -> Niveau 2 (--reset-audio)...");
+            listener.HardStop();
+            MuseAudioRecovery.TryResetBeforeAudioInit(AppendLog);
+            Ui(() =>
+            {
+                if (IsDisposed) return;
+                _speaker.Reinitialize();
+                ResumeWakeWordIfIdle();
+            });
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"WakeWord watchdog error: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _reinitInProgress, 0);
         }
     }
 

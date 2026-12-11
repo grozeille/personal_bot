@@ -16,6 +16,12 @@ internal static class Program
     {
         AttachConsole(-1);
 
+        if (args.Contains("--reset-audio"))
+        {
+            Environment.ExitCode = MuseAudioRecovery.RunElevatedAudioResetCommand();
+            return;
+        }
+
         string? stateDir = ReadOption(args, "--state-dir");
         string? vmId = ReadOption(args, "--vm-id");
         bool mainChat = args.Contains("--main-chat");
