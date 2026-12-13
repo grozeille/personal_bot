@@ -1416,6 +1416,8 @@ public sealed class MuseProtocolAndClientTests
             var link = new MuseLiveLink(store, api, new MuseAvatarSync(store), deviceTools: tools);
 
             Assert.DoesNotContain("uno.play_turn", link.BuildVoiceContextNote());
+            Assert.Contains("head.move", link.BuildVoiceContextNote());
+            Assert.Contains("head.gesture", link.BuildVoiceContextNote());
 
             using JsonDocument ngParams = JsonDocument.Parse("""{"players":2}""");
             await tools.TryExecuteAsync("uno.new_game", ngParams.RootElement, CancellationToken.None);

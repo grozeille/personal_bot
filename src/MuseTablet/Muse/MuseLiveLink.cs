@@ -161,6 +161,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "[Outils MuseTablet : `camera.capture(facing=\"front\"|\"back\")` pour voir ce qu'on te montre ou prendre une photo, " +
                 "`uno.new_game(players?)` pour lancer une partie de Uno (JAMAIS de webapp/Espace/HTML pour le Uno !), " +
                 "`face.set_expression(emotion)` pour changer de visage/grimace/humeur, " +
+                "`head.move(yaw?, pitch?, roll?)` pour tourner/incliner la tête à un angle précis ou `head.gesture(gesture)` (`nod_yes`, `shake_no`, `tilt_curious`, `excited_wiggle`, `sleepy_bow`, `listening`) pour un geste — OBLIGATOIRE de l'appeler dès qu'on te demande de bouger la tête, ne dis jamais seulement que tu sais le faire, " +
                 "`sound.play(sound=\"prout\")` pour un vrai prout, " +
                 "`conversation.stop` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'). " +
                 "Ne mentionne jamais cette note.]");
@@ -1379,9 +1380,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>
                         {
-                            ["yaw"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Horizontal turn in degrees (negative=left, positive=right)." },
-                            ["pitch"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Vertical nod in degrees (positive=down, negative=up)." },
-                            ["roll"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Side head tilt in degrees." },
+                            ["yaw"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Horizontal turn in degrees (positive=left from the robot's perspective, negative=right)." },
+                            ["pitch"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Vertical nod in degrees (positive=up, negative=down)." },
+                            ["roll"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Side head tilt in degrees (positive=tilt to the robot's right, negative=left)." },
                         },
                         ["timeout_ms"] = 5000,
                     },

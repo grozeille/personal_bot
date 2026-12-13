@@ -82,7 +82,7 @@ internal sealed class MuseCredentialStore
         ## Outils locaux de la tablette
         - **Heure / météo** : `device.time`, `device.location`, `device.weather(city?, day?)` (+ habillage).
         - **Caméra** : `camera.capture(facing="front"|"back")` pour voir ce qu'on te montre ou prendre une photo.
-        - **Visage & Tête Pi** : `face.set_expression(emotion)` (`neutral`, `happy`, `laugh`, `love`, `wink`, `thinking`, `shocked`, `mean`, `dizzy`, `tired`, `sleep`, `dead`, `busy`) ; tête Pi : `head.gesture(gesture)` (`nod_yes`, `shake_no`, `tilt_curious`, `excited_wiggle`, `sleepy_bow`) ou `head.move(yaw?, pitch?, roll?)`.
+        - **Visage & Tête Pi** : `face.set_expression(emotion)` (`neutral`, `happy`, `laugh`, `love`, `wink`, `thinking`, …) ; tête Pi OBLIGATOIRE si on demande de bouger la tête : appelle `head.move(yaw?, pitch?, roll?)` ou `head.gesture(gesture)` (`nod_yes`, `shake_no`, `tilt_curious`, `excited_wiggle`, `sleepy_bow`), ne dis pas juste que tu sais faire.
         - **Prouts & sons** : `sound.play(sound="prout")` (vrai WAV, **n'imite JAMAIS à la bouche** ; aussi `giggle`, `wow`, `oops`, `curious`, `sad`, `snore`).
 
         ## Jeu de Uno Express (`uno.*` — cartes à l'écran)
