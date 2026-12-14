@@ -66,6 +66,44 @@ public sealed class VoiceArchive24h
         return fullPath;
     }
 
+    public string SaveWakeAttempt(
+        byte[] pcm16k,
+        string transcript,
+        bool confirmed,
+        double rms,
+        long inferMs,
+        DateTime? nowUtc = null)
+    {
+        DateTime utc = nowUtc ?? DateTime.UtcNow;
+        DateTime local = utc.ToLocalTime();
+        string tag = confirmed ? "ok" : "rej";
+        string fileName = $"wake_{tag}_{local:yyyyMMdd_HHmmss_fff}.wav";
+        string fullPath = Path.Combine(RecordingsDirectory, fileName);
+        byte[] wav = BuildWavPcm16Mono(pcm16k, 16000);
+
+        lock (_lock)
+        {
+            Directory.CreateDirectory(RecordingsDirectory);
+            File.WriteAllBytes(fullPath, wav);
+            File.SetLastWriteTimeUtc(fullPath, utc);
+
+            string entry = JsonSerializer.Serialize(new
+            {
+                ts = utc.ToString("O"),
+                wav = fileName,
+                durationSec = Math.Round(pcm16k.Length / 32000.0, 2),
+                rms = Math.Round(rms, 1),
+                inferMs,
+                source = confirmed ? "wake-ok" : "wake-rej",
+                text = transcript,
+            });
+            File.AppendAllText(HistoryPath, entry + Environment.NewLine, Encoding.UTF8);
+            PruneExpiredLocked(utc, force: false);
+        }
+
+        return fullPath;
+    }
+
     public int PruneExpired(DateTime? nowUtc = null, bool force = true)
     {
         lock (_lock)
@@ -87,18 +125,21 @@ public sealed class VoiceArchive24h
         try
         {
             if (!Directory.Exists(RecordingsDirectory)) return 0;
-            foreach (string file in Directory.GetFiles(RecordingsDirectory, "utt_*.wav"))
+            foreach (string pattern in new[] { "utt_*.wav", "wake_*.wav" })
             {
-                try
+                foreach (string file in Directory.GetFiles(RecordingsDirectory, pattern))
                 {
-                    if (File.GetLastWriteTimeUtc(file) < cutoff)
+                    try
                     {
-                        File.Delete(file);
-                        deleted++;
+                        if (File.GetLastWriteTimeUtc(file) < cutoff)
+                        {
+                            File.Delete(file);
+                            deleted++;
+                        }
                     }
-                }
-                catch
-                {
+                    catch
+                    {
+                    }
                 }
             }
 

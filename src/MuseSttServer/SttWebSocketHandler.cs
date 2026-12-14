@@ -126,6 +126,8 @@ public static class SttWebSocketHandler
     private const int MaxTurnBytes = BytesPerSecond * 30;
     private const double PartialIntervalMs = 450.0;
     private const int MinPartialBytes = BytesPerSecond / 2; // 0,5 s
+    // Marge de 320 ms après le trigger openWakeWord pour capturer la fin de « -tate » avant la vérif Whisper
+    private const int WakeTailBytes = (BytesPerSecond * 32) / 100;
 
     public static async Task HandleAsync(
         WebSocket ws,
@@ -209,12 +211,13 @@ public static class SttWebSocketHandler
 
                 DateTime now = DateTime.UtcNow;
 
-                // Phase 1 (optionnelle) : vérification immédiate du pré-buffer « Hey Patate » en début de stream
+                // Phase 1 (optionnelle) : vérification immédiate du pré-buffer « Hey Patate » + 320 ms de queue live
                 if (verifyWake && !wakeChecked)
                 {
-                    int targetBytes = wakePrefixBytes > 0 ? wakePrefixBytes : BytesPerSecond * 2;
+                    int basePrefix = wakePrefixBytes > 0 ? wakePrefixBytes : BytesPerSecond * 2;
+                    int targetBytes = basePrefix + WakeTailBytes;
                     bool enoughForCheck = pcm.Length >= targetBytes
-                        || (pcm.Length >= BytesPerSecond && (now - startedUtc).TotalMilliseconds >= 700.0);
+                        || (pcm.Length >= basePrefix && (now - startedUtc).TotalMilliseconds >= 650.0);
                     if (!enoughForCheck)
                     {
                         continue;
@@ -224,14 +227,18 @@ public static class SttWebSocketHandler
                     int checkLen = (int)Math.Min(pcm.Length, targetBytes);
                     byte[] wakeSlice = new byte[checkLen];
                     Buffer.BlockCopy(pcm.GetBuffer(), 0, wakeSlice, 0, checkLen);
+                    double wakeRms = WhisperCudaEngine.ComputeRms(wakeSlice);
 
-                    SttTranscriptionResult wakeRes = await engine.TranscribePcm16Async(wakeSlice, isFinal: false, sessionCts.Token).ConfigureAwait(false);
+                    SttTranscriptionResult wakeRes = await engine.TranscribeWakePcm16Async(wakeSlice, sessionCts.Token).ConfigureAwait(false);
                     bool ok = WakePhraseMatcher.MatchesPatate(wakeRes.Text);
+                    string savedWake = archive.SaveWakeAttempt(wakeSlice, wakeRes.Text, ok, wakeRms, wakeRes.ElapsedMs);
+
                     if (!ok)
                     {
                         wakeRejected = true;
                         endReason = "wake_rejected";
-                        logger.LogInformation("STT wake_rejected ({Ms}ms) -> \"{Text}\"", wakeRes.ElapsedMs, wakeRes.Text);
+                        logger.LogInformation("STT wake_rejected ({Ms}ms, rms={Rms:F0}) -> \"{Text}\" [{File}]",
+                            wakeRes.ElapsedMs, wakeRms, wakeRes.Text, Path.GetFileName(savedWake));
                         if (ws.State == WebSocketState.Open)
                         {
                             await SendJsonAsync(ws, new
@@ -244,7 +251,8 @@ public static class SttWebSocketHandler
                         break;
                     }
 
-                    logger.LogInformation("STT wake_confirmed ({Ms}ms) -> \"{Text}\"", wakeRes.ElapsedMs, wakeRes.Text);
+                    logger.LogInformation("STT wake_confirmed ({Ms}ms, rms={Rms:F0}) -> \"{Text}\" [{File}]",
+                        wakeRes.ElapsedMs, wakeRms, wakeRes.Text, Path.GetFileName(savedWake));
                     if (ws.State == WebSocketState.Open)
                     {
                         await SendJsonAsync(ws, new

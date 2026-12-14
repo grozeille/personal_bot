@@ -149,7 +149,18 @@ public sealed class WhisperCudaEngine : IDisposable
         return engine;
     }
 
-    public async Task<SttTranscriptionResult> TranscribePcm16Async(byte[] pcm16k, bool isFinal, CancellationToken ct)
+    public Task<SttTranscriptionResult> TranscribePcm16Async(byte[] pcm16k, bool isFinal, CancellationToken ct) =>
+        TranscribeCoreAsync(pcm16k, isFinal, normalizeQuiet: false, ct);
+
+    /// <summary>
+    /// Passe dédiée à la vérification wake word : applique une normalisation douce (max x6)
+    /// pour que les voix douces/éloignées sur le micro Dell soient bien audibles par Whisper
+    /// sans amplifier le silence pur.
+    /// </summary>
+    public Task<SttTranscriptionResult> TranscribeWakePcm16Async(byte[] pcm16k, CancellationToken ct) =>
+        TranscribeCoreAsync(pcm16k, isFinal: false, normalizeQuiet: true, ct);
+
+    private async Task<SttTranscriptionResult> TranscribeCoreAsync(byte[] pcm16k, bool isFinal, bool normalizeQuiet, CancellationToken ct)
     {
         double durationSec = pcm16k.Length / 32000.0;
         if (pcm16k.Length < 3200) // < 100 ms
@@ -157,7 +168,7 @@ public sealed class WhisperCudaEngine : IDisposable
             return new SttTranscriptionResult("", 0, durationSec);
         }
 
-        float[] samples = ConvertAndNormalizePcm16ToFloat(pcm16k);
+        float[] samples = ConvertAndNormalizePcm16ToFloat(pcm16k, normalizeQuiet);
         var sw = Stopwatch.StartNew();
         await _gpuGate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -197,7 +208,7 @@ public sealed class WhisperCudaEngine : IDisposable
     /// Convertit PCM16LE mono 16 kHz en float[-1..1] avec normalisation douce
     /// (compense le niveau modéré du micro Dell sans amplifier le silence pur).
     /// </summary>
-    public static float[] ConvertAndNormalizePcm16ToFloat(byte[] pcm16)
+    public static float[] ConvertAndNormalizePcm16ToFloat(byte[] pcm16, bool normalizeQuiet = false)
     {
         int n = pcm16.Length / 2;
         float[] dst = new float[n];
@@ -210,7 +221,16 @@ public sealed class WhisperCudaEngine : IDisposable
             float a = MathF.Abs(f);
             if (a > peak) peak = a;
         }
-        // Diagnostic: pas de sur-amplification artificielle avant Whisper (whisper.cpp normalise le spectre mel en interne)
+        // Pour la vérif wake word sur micro Dell (voix à distance), normalisation douce vers pic 0,55
+        // uniquement si le signal dépasse le bruit de fond pur (peak >= 0,012 ≈ maxAbs 400).
+        if (normalizeQuiet && peak >= 0.012f && peak < 0.45f)
+        {
+            float gain = Math.Min(6.0f, 0.55f / peak);
+            for (int i = 0; i < n; i++)
+            {
+                dst[i] = Math.Clamp(dst[i] * gain, -0.98f, 0.98f);
+            }
+        }
         return dst;
     }
 

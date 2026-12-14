@@ -200,9 +200,9 @@ internal static class Program
             modelsDir, ggmlType, QuantizationType.NoQuantization, language, logger: log).GetAwaiter().GetResult();
 
         string[] files = Directory.Exists(target)
-            ? Directory.GetFiles(target, "utt-*.wav", SearchOption.AllDirectories)
+            ? Directory.GetFiles(target, "*.wav", SearchOption.AllDirectories)
                 .OrderByDescending(f => f, StringComparer.OrdinalIgnoreCase)
-                .Take(10)
+                .Take(12)
                 .ToArray()
             : File.Exists(target) ? new[] { target } : Array.Empty<string>();
 
@@ -210,8 +210,12 @@ internal static class Program
         for (int i = 0; i < files.Length; i++)
         {
             byte[] pcm = StripWavHeaderIfPresent(File.ReadAllBytes(files[i]));
-            SttTranscriptionResult res = engine.TranscribePcm16Async(pcm, isFinal: true, CancellationToken.None).GetAwaiter().GetResult();
-            Console.WriteLine($"[{i + 1:D2}] {res.ElapsedMs,4} ms | dur={res.DurationSec,4:F1}s | {Path.GetFileName(files[i])} -> \"{res.Text}\"");
+            bool isWake = Path.GetFileName(files[i]).StartsWith("wake_", StringComparison.OrdinalIgnoreCase);
+            SttTranscriptionResult res = isWake
+                ? engine.TranscribeWakePcm16Async(pcm, CancellationToken.None).GetAwaiter().GetResult()
+                : engine.TranscribePcm16Async(pcm, isFinal: true, CancellationToken.None).GetAwaiter().GetResult();
+            string wakeTag = isWake ? (WakePhraseMatcher.MatchesPatate(res.Text) ? " [WAKE_OK]" : " [WAKE_REJ]") : "";
+            Console.WriteLine($"[{i + 1:D2}] {res.ElapsedMs,4} ms | dur={res.DurationSec,4:F1}s | {Path.GetFileName(files[i])} -> \"{res.Text}\"{wakeTag}");
         }
         AppendFileLog(logPath, $"Bench {files.Length} WAVs completed.");
     }
