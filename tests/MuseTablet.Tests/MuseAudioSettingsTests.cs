@@ -383,9 +383,9 @@ public sealed class MuseAudioSettingsTests
         {
             var store = new MuseRoutineStore(dir);
             IReadOnlyList<MuseRoutine> initial = store.List();
-            Assert.Single(initial);
-            Assert.Equal("briefing-matin", initial[0].Id);
-            Assert.Equal("08:30", initial[0].Time);
+            Assert.Equal(2, initial.Count);
+            Assert.Contains(initial, r => r.Id == "briefing-matin" && r.Time == "08:30" && r.ExpiresAt == "09:00");
+            Assert.Contains(initial, r => r.Id == "dessins-animes-vf" && r.Time == "17:00" && r.ExpiresAt == "20:00");
             Assert.True(File.Exists(store.FilePath));
 
             // Lundi 08:35 dans le noir -> bloqué par require_light=true
@@ -405,12 +405,13 @@ public sealed class MuseAudioSettingsTests
             DateTime saturday835 = new(2026, 12, 19, 8, 35, 0);
             Assert.Null(store.FindNextDue(saturday835, isAmbientDark: false));
 
-            // Outils routine.set (once) + routine.list + routine.delete
+            // Outils routine.set (once + expires_at) + routine.list + routine.delete
             var tools = new MuseDeviceTools(appsDirectory: Path.Combine(dir, "apps"), routineStore: store);
-            using JsonDocument setDoc = JsonDocument.Parse("""{"id":"pyjama","time":"20h00","days":"once","prompt":"Dis bonne nuit !","require_light":false}""");
+            using JsonDocument setDoc = JsonDocument.Parse("""{"id":"pyjama","time":"20h00","days":"once","expires_at":"21:00","prompt":"Dis bonne nuit !","require_light":false}""");
             var setRes = await tools.TryExecuteAsync("routine.set", setDoc.RootElement, CancellationToken.None);
             Assert.NotNull(setRes);
             Assert.Equal(true, setRes!["ok"]);
+            Assert.Equal("21:00", store.List().First(r => r.Id == "pyjama").ExpiresAt);
 
             DateTime monday2005 = new(2026, 12, 14, 20, 5, 0);
             MuseRoutine? onceDue = store.FindNextDue(monday2005, isAmbientDark: true);
@@ -426,13 +427,14 @@ public sealed class MuseAudioSettingsTests
             using JsonDocument delDoc = JsonDocument.Parse("""{"id":"pyjama"}""");
             var delRes = await tools.TryExecuteAsync("routine.delete", delDoc.RootElement, CancellationToken.None);
             Assert.Equal(true, delRes!["ok"]);
-            Assert.Single(store.List());
+            Assert.Equal(2, store.List().Count);
 
-            // link.register + guide.md exposent routine.set sous 4096 octets
+            // link.register + guide.md exposent routine.set + expires_at sous 4096 octets
             Assert.Contains("routine.set", MuseCredentialStore.DefaultGuideMarkdown);
             Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
             string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r1", "n1", "Patate"));
             Assert.Contains("\"routine.set\"", regJson);
+            Assert.Contains("\"expires_at\"", regJson);
             Assert.Contains("\"routine.list\"", regJson);
             Assert.Contains("\"routine.delete\"", regJson);
         }
@@ -440,6 +442,142 @@ public sealed class MuseAudioSettingsTests
         {
             DeleteTempDir(dir);
         }
+    }
+
+    [Fact]
+    public void Routines_PendingQueue_Expiration_Migration_AndAnimeVf()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            // 1. Ancien routines.json (uniquement briefing-matin sans expires_at) -> migration douce
+            string legacyJson = """
+            {
+              "routines": [
+                {
+                  "id": "briefing-matin",
+                  "label": "Briefing du matin",
+                  "time": "08:30",
+                  "days": ["mon", "tue", "wed", "thu", "fri"],
+                  "window_minutes": 45,
+                  "require_light": true,
+                  "enabled": true,
+                  "prompt": "Briefing !"
+                }
+              ]
+            }
+            """;
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, MuseRoutineStore.FileName), legacyJson, Encoding.UTF8);
+
+            var store = new MuseRoutineStore(dir);
+            IReadOnlyList<MuseRoutine> migrated = store.List();
+            Assert.Equal(2, migrated.Count);
+            MuseRoutine morning = migrated.First(r => r.Id == "briefing-matin");
+            MuseRoutine anime = migrated.First(r => r.Id == "dessins-animes-vf");
+            Assert.Equal("09:00", morning.ExpiresAt);
+            Assert.Contains("Netflix", anime.Prompt);
+            Assert.Contains("Crunchyroll", anime.Prompt);
+            Assert.Contains("VF", anime.Prompt);
+            Assert.Contains("Demon Slayer", anime.Prompt);
+
+            // 2. Passé 09:00 -> briefing-matin n'est plus déclenchable même si window_minutes=45
+            DateTime monday901 = new(2026, 12, 14, 9, 1, 0);
+            Assert.Null(store.FindNextDue(monday901, isAmbientDark: false));
+
+            // 3. Mise en attente à 08:35 (personne dans la pièce) -> valide jusqu'à 09:00, persiste au redémarrage
+            DateTime monday835 = new(2026, 12, 14, 8, 35, 0);
+            MusePendingRoutine? queued = store.SetPending(morning, monday835);
+            Assert.NotNull(queued);
+            Assert.Equal(new DateTime(2026, 12, 14, 9, 0, 0), queued!.ExpiresAtLocal);
+
+            var reloaded = new MuseRoutineStore(dir);
+            Assert.NotNull(reloaded.GetActivePending(new DateTime(2026, 12, 14, 8, 59, 0)));
+            // Consommation sur réveil avant 09:00 -> délivre puis efface
+            MusePendingRoutine? consumed = reloaded.ConsumePending(new DateTime(2026, 12, 14, 8, 50, 0));
+            Assert.NotNull(consumed);
+            Assert.Equal("briefing-matin", consumed!.RoutineId);
+            Assert.Null(reloaded.GetActivePending(new DateTime(2026, 12, 14, 8, 51, 0)));
+
+            // 4. Expiration automatique à 09:00
+            reloaded.SetPending(morning, monday835);
+            Assert.True(reloaded.ClearExpiredPending(new DateTime(2026, 12, 14, 9, 0, 0)));
+            Assert.Null(reloaded.GetActivePending(new DateTime(2026, 12, 14, 9, 0, 1)));
+
+            // 5. Suppression de dessins-animes-vf -> ne réapparaît pas au rechargement grâce à seeded_defaults
+            Assert.True(reloaded.Delete("dessins-animes-vf"));
+            var reloaded2 = new MuseRoutineStore(dir);
+            Assert.Single(reloaded2.List());
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+    }
+
+    [Fact]
+    public void WakeWord_AmbientPresence_StatsAndThreshold()
+    {
+        // Trame silencieuse vs voix
+        byte[] quiet = new byte[2560];
+        var (qRms, qMax) = MuseWakeWordListener.ComputePcm16Stats(quiet);
+        Assert.Equal(0.0, qRms);
+        Assert.Equal(0, qMax);
+
+        byte[] loud = new byte[2560];
+        for (int i = 0; i < 1280; i++)
+        {
+            short v = (short)(i % 2 == 0 ? 400 : -400);
+            loud[i * 2] = (byte)(v & 0xFF);
+            loud[i * 2 + 1] = (byte)((v >> 8) & 0xFF);
+        }
+        var (lRms, lMax) = MuseWakeWordListener.ComputePcm16Stats(loud);
+        Assert.InRange(lRms, 399.0, 401.0);
+        Assert.Equal(400, lMax);
+
+        // Plancher réel de la Dell (~33,6 RMS) -> seuil autour de 70,6 : calme ignoré, voix détectée
+        double thr = MuseWakeWordListener.ComputePresenceThreshold(33.65);
+        Assert.InRange(thr, 65.0, 80.0);
+        Assert.True(33.65 < thr);
+        Assert.True(lRms > thr);
+    }
+
+    [Fact]
+    public void CanvasRenderer_PendingOrangeAnnouncement_DrawsSurprisedOrangeFace()
+    {
+        using var renderer = new MuseCanvasRenderer
+        {
+            IsPaired = true,
+            IsOnline = true,
+            UseEveFace = true,
+            CallState = MuseCallState.Idle,
+            HasPendingAnnouncement = true,
+            StatusText = "J'ai quelque chose à te dire !",
+        };
+
+        using var surface = SKSurface.Create(new SKImageInfo(640, 400));
+        Assert.NotNull(surface);
+        // Deux frames pour stabiliser la transition d'expression vers Shocked
+        renderer.Draw(surface.Canvas, 640, 400, 1.0, 0.033);
+        renderer.Draw(surface.Canvas, 640, 400, 1.5, 0.5);
+
+        Assert.Equal(TabletApp.UI.RobotExpression.Shocked, renderer.CurrentExpression);
+
+        using var snap = surface.Snapshot();
+        using var bmp = SKBitmap.FromImage(snap);
+        int orangePixels = 0;
+        int cyanPixels = 0;
+        for (int y = 60; y < 340; y += 2)
+        {
+            for (int x = 80; x < 560; x += 2)
+            {
+                SKColor c = bmp.GetPixel(x, y);
+                if (c.Red > 180 && c.Green > 90 && c.Green < 200 && c.Blue < 70) orangePixels++;
+                if (c.Blue > 180 && c.Green > 170 && c.Red < 160) cyanPixels++;
+            }
+        }
+        Assert.True(orangePixels > 100, $"Expected vivid orange face pixels, got {orangePixels}");
+        Assert.Equal(0, cyanPixels);
     }
 
     private static string NewTempDir() =>

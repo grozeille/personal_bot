@@ -51,10 +51,25 @@ internal sealed class MuseCanvasRenderer : IDisposable
     private readonly SKPaint _chipBgPaint = new() { Color = new SKColor(22, 32, 52, 175), IsAntialias = true };
     private readonly SKPaint _captionBgPaint = new() { Color = new SKColor(10, 14, 24, 205), IsAntialias = true };
     private readonly SKPaint _imgPaint = new() { IsAntialias = true };
+    private readonly SKPaint _orangeStatusPaint = new() { Color = new SKColor(255, 176, 82), IsAntialias = true };
+    private readonly SKColorFilter _orangeFaceFilter = SKColorFilter.CreateColorMatrix(new float[]
+    {
+        0.10f, 0.00f, 1.05f, 0f, 0f,
+        0.00f, 0.65f, 0.02f, 0f, 0f,
+        0.10f, 0.02f, 0.00f, 0f, 0f,
+        0f,    0f,    0f,    1f, 0f,
+    });
+    private readonly SKPaint _orangeFacePaint = new();
+
+    public MuseCanvasRenderer()
+    {
+        _orangeFacePaint.ColorFilter = _orangeFaceFilter;
+    }
 
     public bool IsPaired { get; set; }
     public bool IsOnline { get; set; }
     public bool UseEveFace { get; set; } = true;
+    public bool HasPendingAnnouncement { get; set; }
     public string MuseName { get; set; } = "Patate";
     public string StatusText { get; set; } = "Connexion à Muse…";
     public string StateDirectory { get; set; } = "";
@@ -336,10 +351,11 @@ internal sealed class MuseCanvasRenderer : IDisposable
         {
             DrawCaptions(canvas, width, height, _captionText);
         }
-        else if (CallState != MuseCallState.Idle || !IsOnline)
+        else if (CallState != MuseCallState.Idle || !IsOnline || HasPendingAnnouncement)
         {
-            // Barre de statut discrète uniquement quand actif ou en cours de connexion
-            canvas.DrawText(StatusText, width * 0.5f, height - 26f, SKTextAlign.Center, _statusFont, _mutedPaint);
+            // Barre de statut discrète quand actif, en connexion ou avec une annonce orange en attente
+            SKPaint statusPaint = HasPendingAnnouncement && CallState == MuseCallState.Idle ? _orangeStatusPaint : _mutedPaint;
+            canvas.DrawText(StatusText, width * 0.5f, height - 26f, SKTextAlign.Center, _statusFont, statusPaint);
         }
 
         DrawTopChrome(canvas, width);
@@ -348,7 +364,8 @@ internal sealed class MuseCanvasRenderer : IDisposable
     private void DrawEveFace(SKCanvas canvas, int width, int height, TimeSpan now, double timeSec, double dtSec)
     {
         bool active = CallState is MuseCallState.Listening or MuseCallState.Working or MuseCallState.Speaking or MuseCallState.Connecting;
-        if (active)
+        bool pendingOrange = HasPendingAnnouncement && CallState == MuseCallState.Idle && !_faceDown && !_ambientDark;
+        if (active || pendingOrange)
         {
             _sleep.WakeUp(now);
             _idle.NotifyActivity(now);
@@ -357,13 +374,15 @@ internal sealed class MuseCanvasRenderer : IDisposable
         // Expression automatique selon l'état si Bob n'a pas posé d'expression explicite
         if (!_faceDown && now >= _emotionOverrideUntil)
         {
-            RobotExpression desired = CallState switch
-            {
-                MuseCallState.Working => RobotExpression.Thinking,
-                MuseCallState.Connecting => RobotExpression.Thinking,
-                MuseCallState.Error => RobotExpression.Shocked,
-                _ => RobotExpression.Neutral,
-            };
+            RobotExpression desired = pendingOrange
+                ? RobotExpression.Shocked
+                : CallState switch
+                {
+                    MuseCallState.Working => RobotExpression.Thinking,
+                    MuseCallState.Connecting => RobotExpression.Thinking,
+                    MuseCallState.Error => RobotExpression.Shocked,
+                    _ => RobotExpression.Neutral,
+                };
             if (desired != _lastAutomaticExpr || (_expression.Current != desired && _sleep.IsAwake && _expression.Current != RobotExpression.Tired))
             {
                 _lastAutomaticExpr = desired;
@@ -374,7 +393,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
             }
         }
 
-        bool busy = active || _faceDown || now < _emotionOverrideUntil;
+        bool busy = active || pendingOrange || _faceDown || now < _emotionOverrideUntil;
         if (!busy && _sleep.IsAwake)
         {
             if (_ambientDark && now >= _ambientWakeUntil)
@@ -470,12 +489,22 @@ internal sealed class MuseCanvasRenderer : IDisposable
 
         // enableGlow: false évite le SKMaskFilter.CreateBlur(26f) logiciel sur chaque œil/bouche
         // (~120 % CPU sur Atom Z3745D) tout en gardant un visage EVE net et le halo vectoriel rapide.
+        if (pendingOrange)
+        {
+            canvas.SaveLayer(_orangeFacePaint);
+        }
+
         FacePainter.DrawFace(
             canvas, width, height,
             open, gazeX, gazeY, _sleep.Yawn, timeSec,
             _expression.Current, _expression.Previous, _expression.Progress,
             mouthOverride, _sleep.IsAwake,
             enableGlow: false, updateAvailable: false, glow: VoiceGlow.None, busyDots: false);
+
+        if (pendingOrange)
+        {
+            canvas.Restore();
+        }
 
         if (Math.Abs(shakeX) > 0.2f)
         {
@@ -486,6 +515,10 @@ internal sealed class MuseCanvasRenderer : IDisposable
         {
             DrawFastBorderGlow(canvas, width, height, glow, timeSec);
         }
+        else if (pendingOrange)
+        {
+            DrawFastBorderGlow(canvas, width, height, VoiceGlow.Listening, timeSec, new SKColor(255, 148, 24));
+        }
 
         if (_petPulse > 0.05)
         {
@@ -493,7 +526,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
         }
     }
 
-    private static void DrawFastBorderGlow(SKCanvas canvas, int width, int height, VoiceGlow glow, double timeSeconds)
+    private static void DrawFastBorderGlow(SKCanvas canvas, int width, int height, VoiceGlow glow, double timeSeconds, SKColor? customColor = null)
     {
         // Halo néon multi-passes sans flou gaussien plein écran (< 0,5 ms CPU sur Atom Z3745D).
         double breathe = glow == VoiceGlow.Thinking
@@ -501,9 +534,9 @@ internal sealed class MuseCanvasRenderer : IDisposable
             : 0.72 + 0.28 * Math.Sin(timeSeconds * Math.PI * 1.4);
 
         float baseStroke = Math.Max(4f, Math.Min(width, height) * 0.012f) * (float)(0.75 + 0.55 * breathe);
-        SKColor baseColor = glow == VoiceGlow.Thinking
+        SKColor baseColor = customColor ?? (glow == VoiceGlow.Thinking
             ? new SKColor(142, 220, 233)
-            : new SKColor(58, 225, 255);
+            : new SKColor(58, 225, 255));
 
         // 5 passes concentriques décroissantes en largeur et croissantes en opacité = dégradé doux sans blur
         ReadOnlySpan<(float WidthMul, byte Alpha)> passes = stackalloc (float, byte)[]
@@ -863,5 +896,8 @@ internal sealed class MuseCanvasRenderer : IDisposable
         _chipBgPaint.Dispose();
         _captionBgPaint.Dispose();
         _imgPaint.Dispose();
+        _orangeStatusPaint.Dispose();
+        _orangeFacePaint.Dispose();
+        _orangeFaceFilter.Dispose();
     }
 }

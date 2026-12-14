@@ -22,6 +22,19 @@ internal sealed class MuseRoutine
     [JsonPropertyName("window_minutes")]
     public int WindowMinutes { get; set; } = 20;
 
+    /// <summary>
+    /// Heure locale d'expiration au format HH:mm (ex. "09:00" pour le briefing matinal).
+    /// Passé cette heure, la routine n'est plus déclenchée et un message en attente expire.
+    /// </summary>
+    [JsonPropertyName("expires_at")]
+    public string? ExpiresAt { get; set; }
+
+    /// <summary>
+    /// Durée de validité en minutes si <see cref="ExpiresAt"/> n'est pas défini (défaut 120 min).
+    /// </summary>
+    [JsonPropertyName("expires_after_minutes")]
+    public int? ExpiresAfterMinutes { get; set; }
+
     [JsonPropertyName("require_light")]
     public bool RequireLight { get; set; } = true;
 
@@ -41,6 +54,8 @@ internal sealed class MuseRoutine
         Time = Time,
         Days = new List<string>(Days),
         WindowMinutes = WindowMinutes,
+        ExpiresAt = ExpiresAt,
+        ExpiresAfterMinutes = ExpiresAfterMinutes,
         RequireLight = RequireLight,
         Enabled = Enabled,
         Prompt = Prompt,
@@ -48,29 +63,75 @@ internal sealed class MuseRoutine
     };
 }
 
+internal sealed class MusePendingRoutine
+{
+    [JsonPropertyName("routine_id")]
+    public string RoutineId { get; set; } = "";
+
+    [JsonPropertyName("label")]
+    public string Label { get; set; } = "";
+
+    [JsonPropertyName("prompt")]
+    public string Prompt { get; set; } = "";
+
+    [JsonPropertyName("queued_at")]
+    public DateTime QueuedAtLocal { get; set; }
+
+    [JsonPropertyName("expires_at")]
+    public DateTime ExpiresAtLocal { get; set; }
+
+    public MusePendingRoutine Clone() => new()
+    {
+        RoutineId = RoutineId,
+        Label = Label,
+        Prompt = Prompt,
+        QueuedAtLocal = QueuedAtLocal,
+        ExpiresAtLocal = ExpiresAtLocal,
+    };
+
+    public MuseRoutine ToRoutine() => new()
+    {
+        Id = RoutineId,
+        Label = Label,
+        Prompt = Prompt,
+    };
+}
+
 internal sealed class MuseRoutineFile
 {
     [JsonPropertyName("routines")]
     public List<MuseRoutine> Routines { get; set; } = new();
+
+    [JsonPropertyName("seeded_defaults")]
+    public List<string> SeededDefaults { get; set; } = new();
+
+    [JsonPropertyName("pending")]
+    public MusePendingRoutine? Pending { get; set; }
 }
 
 /// <summary>
-/// Persistance locale atomique (`%LOCALAPPDATA%\MuseTablet\routines.json`) et évaluation
-/// horaire des routines proactives de Patate (ex. briefing matinal 08:30 lun-ven).
+/// Persistance locale atomique (`%LOCALAPPDATA%\MuseTablet\routines.json`), évaluation
+/// horaire, expiration et file d'attente ("j'ai quelque chose à dire") des routines proactives.
 /// Zéro couplage TabletApp.
 /// </summary>
 internal sealed class MuseRoutineStore
 {
     public const string FileName = "routines.json";
+    public const string MorningBriefingId = "briefing-matin";
+    public const string AnimeVfRoutineId = "dessins-animes-vf";
+    public const int DefaultExpiresAfterMinutes = 120;
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
     private static readonly string[] Weekdays = { "mon", "tue", "wed", "thu", "fri" };
     private static readonly string[] Weekend = { "sat", "sun" };
     private static readonly string[] Daily = { "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
+    private static readonly string[] AnimeDays = { "wed", "sat", "sun" };
 
     private readonly object _lock = new();
     private readonly string _filePath;
     private List<MuseRoutine> _routines = new();
+    private List<string> _seededDefaults = new();
+    private MusePendingRoutine? _pending;
     private bool _loaded;
 
     public string FilePath => _filePath;
@@ -100,7 +161,9 @@ internal sealed class MuseRoutineStore
         string? label = null,
         bool? enabled = null,
         bool? requireLight = null,
-        int? windowMinutes = null)
+        int? windowMinutes = null,
+        string? expiresAt = null,
+        int? expiresAfterMinutes = null)
     {
         string cleanId = SanitizeId(id);
         if (string.IsNullOrEmpty(cleanId)) throw new ArgumentException("Identifiant de routine invalide.", nameof(id));
@@ -111,6 +174,19 @@ internal sealed class MuseRoutineStore
         if (string.IsNullOrWhiteSpace(prompt))
         {
             throw new ArgumentException("Le prompt de la routine ne peut pas être vide.", nameof(prompt));
+        }
+
+        string? normExpiresAt = null;
+        if (expiresAt is not null)
+        {
+            if (string.IsNullOrWhiteSpace(expiresAt))
+            {
+                normExpiresAt = "";
+            }
+            else if (!TryNormalizeTime(expiresAt, out normExpiresAt, out _))
+            {
+                throw new ArgumentException($"Heure d'expiration invalide '{expiresAt}' (format attendu HH:mm, ex. 09:00).", nameof(expiresAt));
+            }
         }
 
         List<string> normDays = NormalizeDays(days);
@@ -138,6 +214,8 @@ internal sealed class MuseRoutineStore
             if (enabled.HasValue) existing.Enabled = enabled.Value;
             if (requireLight.HasValue) existing.RequireLight = requireLight.Value;
             if (windowMinutes.HasValue) existing.WindowMinutes = Math.Clamp(windowMinutes.Value, 1, 180);
+            if (normExpiresAt is not null) existing.ExpiresAt = normExpiresAt.Length == 0 ? null : normExpiresAt;
+            if (expiresAfterMinutes.HasValue) existing.ExpiresAfterMinutes = Math.Clamp(expiresAfterMinutes.Value, 5, 1440);
 
             SaveLocked();
             return existing.Clone();
@@ -152,6 +230,10 @@ internal sealed class MuseRoutineStore
         {
             EnsureLoadedLocked();
             int removed = _routines.RemoveAll(r => string.Equals(r.Id, cleanId, StringComparison.OrdinalIgnoreCase));
+            if (_pending is not null && string.Equals(_pending.RoutineId, cleanId, StringComparison.OrdinalIgnoreCase))
+            {
+                _pending = null;
+            }
             if (removed > 0)
             {
                 SaveLocked();
@@ -162,8 +244,35 @@ internal sealed class MuseRoutineStore
     }
 
     /// <summary>
+    /// Calcule la date/heure locale d'expiration d'une routine déclenchée à <paramref name="triggerLocal"/>.
+    /// Si <see cref="MuseRoutine.ExpiresAt"/> est renseigné (ex. "09:00"), la routine expire à cette heure
+    /// le jour même (ou le lendemain si l'heure d'expiration est inférieure à l'heure programmée, ex. 23:30 → 01:00).
+    /// </summary>
+    public static DateTime ComputeExpiration(MuseRoutine routine, DateTime triggerLocal)
+    {
+        if (TryNormalizeTime(routine.ExpiresAt, out _, out TimeSpan expTime))
+        {
+            DateTime candidate = triggerLocal.Date + expTime;
+            if (TryNormalizeTime(routine.Time, out _, out TimeSpan schedTime) && expTime <= schedTime)
+            {
+                // Passage minuit (ex. 23:30 → 01:00)
+                if (triggerLocal.TimeOfDay >= schedTime)
+                {
+                    candidate = candidate.AddDays(1);
+                }
+            }
+            return candidate;
+        }
+
+        int mins = routine.ExpiresAfterMinutes.HasValue
+            ? Math.Clamp(routine.ExpiresAfterMinutes.Value, 5, 1440)
+            : Math.Max(DefaultExpiresAfterMinutes, Math.Clamp(routine.WindowMinutes, 1, 180));
+        return triggerLocal + TimeSpan.FromMinutes(mins);
+    }
+
+    /// <summary>
     /// Retourne la première routine due à l'instant local `localNow` (dans sa fenêtre de rattrapage,
-    /// non encore déclenchée aujourd'hui, et compatible avec l'état de luminosité ambiante).
+    /// non expirée, non encore déclenchée aujourd'hui, et compatible avec la luminosité ambiante).
     /// </summary>
     public MuseRoutine? FindNextDue(DateTime localNow, bool isAmbientDark)
     {
@@ -185,6 +294,9 @@ internal sealed class MuseRoutineStore
                     || r.Days.Contains("once", StringComparer.OrdinalIgnoreCase)
                     || r.Days.Contains(dayCode, StringComparer.OrdinalIgnoreCase);
                 if (!dayMatches) continue;
+
+                DateTime expiresAt = ComputeExpiration(r, localNow);
+                if (localNow >= expiresAt) continue;
 
                 TimeSpan window = TimeSpan.FromMinutes(Math.Clamp(r.WindowMinutes, 1, 180));
                 if (nowTime >= schedTime && nowTime <= schedTime + window)
@@ -213,11 +325,92 @@ internal sealed class MuseRoutineStore
         }
     }
 
+    /// <summary>
+    /// Met en attente une routine (quand personne n'est détecté dans la pièce) jusqu'à son heure d'expiration.
+    /// Retourne null si la routine est déjà expirée à <paramref name="localNow"/>.
+    /// </summary>
+    public MusePendingRoutine? SetPending(MuseRoutine routine, DateTime localNow)
+    {
+        DateTime expiresAt = ComputeExpiration(routine, localNow);
+        if (localNow >= expiresAt)
+        {
+            return null;
+        }
+
+        lock (_lock)
+        {
+            EnsureLoadedLocked();
+            _pending = new MusePendingRoutine
+            {
+                RoutineId = routine.Id,
+                Label = string.IsNullOrWhiteSpace(routine.Label) ? routine.Id : routine.Label,
+                Prompt = routine.Prompt,
+                QueuedAtLocal = localNow,
+                ExpiresAtLocal = expiresAt,
+            };
+            SaveLocked();
+            return _pending.Clone();
+        }
+    }
+
+    /// <summary>
+    /// Retourne le message en attente s'il est encore valide à <paramref name="localNow"/>.
+    /// S'il est expiré, le nettoie automatiquement et retourne null.
+    /// </summary>
+    public MusePendingRoutine? GetActivePending(DateTime localNow)
+    {
+        lock (_lock)
+        {
+            EnsureLoadedLocked();
+            if (_pending is null) return null;
+            if (localNow >= _pending.ExpiresAtLocal)
+            {
+                _pending = null;
+                SaveLocked();
+                return null;
+            }
+            return _pending.Clone();
+        }
+    }
+
+    /// <summary>
+    /// Consomme et supprime atomiquement le message en attente s'il est encore valide.
+    /// Retourne null s'il n'y a rien en attente ou s'il vient d'expirer.
+    /// </summary>
+    public MusePendingRoutine? ConsumePending(DateTime localNow)
+    {
+        lock (_lock)
+        {
+            EnsureLoadedLocked();
+            if (_pending is null) return null;
+            MusePendingRoutine current = _pending;
+            _pending = null;
+            SaveLocked();
+            return localNow < current.ExpiresAtLocal ? current.Clone() : null;
+        }
+    }
+
+    /// <summary>
+    /// Nettoie un éventuel message en attente expiré. Retourne true si un message vient d'expirer.
+    /// </summary>
+    public bool ClearExpiredPending(DateTime localNow)
+    {
+        lock (_lock)
+        {
+            EnsureLoadedLocked();
+            if (_pending is null || localNow < _pending.ExpiresAtLocal) return false;
+            _pending = null;
+            SaveLocked();
+            return true;
+        }
+    }
+
     private void EnsureLoadedLocked()
     {
         if (_loaded) return;
         _loaded = true;
 
+        bool loadedFromDisk = false;
         try
         {
             if (File.Exists(_filePath))
@@ -226,7 +419,9 @@ internal sealed class MuseRoutineStore
                 if (file?.Routines is not null)
                 {
                     _routines = file.Routines;
-                    return;
+                    _seededDefaults = file.SeededDefaults ?? new List<string>();
+                    _pending = file.Pending;
+                    loadedFromDisk = true;
                 }
             }
         }
@@ -234,8 +429,48 @@ internal sealed class MuseRoutineStore
         {
         }
 
-        _routines = new List<MuseRoutine> { CreateDefaultMorningBriefing() };
-        SaveLocked();
+        bool dirty = !loadedFromDisk;
+        if (!loadedFromDisk)
+        {
+            _routines = new List<MuseRoutine>
+            {
+                CreateDefaultMorningBriefing(),
+                CreateDefaultAnimeVfRoutine(),
+            };
+            _seededDefaults = new List<string> { MorningBriefingId, AnimeVfRoutineId };
+            _pending = null;
+        }
+        else
+        {
+            // Migration douce : renseigne expires_at=09:00 sur briefing-matin s'il n'en a pas encore
+            MuseRoutine? morning = _routines.FirstOrDefault(r => string.Equals(r.Id, MorningBriefingId, StringComparison.OrdinalIgnoreCase));
+            if (morning is not null && string.IsNullOrWhiteSpace(morning.ExpiresAt) && !morning.ExpiresAfterMinutes.HasValue)
+            {
+                morning.ExpiresAt = "09:00";
+                dirty = true;
+            }
+            if (!_seededDefaults.Contains(MorningBriefingId, StringComparer.OrdinalIgnoreCase))
+            {
+                _seededDefaults.Add(MorningBriefingId);
+                dirty = true;
+            }
+
+            // Migration unique : ajoute la routine dessins animés VF sans la recréer si l'utilisateur l'a supprimée
+            if (!_seededDefaults.Contains(AnimeVfRoutineId, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!_routines.Any(r => string.Equals(r.Id, AnimeVfRoutineId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    _routines.Add(CreateDefaultAnimeVfRoutine());
+                }
+                _seededDefaults.Add(AnimeVfRoutineId);
+                dirty = true;
+            }
+        }
+
+        if (dirty)
+        {
+            SaveLocked();
+        }
     }
 
     private void SaveLocked()
@@ -245,7 +480,13 @@ internal sealed class MuseRoutineStore
             string? dir = Path.GetDirectoryName(_filePath);
             if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
             string tmp = _filePath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(new MuseRoutineFile { Routines = _routines }, JsonOpts), new UTF8Encoding(false));
+            var payload = new MuseRoutineFile
+            {
+                Routines = _routines,
+                SeededDefaults = _seededDefaults,
+                Pending = _pending,
+            };
+            File.WriteAllText(tmp, JsonSerializer.Serialize(payload, JsonOpts), new UTF8Encoding(false));
             File.Move(tmp, _filePath, overwrite: true);
         }
         catch
@@ -255,14 +496,28 @@ internal sealed class MuseRoutineStore
 
     public static MuseRoutine CreateDefaultMorningBriefing() => new()
     {
-        Id = "briefing-matin",
+        Id = MorningBriefingId,
         Label = "Briefing du matin",
         Time = "08:30",
         Days = new List<string>(Weekdays),
         WindowMinutes = 20,
+        ExpiresAt = "09:00",
         RequireLight = true,
         Enabled = true,
         Prompt = "Appelle device.weather pour aujourd'hui et vérifie s'il y a un événement ou mail d'école ou service de garde aujourd'hui. Fais un bonjour joyeux en 2 phrases courtes avec la météo/habillage et l'info école s'il y en a une.",
+    };
+
+    public static MuseRoutine CreateDefaultAnimeVfRoutine() => new()
+    {
+        Id = AnimeVfRoutineId,
+        Label = "Dessins animés VF",
+        Time = "17:00",
+        Days = new List<string>(AnimeDays),
+        WindowMinutes = 30,
+        ExpiresAt = "20:00",
+        RequireLight = true,
+        Enabled = true,
+        Prompt = "Cherche sur le web s'il y a de nouveaux dessins animés, animés ou nouveaux épisodes disponibles EN FRANÇAIS (audio VF obligatoire, JAMAIS uniquement en anglais ni en VOSTFR) sur Netflix ou Crunchyroll, adaptés pour une enfant de 7 ans (elle regarde aussi Demon Slayer malgré l'action). Vérifie d'abord ta mémoire/tes notes sur ses préférences de dessins animés et exclus tout titre qu'elle a dit ne pas aimer ou déjà vu. Annonce-lui en 2 phrases joyeuses 1 ou 2 pépites en VF et demande si ça lui plaît ; dès qu'elle dit qu'elle aime ou n'aime pas un titre, note-le durablement dans ta mémoire pour les prochaines fois.",
     };
 
     internal static string SanitizeId(string? raw)

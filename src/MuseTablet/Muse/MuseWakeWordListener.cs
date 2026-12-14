@@ -48,6 +48,14 @@ internal sealed class MuseWakeWordListener : IDisposable
     private double _healthInferMsSum;
     private int _healthInferCount;
     private bool _healthLoggedSinceOpen;
+    private double _ambientFloorRms;
+    private bool _ambientFloorInitialized;
+    private readonly object _probeLock = new();
+    private bool _probeActive;
+    private int _probeHits;
+    private double _probeThreshold;
+    private double _probePeakRms;
+    private TaskCompletionSource<bool>? _probeTcs;
     private Action<byte[]>? _recordingCallback;
     private volatile int _mode = ModeMuted;
     private int _retryLoopActive;
@@ -328,6 +336,7 @@ internal sealed class MuseWakeWordListener : IDisposable
                 {
                     AccumulateRawHealth(chunk);
                 }
+                UpdateAmbientPresence(chunk);
                 ApplySoftGainInPlace(chunk, WakeInputGain);
                 AppendDebugRing(chunk);
                 long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -392,6 +401,131 @@ internal sealed class MuseWakeWordListener : IDisposable
             _healthSumSq += (double)s * s;
         }
         _healthSamples += samples;
+    }
+
+    internal static (double Rms, int MaxAbs) ComputePcm16Stats(byte[] pcm16)
+    {
+        int samples = pcm16.Length / 2;
+        if (samples <= 0) return (0.0, 0);
+        double sumSq = 0.0;
+        int maxAbs = 0;
+        for (int i = 0; i < samples; i++)
+        {
+            short s = (short)(pcm16[i * 2] | (pcm16[i * 2 + 1] << 8));
+            int abs = s == short.MinValue ? 32768 : Math.Abs((int)s);
+            if (abs > maxAbs) maxAbs = abs;
+            sumSq += (double)s * s;
+        }
+        return (Math.Sqrt(sumSq / samples), maxAbs);
+    }
+
+    internal static double ComputePresenceThreshold(double noiseFloorRms)
+    {
+        double floor = Math.Clamp(noiseFloorRms, 12.0, 250.0);
+        return Math.Max(65.0, Math.Max(floor * 2.1, floor + 32.0));
+    }
+
+    private void UpdateAmbientPresence(byte[] rawChunk)
+    {
+        var (rms, _) = ComputePcm16Stats(rawChunk);
+        if (rms < 4.0) return; // ignore trame muette/figée
+
+        double floor;
+        if (!_ambientFloorInitialized)
+        {
+            _ambientFloorInitialized = true;
+            _ambientFloorRms = Math.Clamp(rms, 12.0, 120.0);
+            floor = _ambientFloorRms;
+        }
+        else
+        {
+            floor = _ambientFloorRms;
+            // Adaptation lente du plancher ambiant (descente un peu plus rapide que la montée)
+            if (rms < floor)
+            {
+                _ambientFloorRms = Math.Clamp(floor * 0.96 + rms * 0.04, 12.0, 250.0);
+            }
+            else if (rms < floor * 1.6)
+            {
+                _ambientFloorRms = Math.Clamp(floor * 0.992 + rms * 0.008, 12.0, 250.0);
+            }
+            floor = _ambientFloorRms;
+        }
+
+        TaskCompletionSource<bool>? toComplete = null;
+        lock (_probeLock)
+        {
+            if (!_probeActive) return;
+            if (rms > _probePeakRms) _probePeakRms = rms;
+            double threshold = _probeThreshold > 0 ? _probeThreshold : ComputePresenceThreshold(floor);
+            if (rms >= threshold)
+            {
+                _probeHits++;
+                if (_probeHits >= 3) // ~240 ms de son au-dessus du bruit ambiant
+                {
+                    _probeActive = false;
+                    toComplete = _probeTcs;
+                    _probeTcs = null;
+                }
+            }
+        }
+        toComplete?.TrySetResult(true);
+    }
+
+    /// <summary>
+    /// Observe discrètement le micro continu pendant <paramref name="duration"/> (sans couper le wake word)
+    /// pour savoir si quelqu'un est présent dans la pièce avant de déclencher une routine proactive.
+    /// Retourne dès que ~240 ms de bruit au-dessus du plancher ambiant sont captés, ou false après timeout.
+    /// </summary>
+    public async Task<(bool Detected, double PeakRms, double ThresholdRms, double FloorRms)> ObserveAmbientPresenceAsync(
+        TimeSpan duration,
+        CancellationToken ct = default)
+    {
+        if (_disposed || !IsListening || !HasLiveSignal)
+        {
+            return (false, 0.0, 0.0, _ambientFloorRms);
+        }
+
+        double floor = _ambientFloorInitialized ? _ambientFloorRms : 35.0;
+        double threshold = ComputePresenceThreshold(floor);
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        lock (_probeLock)
+        {
+            _probeActive = true;
+            _probeHits = 0;
+            _probePeakRms = 0.0;
+            _probeThreshold = threshold;
+            _probeTcs = tcs;
+        }
+
+        try
+        {
+            Task delayTask = Task.Delay(duration, ct);
+            Task finished = await Task.WhenAny(tcs.Task, delayTask).ConfigureAwait(false);
+            bool detected = finished == tcs.Task && tcs.Task.IsCompletedSuccessfully && tcs.Task.Result;
+            double peak;
+            lock (_probeLock)
+            {
+                peak = _probePeakRms;
+            }
+            return (detected, peak, threshold, floor);
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, 0.0, threshold, floor);
+        }
+        finally
+        {
+            lock (_probeLock)
+            {
+                if (ReferenceEquals(_probeTcs, tcs))
+                {
+                    _probeActive = false;
+                    _probeTcs = null;
+                }
+            }
+        }
     }
 
     internal void AppendDebugRing(byte[] chunk)

@@ -289,14 +289,17 @@ internal sealed class MuseLiveLink : IAsyncDisposable
     /// Déclenche une routine proactive locale (`routines.json`) en demandant à Muse
     /// de parler spontanément à voix haute dans le fil `muse-tablet` (`output_modality = "voice"`).
     /// </summary>
-    public async Task SendRoutinePromptAsync(MuseRoutine routine, CancellationToken ct = default)
+    public async Task SendRoutinePromptAsync(MuseRoutine routine, bool fromPending = false, CancellationToken ct = default)
     {
         MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
         string contextNote = BuildVoiceContextNote();
+        string deliveryHint = fromPending
+            ? "Tu avais ce message en attente (visage orange) et on vient de te réveiller pour l'écouter : dis-le directement avec enthousiasme sans demander « comment puis-je t'aider » ni mentionner cette consigne technique"
+            : "Parle spontanément et chaleureusement en 1-2 phrases courtes sans mentionner que c'est une consigne technique";
         string routineMsg =
             $"{contextNote}\n" +
-            $"[Routine proactive déclenchée automatiquement à {DateTime.Now:HH:mm} ({routine.Label}, id={routine.Id}). " +
-            $"Parle spontanément et chaleureusement en 1-2 phrases courtes sans mentionner que c'est une consigne technique : {routine.Prompt}]";
+            $"[Routine proactive déclenchée à {DateTime.Now:HH:mm} ({routine.Label}, id={routine.Id}). " +
+            $"{deliveryHint} : {routine.Prompt}]";
 
         var payload = new Dictionary<string, object?>
         {
@@ -1531,6 +1534,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                             ["enabled"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Enable or pause the routine (default true)." },
                             ["require_light"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Wait until the room is lit via LightSensor before speaking (default true)." },
                             ["window_minutes"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Catch-up window in minutes if asleep/dark/busy at exact time (default 20)." },
+                            ["expires_at"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Local expiration time HH:mm (e.g. '09:00' for morning briefing). Past this time the routine and any queued announcement expire." },
+                            ["expires_after_minutes"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Alternative expiration duration in minutes when expires_at is not set (default 120)." },
                         },
                         ["timeout_ms"] = 5000,
                     },

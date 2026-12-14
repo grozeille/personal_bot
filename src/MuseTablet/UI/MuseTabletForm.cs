@@ -222,8 +222,9 @@ internal sealed class MuseTabletForm : Form
                     _ = Task.Run(() => RecoverDeadMicInBackground(wl, "0 trame WinMM depuis > 6s"));
                 }
 
-                // Planificateur de routines proactives (vérifié toutes les 30 s, au calme uniquement)
-                if ((DateTime.UtcNow - _lastRoutineCheckUtc).TotalSeconds >= 30.0)
+                // Planificateur de routines proactives + expiration des messages orange en attente
+                double routinePollSec = _renderer.HasPendingAnnouncement ? 10.0 : 30.0;
+                if ((DateTime.UtcNow - _lastRoutineCheckUtc).TotalSeconds >= routinePollSec)
                 {
                     _lastRoutineCheckUtc = DateTime.UtcNow;
                     TryTriggerDueRoutine();
@@ -342,6 +343,10 @@ internal sealed class MuseTabletForm : Form
                     return;
                 }
                 AppendLog($"WakeWord detected: model={engine.ModelName} score={score:F3}");
+                if (TryDeliverPendingRoutine(playChime: true))
+                {
+                    return;
+                }
                 _speaker.WritePcm24k(MuseWakeWordListener.BuildWakeChimePcm24k());
                 _renderer.WakeUp(_clock.Elapsed);
                 _ = RecordAndSendVoiceNoteAsync(delayBeforeMicMs: 180);
@@ -1019,39 +1024,163 @@ internal sealed class MuseTabletForm : Form
         ReinitAudioAndReconnect();
     }
 
-    private void TryTriggerDueRoutine()
+    private bool IsCalmForRoutine() =>
+        !_recording && !_speaking && !_agentBusy && !_faceDown
+        && !_webAppOverlay.IsOpen && !_renderer.SettingsOpen
+        && _renderer.UnoTable is null
+        && !_renderer.HasOverlayImage;
+
+    private void SyncPendingAnnouncementState(MuseLiveLink link, DateTime localNow)
     {
-        if (_recording || _speaking || _agentBusy || _faceDown
-            || _webAppOverlay.IsOpen || _renderer.SettingsOpen
-            || _renderer.UnoTable is not null
-            || _renderer.HasOverlayImage)
+        bool hadPendingUi = _renderer.HasPendingAnnouncement;
+        MusePendingRoutine? active = link.DeviceTools.Routines.GetActivePending(localNow);
+        if (active is null)
         {
+            if (hadPendingUi)
+            {
+                _renderer.HasPendingAnnouncement = false;
+                if (_renderer.CallState == MuseCallState.Idle)
+                {
+                    _renderer.StatusText = _wakeListener is not null
+                        ? "En ligne — dis « Hey Patate » ou appuie"
+                        : "En ligne — appuie pour parler";
+                }
+                AppendLog("Pending routine expired -> returning to normal blue face");
+                _canvas.Invalidate();
+            }
             return;
         }
+
+        if (!hadPendingUi)
+        {
+            _renderer.HasPendingAnnouncement = true;
+            if (_renderer.CallState == MuseCallState.Idle)
+            {
+                _renderer.StatusText = $"J'ai quelque chose à te dire ! ({active.Label})";
+            }
+            _canvas.Invalidate();
+        }
+    }
+
+    private bool TryDeliverPendingRoutine(bool playChime)
+    {
+        MuseLiveLink? link = _liveLink;
+        if (link is null || !link.IsConnected || !link.IsRegistered)
+        {
+            return false;
+        }
+
+        MusePendingRoutine? pending = link.DeviceTools.Routines.ConsumePending(DateTime.Now);
+        if (_renderer.HasPendingAnnouncement)
+        {
+            _renderer.HasPendingAnnouncement = false;
+            _canvas.Invalidate();
+        }
+        if (pending is null)
+        {
+            return false;
+        }
+
+        if (Interlocked.CompareExchange(ref _routineInProgress, 1, 0) != 0)
+        {
+            // Rare : une routine est déjà en transit, on ne lance pas d'écoute concurrente
+            return true;
+        }
+
+        AppendLog($"Pending routine delivered on user trigger: id={pending.RoutineId} label='{pending.Label}'");
+        if (playChime)
+        {
+            _speaker.WritePcm24k(MuseWakeWordListener.BuildWakeChimePcm24k());
+        }
+        _wakeListener?.Pause();
+        _agentBusy = true;
+        _lastAgentActivityUtc = DateTime.UtcNow;
+        _renderer.WakeUp(_clock.Elapsed);
+        _renderer.CallState = MuseCallState.Working;
+        _renderer.StatusText = $"{pending.Label}…";
+        _canvas.Invalidate();
+
+        MuseRoutine routine = pending.ToRoutine();
+        _ = Task.Run(() => SendRoutineNowAsync(link, routine, fromPending: true));
+        return true;
+    }
+
+    private void TryTriggerDueRoutine()
+    {
         MuseLiveLink? link = _liveLink;
         if (link is null || !link.IsConnected || !link.IsRegistered) return;
-        if (Volatile.Read(ref _routineInProgress) != 0) return;
 
         DateTime localNow = DateTime.Now;
+        SyncPendingAnnouncementState(link, localNow);
+
+        // Si un message orange est déjà en attente ou si Patate est occupé, on attend
+        if (_renderer.HasPendingAnnouncement || !IsCalmForRoutine()) return;
+        if (Volatile.Read(ref _routineInProgress) != 0) return;
+
         MuseRoutine? due = link.DeviceTools.Routines.FindNextDue(localNow, _sensors.IsAmbientDark);
         if (due is null) return;
         if (Interlocked.CompareExchange(ref _routineInProgress, 1, 0) != 0) return;
 
-        link.DeviceTools.Routines.MarkFired(due.Id, localNow);
-        AppendLog($"Routine triggered: id={due.Id} time={due.Time} label='{due.Label}'");
-        Ui(() =>
-        {
-            _lastAgentActivityUtc = DateTime.UtcNow;
-            _renderer.WakeUp(_clock.Elapsed);
-            _renderer.CallState = MuseCallState.Working;
-            _renderer.StatusText = $"{due.Label}…";
-        });
-
+        MuseWakeWordListener? listener = _wakeListener;
         _ = Task.Run(async () =>
         {
+            bool handedOffToSend = false;
             try
             {
-                await link.SendRoutinePromptAsync(due, _appCts.Token).ConfigureAwait(false);
+                // Vérifie s'il y a du bruit ambiant pendant ~5 s avant de parler (présence dans la pièce)
+                (bool present, double peakRms, double thresholdRms, double floorRms) = listener is not null
+                    ? await listener.ObserveAmbientPresenceAsync(TimeSpan.FromSeconds(5), _appCts.Token).ConfigureAwait(false)
+                    : (false, 0.0, 0.0, 0.0);
+
+                // Si une conversation/app a démarré entre-temps, on abandonne sans consommer la routine
+                bool stillCalm = false;
+                var calmCheck = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Ui(() => calmCheck.TrySetResult(IsCalmForRoutine() && !_renderer.HasPendingAnnouncement));
+                stillCalm = await calmCheck.Task.ConfigureAwait(false);
+                if (!stillCalm) return;
+
+                DateTime nowAfterProbe = DateTime.Now;
+                if (nowAfterProbe >= MuseRoutineStore.ComputeExpiration(due, nowAfterProbe))
+                {
+                    AppendLog($"Routine expired during presence probe: id={due.Id}");
+                    return;
+                }
+
+                link.DeviceTools.Routines.MarkFired(due.Id, nowAfterProbe);
+
+                if (!present)
+                {
+                    MusePendingRoutine? queued = link.DeviceTools.Routines.SetPending(due, nowAfterProbe);
+                    if (queued is not null)
+                    {
+                        AppendLog($"Routine queued as pending (room quiet 5s, peak={peakRms:F1} < thr={thresholdRms:F1}, floor={floorRms:F1}): id={due.Id} expires={queued.ExpiresAtLocal:HH:mm}");
+                        Ui(() =>
+                        {
+                            _renderer.HasPendingAnnouncement = true;
+                            _renderer.WakeUp(_clock.Elapsed);
+                            _renderer.StatusText = $"J'ai quelque chose à te dire ! ({due.Label})";
+                            _canvas.Invalidate();
+                        });
+                    }
+                    return;
+                }
+
+                AppendLog($"Routine triggered immediately (presence peak={peakRms:F1} >= thr={thresholdRms:F1}, floor={floorRms:F1}): id={due.Id} time={due.Time} label='{due.Label}'");
+                Ui(() =>
+                {
+                    _agentBusy = true;
+                    _lastAgentActivityUtc = DateTime.UtcNow;
+                    _renderer.WakeUp(_clock.Elapsed);
+                    _renderer.CallState = MuseCallState.Working;
+                    _renderer.StatusText = $"{due.Label}…";
+                    _canvas.Invalidate();
+                });
+
+                handedOffToSend = true;
+                await SendRoutineNowAsync(link, due, fromPending: false).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception ex)
             {
@@ -1067,9 +1196,38 @@ internal sealed class MuseTabletForm : Form
             }
             finally
             {
-                Interlocked.Exchange(ref _routineInProgress, 0);
+                if (!handedOffToSend)
+                {
+                    Interlocked.Exchange(ref _routineInProgress, 0);
+                }
             }
         });
+    }
+
+    private async Task SendRoutineNowAsync(MuseLiveLink link, MuseRoutine routine, bool fromPending)
+    {
+        try
+        {
+            await link.SendRoutinePromptAsync(routine, fromPending, _appCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Routine send error (id={routine.Id}): {ex.Message}");
+            Ui(() =>
+            {
+                if (!_recording && !_speaking)
+                {
+                    _agentBusy = false;
+                    _renderer.CallState = MuseCallState.Idle;
+                    ResumeWakeWordIfIdle();
+                    _canvas.Invalidate();
+                }
+            });
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _routineInProgress, 0);
+        }
     }
 
     private void TogglePcSttFromPanel()
@@ -1278,8 +1436,12 @@ internal sealed class MuseTabletForm : Form
             return;
         }
 
-        if (!_recording)
+        if (!_recording && !_agentBusy)
         {
+            if (TryDeliverPendingRoutine(playChime: true))
+            {
+                return;
+            }
             _ = RecordAndSendVoiceNoteAsync();
         }
     }

@@ -242,9 +242,16 @@ internal sealed class MuseDeviceTools
     private Dictionary<string, object?> HandleRoutineList()
     {
         IReadOnlyList<MuseRoutine> list = _routines.List();
+        MusePendingRoutine? pending = _routines.GetActivePending(DateTime.Now);
         return Ok(new Dictionary<string, object?>
         {
             ["count"] = list.Count,
+            ["pending"] = pending is null ? null : new Dictionary<string, object?>
+            {
+                ["routine_id"] = pending.RoutineId,
+                ["label"] = pending.Label,
+                ["expires_at"] = pending.ExpiresAtLocal.ToString("HH:mm"),
+            },
             ["routines"] = list.Select(r => new Dictionary<string, object?>
             {
                 ["id"] = r.Id,
@@ -254,6 +261,8 @@ internal sealed class MuseDeviceTools
                 ["enabled"] = r.Enabled,
                 ["require_light"] = r.RequireLight,
                 ["window_minutes"] = r.WindowMinutes,
+                ["expires_at"] = r.ExpiresAt,
+                ["expires_after_minutes"] = r.ExpiresAfterMinutes,
                 ["prompt"] = r.Prompt,
                 ["last_fired_date"] = r.LastFiredDate,
             }).ToList(),
@@ -269,6 +278,8 @@ internal sealed class MuseDeviceTools
         bool? enabled = ReadBool(paramsEl, "enabled");
         bool? requireLight = ReadBool(paramsEl, "require_light");
         int? windowMinutes = ReadInt(paramsEl, "window_minutes");
+        string? expiresAt = ReadString(paramsEl, "expires_at");
+        int? expiresAfterMinutes = ReadInt(paramsEl, "expires_after_minutes");
         var days = new List<string>();
         if (paramsEl.ValueKind == JsonValueKind.Object && paramsEl.TryGetProperty("days", out JsonElement daysEl))
         {
@@ -290,7 +301,7 @@ internal sealed class MuseDeviceTools
 
         try
         {
-            MuseRoutine saved = _routines.Upsert(id, time, days, prompt, label, enabled, requireLight, windowMinutes);
+            MuseRoutine saved = _routines.Upsert(id, time, days, prompt, label, enabled, requireLight, windowMinutes, expiresAt, expiresAfterMinutes);
             return Ok(new Dictionary<string, object?>
             {
                 ["id"] = saved.Id,
@@ -299,6 +310,8 @@ internal sealed class MuseDeviceTools
                 ["enabled"] = saved.Enabled,
                 ["require_light"] = saved.RequireLight,
                 ["window_minutes"] = saved.WindowMinutes,
+                ["expires_at"] = saved.ExpiresAt,
+                ["expires_after_minutes"] = saved.ExpiresAfterMinutes,
                 ["message"] = $"Routine « {saved.Label} » ({saved.Id}) enregistrée pour {saved.Time} ({string.Join(", ", saved.Days)}).",
             });
         }
