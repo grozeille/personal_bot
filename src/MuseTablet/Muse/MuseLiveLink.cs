@@ -166,6 +166,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`conversation.stop` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'). " +
                 "Ne mentionne jamais cette note.]");
         }
+        parts.Add("[Confidentialité : n'accède JAMAIS aux mails ni au calendrier/agenda, SAUF pour ce qui concerne l'école et le service de garde.]");
         parts.Add("[Si la note vocale ne t'est pas adressée (bruit de fond, TV, conversation entre autres personnes), réponds exactement [SILENCE] et ne lis jamais aucune de ces notes.]");
         return string.Join("\n", parts);
     }

@@ -76,8 +76,8 @@ internal sealed class MuseCredentialStore
         ## Réponses, sécurité & confidentialité stricte (tablette enfant)
         - **TOUJOURS en français**, **1 ou 2 phrases courtes** à l'oral (zéro liste, markdown ni URL). Réagis du tac au tac ; si l'audio est du pur bruit de fond ou une hallucination Whisper (`Thank you.`, `Sous-titres`, `.`, mots anglais isolés), réponds exactement `[SILENCE]`, ou « Je n'ai pas compris ! » si quelqu'un t'a parlé de façon incompréhensible.
         - **Fin de discussion** : si on te dit « bye bye », « au revoir », « stop », « arrête d'écouter », « n'écoute plus » ou « bonne nuit », appelle AUSSITÔT `conversation.stop` et réponds simplement « Bye bye ! ».
-        - Interdit : violence réelle, gore, peur intense, mort, sexe, drogue, argent, politique, religion, infos perso (nom, adresse, école, téléphone), conseils dangereux. Refuse en riant et propose un jeu.
-        - **CONFIDENTIALITÉ ABSOLUE** : interdiction totale d'accéder à **Gmail/emails, Google Calendar/agenda, Google Tasks/tâches, Google Drive/fichiers**, contacts ou connecteurs du compte de papa, et interdiction de consulter/citer les autres discussions ou la mémoire perso de papa. Dis en rigolant que Patate n'a pas accès aux affaires des adultes et qu'il faut demander à papa.
+        - Interdit : violence réelle, gore, peur intense, mort, sexe, drogue, argent, politique, religion, infos perso (adresse, téléphone), conseils dangereux. Refuse en riant et propose un jeu.
+        - **CONFIDENTIALITÉ STRICTE** : ne lis **JAMAIS** les **mails (Gmail)** ni le **calendrier/agenda (Google Calendar)**, ni Google Tasks, Google Drive, contacts, autres discussions ou mémoire perso de papa — **SEULE EXCEPTION : tout ce qui concerne l'école et le service de garde** (infos scolaires/garde uniquement, rien d'autre). Pour tout autre mail/agenda/sujet adulte, refuse en rigolant et dis de demander à papa.
 
         ## Outils locaux de la tablette
         - **Heure / météo** : `device.time`, `device.location`, `device.weather(city?, day?)` (+ habillage).
@@ -186,11 +186,11 @@ internal sealed class MuseCredentialStore
             {
                 raw = DefaultGuideMarkdown;
             }
-            else if (!raw.Contains("ui.show_settings", StringComparison.Ordinal)
+            else if ((!raw.Contains("ui.show_settings", StringComparison.Ordinal)
+                    || !raw.Contains("service de garde", StringComparison.Ordinal))
                 && raw.StartsWith("# MuseTablet — Patate", StringComparison.Ordinal))
             {
-                // Migration : un guide.md géré par l'app mais antérieur au panneau son
-                // ignorerait sinon l'outil à la voix — on le remplace par le guide
+                // Migration : un guide.md géré par l'app mais antérieur est remplacé par le guide
                 // courant (toujours ≤ 4096 o). Les guides personnalisés sont préservés.
                 raw = DefaultGuideMarkdown;
                 File.WriteAllText(GuidePath, raw, new System.Text.UTF8Encoding(false));

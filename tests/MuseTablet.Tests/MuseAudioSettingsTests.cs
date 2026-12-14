@@ -148,6 +148,7 @@ public sealed class MuseAudioSettingsTests
     public void Guide_ContainsSettingsLine_And_Fits4096Bytes()
     {
         Assert.Contains("ui.show_settings", MuseCredentialStore.DefaultGuideMarkdown);
+        Assert.Contains("école et le service de garde", MuseCredentialStore.DefaultGuideMarkdown);
         Assert.True(
             Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes,
             $"DefaultGuideMarkdown exceeds {MuseCredentialStore.MaxGuideUtf8Bytes} UTF-8 bytes");
