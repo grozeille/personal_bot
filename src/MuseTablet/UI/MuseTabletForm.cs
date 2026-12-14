@@ -20,6 +20,7 @@ internal sealed class MuseTabletForm : Form
     private const uint EsSystemRequired = 0x00000001;
 
     private readonly MuseCredentialStore _store;
+    private readonly MuseVoiceHistoryStore _voiceHistory;
     private readonly MuseUpdater _updater;
     private readonly MuseApiClient _api = new();
     private readonly MuseAvatarSync _avatarSync;
@@ -95,10 +96,13 @@ internal sealed class MuseTabletForm : Form
         bool wakeWordEnabled = true,
         float wakeThreshold = 0.70f,
         string displayName = "Patate",
-        string? updateSource = null)
+        string? updateSource = null,
+        string? sttUrl = null)
     {
         _store = store;
-        MuseAudioSelection.Load(store.StateDirectory);
+        _voiceHistory = new MuseVoiceHistoryStore(store.StateDirectory);
+        _ = Task.Run(() => _voiceHistory.PruneNow());
+        MuseAudioSelection.Load(store.StateDirectory, sttUrl);
         string feed = string.IsNullOrWhiteSpace(updateSource) ? MuseUpdater.DefaultSource : updateSource.Trim();
         _updater = new MuseUpdater(new VelopackFileUpdateSource(feed));
         _requestedVmId = vmId;
@@ -978,6 +982,9 @@ internal sealed class MuseTabletForm : Form
             case SettingsHitKind.Mic:
                 SwitchPanelMic(hit.DeviceNumber);
                 break;
+            case SettingsHitKind.SttToggle:
+                TogglePcSttFromPanel();
+                break;
             case SettingsHitKind.TestSound:
                 TestPanelSound();
                 break;
@@ -1001,6 +1008,17 @@ internal sealed class MuseTabletForm : Form
         _renderer.SettingsPanel.ShowNotice("Reconnexion en cours…");
         AppendLog("Settings: manual reconnect");
         ReinitAudioAndReconnect();
+    }
+
+    private void TogglePcSttFromPanel()
+    {
+        bool next = !MuseAudioSelection.PcSttEnabled;
+        MuseAudioSelection.SetPcSttEnabled(next);
+        _renderer.SettingsPanel.Refresh(AppendLog);
+        _renderer.SettingsPanel.ShowNotice(next
+            ? $"STT PC activé ({MuseAudioSelection.PcSttHostLabel})"
+            : "STT Muse direct activé");
+        AppendLog($"Settings: pcSttEnabled -> {next} (url={MuseAudioSelection.PcSttUrl})");
     }
 
     private void UpdateButtonTapped()
@@ -1361,6 +1379,9 @@ internal sealed class MuseTabletForm : Form
             : (_wakeListener is not null ? 2 : 3);
         double speechRmsThreshold = isFollowUp ? 480.0 : 320.0;
 
+        MusePcSttSession? pcStt = null;
+        string lastLiveTranscript = "";
+
         void OnMicFrame(byte[] pcm)
         {
             Interlocked.Increment(ref capturedFrames);
@@ -1390,13 +1411,50 @@ internal sealed class MuseTabletForm : Form
                     pcmBuffer.Write(pcm, 0, pcm.Length);
                 }
             }
+
+            if (captureSampleRate == OpenWakeWordEngine.SampleRate)
+            {
+                pcStt?.EnqueuePcmFrame(pcm);
+            }
         }
 
         try
         {
+            // Tente la connexion WebSocket rapide (< 350 ms) au serveur STT PC CUDA en parallèle du délai bip
+            Task<MusePcSttSession?> pcSttConnectTask = (MuseAudioSelection.PcSttEnabled && captureSampleRate == OpenWakeWordEngine.SampleRate)
+                ? MusePcSttSession.TryConnectAsync(
+                    MuseAudioSelection.PcSttUrl,
+                    isFollowUp,
+                    speechRmsThreshold,
+                    noSpeechTimeoutSeconds,
+                    silenceEndMs: 950.0,
+                    connectTimeoutMs: 350,
+                    log: AppendLog,
+                    ct: recCts.Token)
+                : Task.FromResult<MusePcSttSession?>(null);
+
             if (delayBeforeMicMs > 0)
             {
                 await Task.Delay(delayBeforeMicMs, recCts.Token).ConfigureAwait(false);
+            }
+            pcStt = await pcSttConnectTask.ConfigureAwait(false);
+            if (pcStt is not null)
+            {
+                pcStt.PartialReceived += partial =>
+                {
+                    if (string.IsNullOrWhiteSpace(partial) || string.Equals(partial, lastLiveTranscript, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+                    lastLiveTranscript = partial;
+                    Ui(() =>
+                    {
+                        if (_recording)
+                        {
+                            _renderer.CaptionText = $"🎤 {partial}";
+                        }
+                    });
+                };
             }
             recordStartUtc = DateTime.UtcNow;
 
@@ -1437,6 +1495,10 @@ internal sealed class MuseTabletForm : Form
             {
                 while (!recCts.IsCancellationRequested && !finishTcs.Task.IsCompleted)
                 {
+                    if (pcStt is { IsFinished: true })
+                    {
+                        break;
+                    }
                     await Task.Delay(80, recCts.Token).ConfigureAwait(false);
                     DateTime now = DateTime.UtcNow;
 
@@ -1485,7 +1547,8 @@ internal sealed class MuseTabletForm : Form
                         continue;
                     }
 
-                    if (heardSpeech && (now - lastSpeechUtc).TotalMilliseconds >= 1800)
+                    double silenceCutoffMs = pcStt is not null ? 1400.0 : 1800.0;
+                    if (heardSpeech && (now - lastSpeechUtc).TotalMilliseconds >= silenceCutoffMs)
                     {
                         break;
                     }
@@ -1522,6 +1585,7 @@ internal sealed class MuseTabletForm : Form
                 _agentBusy = false;
                 Ui(() =>
                 {
+                    _renderer.CaptionText = "";
                     _renderer.CallState = MuseCallState.Idle;
                     _renderer.StatusText = _wakeListener is not null
                         ? "En ligne — dis « Hey Patate » ou appuie"
@@ -1530,6 +1594,44 @@ internal sealed class MuseTabletForm : Form
                 return;
             }
 
+            // 1. Chemin rapide : résultat du serveur STT PC CUDA (transcript live + fin de phrase rapide)
+            if (pcStt is not null)
+            {
+                MusePcSttFinalResult? finalStt = await pcStt.FinishAndWaitFinalAsync(recCts.Token).ConfigureAwait(false);
+                if (finalStt is not null)
+                {
+                    if (string.IsNullOrWhiteSpace(finalStt.Text) || IsNoiseOnlyReply(finalStt.Text))
+                    {
+                        AppendLog($"PcStt discarded empty/noise ({finalStt.Reason}, {finalStt.ElapsedMs}ms, peakRms={peakRms:F1})");
+                        _agentBusy = false;
+                        Ui(() =>
+                        {
+                            _renderer.CaptionText = "";
+                            _renderer.CallState = MuseCallState.Idle;
+                            _renderer.StatusText = _wakeListener is not null
+                                ? "En ligne — dis « Hey Patate » ou appuie"
+                                : "En ligne — appuie pour parler";
+                        });
+                        return;
+                    }
+
+                    AppendLog($"PcStt final ({finalStt.Reason}, {finalStt.ElapsedMs}ms, dur={finalStt.DurationSec:F1}s): \"{finalStt.Text}\"");
+                    Ui(() =>
+                    {
+                        _lastAgentActivityUtc = DateTime.UtcNow;
+                        _renderer.CaptionText = $"🎤 {finalStt.Text}";
+                        _renderer.CallState = MuseCallState.Working;
+                        _renderer.StatusText = $"{_renderer.MuseName} réfléchit…";
+                    });
+
+                    _lastSentWasFollowUp = isFollowUp;
+                    await link.SendVoiceTranscriptAsync(finalStt.Text, recCts.Token).ConfigureAwait(false);
+                    return;
+                }
+                AppendLog("PcStt disconnected mid-turn -> transparent fallback to Muse WAV");
+            }
+
+            // 2. Fallback transparent (PC éteint ou mode « Muse direct ») : envoi WAV direct à Muse + archive 24 h tablette
             Ui(() =>
             {
                 _lastAgentActivityUtc = DateTime.UtcNow;
@@ -1540,6 +1642,7 @@ internal sealed class MuseTabletForm : Form
             _lastSentWasFollowUp = isFollowUp;
             byte[] cleanPcm = MuseVoiceNoteClient.NormalizeVoicePcm16(recordedPcm, captureSampleRate);
             byte[] wav = MuseVoiceNoteClient.BuildWavPcm16Mono(cleanPcm, captureSampleRate);
+            _voiceHistory.TrySaveVoiceNote(wav, peakRms, MuseAudioSelection.PcSttEnabled ? "muse-fallback" : "muse-direct");
             await link.SendVoiceNoteAsync(wav, recCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -1561,6 +1664,10 @@ internal sealed class MuseTabletForm : Form
         }
         finally
         {
+            if (pcStt is not null)
+            {
+                try { await pcStt.DisposeAsync().ConfigureAwait(false); } catch { }
+            }
             _finishRecordingTcs = null;
             _recordCts = null;
             _isFollowUpListening = false;

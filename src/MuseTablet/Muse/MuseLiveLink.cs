@@ -226,6 +226,63 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Envoie une phrase déjà transcrite par le serveur STT local PC (`MuseSttServer`)
+    /// tout en conservant `output_modality = "voice"` (Patate répond en vocal + outils).
+    /// Ajoute une note discrète indiquant à Muse de corriger mentalement les fautes phonétiques STT.
+    /// </summary>
+    public async Task SendVoiceTranscriptAsync(string transcript, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(transcript)) return;
+        MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
+
+        string contextNote = BuildVoiceContextNote();
+        string fullMessage = BuildSttTranscriptMessage(contextNote, transcript);
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["message"] = fullMessage,
+            ["device_id"] = !string.IsNullOrEmpty(_deviceId) ? _deviceId : _store.ResolveDeviceId(),
+            ["output_modality"] = "voice",
+            ["device"] = "mcu-wearable",
+        };
+        if (!string.IsNullOrWhiteSpace(_sideChatSessionId))
+        {
+            payload["session_id"] = _sideChatSessionId;
+        }
+
+        MuseHttpReply reply = await session.RequestAsync(
+            "POST",
+            "/chat/stream",
+            JsonSerializer.SerializeToUtf8Bytes(payload),
+            MuseServiceType.ServiceDaemon,
+            new[] { new MuseHeader("Content-Type", "application/json") },
+            ct).ConfigureAwait(false);
+
+        if (!reply.IsSuccess)
+        {
+            Log($"/chat/stream (stt) FAILED HTTP {reply.Status}: {reply.BodyText}");
+            throw new IOException($"Muse /chat/stream STT refusé (HTTP {reply.Status}).");
+        }
+        _personaHintSent = true;
+        Log($"/chat/stream (stt) OK HTTP {reply.Status} text=\"{transcript.Trim()}\"");
+
+        if (_sideChatMissing)
+        {
+            _sideChatMissing = false;
+            try { _subscribeWake.Release(); } catch (SemaphoreFullException) { }
+        }
+    }
+
+    internal static string BuildSttTranscriptMessage(string contextNote, string transcript)
+    {
+        const string sttHint =
+            "[Transcription vocale STT locale : ce texte provient d'une reconnaissance vocale locale et peut contenir des approximations phonétiques (ex. voix d'enfant ou noms propres). Corrige mentalement les erreurs évidentes sans jamais mentionner cette note.]";
+        return string.IsNullOrWhiteSpace(contextNote)
+            ? $"{sttHint}\n{transcript.Trim()}"
+            : $"{contextNote}\n{sttHint}\n{transcript.Trim()}";
+    }
+
     /// <summary>Envoie une photo JPEG/PNG directement dans la discussion Muse (bouton photo tactile).</summary>
     public async Task SendImageAsync(
         byte[] imageBytes,

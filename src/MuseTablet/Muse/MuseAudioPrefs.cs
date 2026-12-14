@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 
 namespace MuseTablet.Muse;
 
-/// <summary>Choix speaker/micro persisté dans `%LOCALAPPDATA%\MuseTablet\audio-prefs.json`.</summary>
+/// <summary>Choix speaker/micro et STT PC persistés dans `%LOCALAPPDATA%\MuseTablet\audio-prefs.json`.</summary>
 internal sealed class MuseAudioPrefs
 {
     [JsonPropertyName("speaker")]
@@ -11,6 +11,12 @@ internal sealed class MuseAudioPrefs
 
     [JsonPropertyName("mic")]
     public string? MicName { get; set; }
+
+    [JsonPropertyName("pcSttEnabled")]
+    public bool? PcSttEnabled { get; set; }
+
+    [JsonPropertyName("pcSttUrl")]
+    public string? PcSttUrl { get; set; }
 }
 
 internal sealed record MuseAudioDeviceInfo(int DeviceNumber, string Name, bool IsActive);
@@ -23,23 +29,50 @@ internal sealed record MuseAudioDeviceInfo(int DeviceNumber, string Name, bool I
 internal static class MuseAudioSelection
 {
     public const string PrefsFileName = "audio-prefs.json";
+    public const string DefaultPcSttUrl = "ws://192.168.0.42:8766/stt";
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
     private static readonly object _lock = new();
     private static string? _stateDirectory;
     private static string? _speakerName;
     private static string? _micName;
+    private static bool _pcSttEnabled = true;
+    private static string? _pcSttUrl;
+    private static string? _cliSttUrlOverride;
 
     public static string? PreferredSpeakerName { get { lock (_lock) return _speakerName; } }
     public static string? PreferredMicName { get { lock (_lock) return _micName; } }
+    public static bool PcSttEnabled { get { lock (_lock) return _pcSttEnabled; } }
+    public static string PcSttUrl
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _cliSttUrlOverride ?? _pcSttUrl ?? DefaultPcSttUrl;
+            }
+        }
+    }
 
-    public static void Load(string stateDirectory)
+    public static string PcSttHostLabel
+    {
+        get
+        {
+            string url = PcSttUrl;
+            return Uri.TryCreate(url, UriKind.Absolute, out Uri? u) ? $"{u.Host}:{u.Port}" : url;
+        }
+    }
+
+    public static void Load(string stateDirectory, string? cliSttUrlOverride = null)
     {
         lock (_lock)
         {
             _stateDirectory = stateDirectory;
             _speakerName = null;
             _micName = null;
+            _pcSttEnabled = true;
+            _pcSttUrl = null;
+            _cliSttUrlOverride = Normalize(cliSttUrlOverride);
             try
             {
                 string path = Path.Combine(stateDirectory, PrefsFileName);
@@ -47,10 +80,30 @@ internal static class MuseAudioSelection
                 MuseAudioPrefs? prefs = JsonSerializer.Deserialize<MuseAudioPrefs>(File.ReadAllText(path), JsonOpts);
                 _speakerName = Normalize(prefs?.SpeakerName);
                 _micName = Normalize(prefs?.MicName);
+                _pcSttEnabled = prefs?.PcSttEnabled ?? true;
+                _pcSttUrl = Normalize(prefs?.PcSttUrl);
             }
             catch
             {
             }
+        }
+    }
+
+    public static void SetPcSttEnabled(bool enabled)
+    {
+        lock (_lock)
+        {
+            _pcSttEnabled = enabled;
+            SaveLocked();
+        }
+    }
+
+    public static void SetPcSttUrl(string? url)
+    {
+        lock (_lock)
+        {
+            _pcSttUrl = Normalize(url);
+            SaveLocked();
         }
     }
 
@@ -79,6 +132,9 @@ internal static class MuseAudioSelection
             _stateDirectory = null;
             _speakerName = null;
             _micName = null;
+            _pcSttEnabled = true;
+            _pcSttUrl = null;
+            _cliSttUrlOverride = null;
         }
     }
 
@@ -93,6 +149,8 @@ internal static class MuseAudioSelection
             {
                 SpeakerName = _speakerName,
                 MicName = _micName,
+                PcSttEnabled = _pcSttEnabled,
+                PcSttUrl = _pcSttUrl,
             }, JsonOpts));
             File.Move(tmp, Path.Combine(_stateDirectory, PrefsFileName), overwrite: true);
         }

@@ -35,6 +35,7 @@ internal static class Program
         float robotMix = ParseRange(ReadOption(args, "--robot"), 0.0f, 1.0f, MuseVoiceNoteClient.DefaultRobotMix);
         Size? windowSize = ParseSize(ReadOption(args, "--size"));
         string? updateSource = ReadOption(args, "--update-source");
+        string? sttUrl = ReadOption(args, "--stt-url");
 
         var store = new MuseCredentialStore(stateDir);
 
@@ -79,7 +80,8 @@ internal static class Program
             wakeWordEnabled: wakeWordEnabled,
             wakeThreshold: wakeThreshold,
             displayName: displayName,
-            updateSource: updateSource));
+            updateSource: updateSource,
+            sttUrl: sttUrl));
     }
 
     private static float ParseRange(string? raw, float min, float max, float fallback) =>

@@ -9,6 +9,7 @@ internal enum SettingsHitKind
     Close,
     Speaker,
     Mic,
+    SttToggle,
     TestSound,
     ResetAudio,
     Reconnect,
@@ -30,6 +31,7 @@ internal sealed class MuseSettingsPanel : IDisposable
     internal const float ListY0 = 142f;
     internal const float ItemHeight = 74f;
     internal const float ItemGap = 10f;
+    internal const float SttHeight = 56f;
     internal const float BonusHeight = 66f;
     internal const float UpdateHeight = 58f;
     internal const float RowGap = 10f;
@@ -75,6 +77,8 @@ internal sealed class MuseSettingsPanel : IDisposable
     public bool MicFallback { get; private set; }
     public string UpdateLine { get; private set; } = "Mises à jour : vérification…";
     public bool UpdateActionAvailable { get; private set; }
+    public bool PcSttEnabled { get; private set; } = true;
+    public string PcSttHostLabel { get; private set; } = "";
 
     public void SetUpdateState(string line, bool actionAvailable)
     {
@@ -89,6 +93,8 @@ internal sealed class MuseSettingsPanel : IDisposable
         Mics = MuseAudioSelection.ListMics(log);
         SpeakerFallback = MuseAudioSelection.IsSpeakerFallbackActive();
         MicFallback = MuseAudioSelection.IsMicFallbackActive();
+        PcSttEnabled = MuseAudioSelection.PcSttEnabled;
+        PcSttHostLabel = MuseAudioSelection.PcSttHostLabel;
         _speakerScroll = ClampScroll(_speakerScroll, Speakers.Count, LastHeight);
         _micScroll = ClampScroll(_micScroll, Mics.Count, LastHeight);
     }
@@ -131,7 +137,14 @@ internal sealed class MuseSettingsPanel : IDisposable
     public static SKRect ListViewport(int width, int height, int column)
     {
         ColumnX(width, column, out float x0, out float x1);
-        return new SKRect(x0, ListY0, x1, BonusButtonRect(width, height, 0).Top - RowGap);
+        return new SKRect(x0, ListY0, x1, SttButtonRect(width, height).Top - RowGap);
+    }
+
+    /// <summary>Bouton bascule STT : PC local CUDA (avec repli auto Muse) ou Muse direct.</summary>
+    public static SKRect SttButtonRect(int width, int height)
+    {
+        float y1 = BonusButtonRect(width, height, 0).Top - RowGap;
+        return new SKRect(Margin, y1 - SttHeight, width - Margin, y1);
     }
 
     /// <summary>Ligne de 3 boutons : 0 = Tester le son, 1 = Reset audio, 2 = Reconnecter.</summary>
@@ -179,6 +192,10 @@ internal sealed class MuseSettingsPanel : IDisposable
         {
             return new SettingsHit(SettingsHitKind.Close, -1);
         }
+        if (SttButtonRect(width, height).Contains(x, y))
+        {
+            return new SettingsHit(SettingsHitKind.SttToggle, -1);
+        }
         if (BonusButtonRect(width, height, 0).Contains(x, y))
         {
             return new SettingsHit(SettingsHitKind.TestSound, -1);
@@ -223,7 +240,7 @@ internal sealed class MuseSettingsPanel : IDisposable
 
     private static float ClampScroll(float value, int count, int height)
     {
-        float viewBottom = height - Margin - FooterHeight - UpdateHeight - RowGap - BonusHeight - RowGap;
+        float viewBottom = height - Margin - FooterHeight - UpdateHeight - RowGap - BonusHeight - RowGap - SttHeight - RowGap;
         float viewportH = Math.Max(1f, viewBottom - ListY0);
         float contentH = count * (ItemHeight + ItemGap) - ItemGap;
         return Math.Clamp(value, 0f, Math.Max(0f, contentH - viewportH));
@@ -247,6 +264,15 @@ internal sealed class MuseSettingsPanel : IDisposable
 
         DrawColumn(canvas, width, height, column: 0, title: "HAUT-PARLEURS", Speakers, _speakerScroll, SpeakerFallback);
         DrawColumn(canvas, width, height, column: 1, title: "MICROS", Mics, _micScroll, MicFallback);
+
+        SKRect sttBtn = SttButtonRect(width, height);
+        canvas.DrawRoundRect(sttBtn, 16f, 16f, PcSttEnabled ? _activeBgPaint : _idleBgPaint);
+        canvas.DrawRoundRect(sttBtn, 16f, 16f, PcSttEnabled ? _activeBorderPaint : _idleBorderPaint);
+        string sttLabel = PcSttEnabled
+            ? (string.IsNullOrWhiteSpace(PcSttHostLabel) ? "STT : PC local (auto → Muse)" : $"STT : PC local ({PcSttHostLabel}) → repli Muse")
+            : "STT : Muse direct (cloud seul)";
+        canvas.DrawText(Ellipsize(sttLabel, _bonusFont, sttBtn.Width - 36f), sttBtn.MidX, sttBtn.MidY + 6f,
+            SKTextAlign.Center, _bonusFont, PcSttEnabled ? _whitePaint : _idleTextPaint);
 
         SKRect testBtn = BonusButtonRect(width, height, 0);
         SKRect resetBtn = BonusButtonRect(width, height, 1);

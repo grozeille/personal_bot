@@ -246,6 +246,8 @@ public sealed class MuseAudioSettingsTests
         Assert.Equal(SettingsHitKind.ResetAudio, panel.HitTest(resetBtn.MidX, resetBtn.MidY, W, H).Kind);
         SKRect reconnectBtn = MuseSettingsPanel.BonusButtonRect(W, H, 2);
         Assert.Equal(SettingsHitKind.Reconnect, panel.HitTest(reconnectBtn.MidX, reconnectBtn.MidY, W, H).Kind);
+        SKRect sttBtn = MuseSettingsPanel.SttButtonRect(W, H);
+        Assert.Equal(SettingsHitKind.SttToggle, panel.HitTest(sttBtn.MidX, sttBtn.MidY, W, H).Kind);
 
         // Zone entre deux boutons (gap) -> aucun clic
         float gapY = MuseSettingsPanel.ListY0 + MuseSettingsPanel.ItemHeight + 2f;
@@ -306,6 +308,66 @@ public sealed class MuseAudioSettingsTests
         panel.Draw(surface.Canvas, W, H);
         using var snap = surface.Snapshot();
         Assert.Equal(W, snap.Width);
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. STT PC hybride : préférences, note phonétique, fallback rapide et historique 24 h
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task PcStt_PrefsPersistence_TranscriptNote_FallbackAndVoiceHistory24h()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            MuseAudioSelection.ResetForTests();
+            MuseAudioSelection.Load(dir);
+            Assert.True(MuseAudioSelection.PcSttEnabled);
+            Assert.Equal(MuseAudioSelection.DefaultPcSttUrl, MuseAudioSelection.PcSttUrl);
+
+            MuseAudioSelection.SetPcSttEnabled(false);
+            MuseAudioSelection.SetPcSttUrl("ws://192.168.0.99:8766/stt");
+            MuseAudioSelection.Load(dir);
+            Assert.False(MuseAudioSelection.PcSttEnabled);
+            Assert.Equal("ws://192.168.0.99:8766/stt", MuseAudioSelection.PcSttUrl);
+
+            // CLI override wins without erasing saved URL
+            MuseAudioSelection.Load(dir, cliSttUrlOverride: "ws://10.0.0.5:9000/stt");
+            Assert.Equal("ws://10.0.0.5:9000/stt", MuseAudioSelection.PcSttUrl);
+
+            // STT transcript message embeds phonetic-correction note + user text
+            string msg = MuseLiveLink.BuildSttTranscriptMessage("[Note]", "On va dessiner des poissons");
+            Assert.Contains("STT locale", msg);
+            Assert.Contains("approximations phonétiques", msg);
+            Assert.EndsWith("On va dessiner des poissons", msg);
+
+            // Unreachable PC STT returns null quickly -> transparent fallback to Muse WAV
+            MusePcSttSession? unreachable = await MusePcSttSession.TryConnectAsync(
+                "ws://127.0.0.1:1/stt",
+                isFollowUp: false,
+                speechRmsThreshold: 320,
+                noSpeechTimeoutSeconds: 8,
+                connectTimeoutMs: 200);
+            Assert.Null(unreachable);
+
+            // 24h rolling WAV archive saves valid files and prunes entries older than 24h
+            var history = new MuseVoiceHistoryStore(dir);
+            byte[] wav = MuseVoiceNoteClient.BuildWavPcm16Mono(new byte[3200], 16000);
+            DateTime now = new(2026, 12, 13, 20, 0, 0, DateTimeKind.Utc);
+            string? oldFile = history.TrySaveVoiceNote(wav, 800, "muse-fallback", nowUtc: now.AddHours(-26));
+            string? recentFile = history.TrySaveVoiceNote(wav, 1100, "muse-direct", nowUtc: now.AddHours(-1));
+            Assert.NotNull(oldFile);
+            Assert.NotNull(recentFile);
+
+            history.PruneNow(now);
+            Assert.False(File.Exists(oldFile!));
+            Assert.True(File.Exists(recentFile!));
+        }
+        finally
+        {
+            MuseAudioSelection.ResetForTests();
+            DeleteTempDir(dir);
+        }
     }
 
     private static string NewTempDir() =>
