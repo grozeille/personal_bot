@@ -80,6 +80,8 @@ internal sealed class MuseTabletForm : Form
     private DateTime _lastQuitTap = DateTime.MinValue;
     private DateTime _lastPowerPollUtc = DateTime.MinValue;
     private DateTime _lastUpdateCheckUtc = DateTime.MinValue;
+    private DateTime _lastRoutineCheckUtc = DateTime.MinValue;
+    private int _routineInProgress;
     private int _updateCheckInProgress;
     private int _updateApplyInProgress;
     private PowerLineStatus? _lastPowerLine;
@@ -218,6 +220,13 @@ internal sealed class MuseTabletForm : Form
                     && !wl.HasRecentFrames(6.0))
                 {
                     _ = Task.Run(() => RecoverDeadMicInBackground(wl, "0 trame WinMM depuis > 6s"));
+                }
+
+                // Planificateur de routines proactives (vérifié toutes les 30 s, au calme uniquement)
+                if ((DateTime.UtcNow - _lastRoutineCheckUtc).TotalSeconds >= 30.0)
+                {
+                    _lastRoutineCheckUtc = DateTime.UtcNow;
+                    TryTriggerDueRoutine();
                 }
             }
 
@@ -1008,6 +1017,59 @@ internal sealed class MuseTabletForm : Form
         _renderer.SettingsPanel.ShowNotice("Reconnexion en cours…");
         AppendLog("Settings: manual reconnect");
         ReinitAudioAndReconnect();
+    }
+
+    private void TryTriggerDueRoutine()
+    {
+        if (_recording || _speaking || _agentBusy || _faceDown
+            || _webAppOverlay.IsOpen || _renderer.SettingsOpen
+            || _renderer.UnoTable is not null
+            || _renderer.HasOverlayImage)
+        {
+            return;
+        }
+        MuseLiveLink? link = _liveLink;
+        if (link is null || !link.IsConnected || !link.IsRegistered) return;
+        if (Volatile.Read(ref _routineInProgress) != 0) return;
+
+        DateTime localNow = DateTime.Now;
+        MuseRoutine? due = link.DeviceTools.Routines.FindNextDue(localNow, _sensors.IsAmbientDark);
+        if (due is null) return;
+        if (Interlocked.CompareExchange(ref _routineInProgress, 1, 0) != 0) return;
+
+        link.DeviceTools.Routines.MarkFired(due.Id, localNow);
+        AppendLog($"Routine triggered: id={due.Id} time={due.Time} label='{due.Label}'");
+        Ui(() =>
+        {
+            _lastAgentActivityUtc = DateTime.UtcNow;
+            _renderer.WakeUp(_clock.Elapsed);
+            _renderer.CallState = MuseCallState.Working;
+            _renderer.StatusText = $"{due.Label}…";
+        });
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await link.SendRoutinePromptAsync(due, _appCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"Routine error (id={due.Id}): {ex.Message}");
+                Ui(() =>
+                {
+                    if (!_recording && !_speaking)
+                    {
+                        _agentBusy = false;
+                        _renderer.CallState = MuseCallState.Idle;
+                    }
+                });
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _routineInProgress, 0);
+            }
+        });
     }
 
     private void TogglePcSttFromPanel()

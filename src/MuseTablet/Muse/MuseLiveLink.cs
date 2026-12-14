@@ -81,7 +81,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         _avatarSync = avatarSync;
         _tools = deviceTools ?? new MuseDeviceTools(
             appsDirectory: Path.Combine(store.StateDirectory, "apps"),
-            imageFetcher: FetchImageFromUrlOrNoiseAsync);
+            imageFetcher: FetchImageFromUrlOrNoiseAsync,
+            routineStore: new MuseRoutineStore(store.StateDirectory));
         _textSenderOverride = textSenderOverride;
         _requestedVmId = requestedVmId;
         _rawSideChatId = string.IsNullOrWhiteSpace(sideChatSessionId) ? null : sideChatSessionId.Trim();
@@ -282,6 +283,54 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         return string.IsNullOrWhiteSpace(contextNote)
             ? $"{sttHint}\n{transcript.Trim()}"
             : $"{contextNote}\n{sttHint}\n{transcript.Trim()}";
+    }
+
+    /// <summary>
+    /// Déclenche une routine proactive locale (`routines.json`) en demandant à Muse
+    /// de parler spontanément à voix haute dans le fil `muse-tablet` (`output_modality = "voice"`).
+    /// </summary>
+    public async Task SendRoutinePromptAsync(MuseRoutine routine, CancellationToken ct = default)
+    {
+        MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
+        string contextNote = BuildVoiceContextNote();
+        string routineMsg =
+            $"{contextNote}\n" +
+            $"[Routine proactive déclenchée automatiquement à {DateTime.Now:HH:mm} ({routine.Label}, id={routine.Id}). " +
+            $"Parle spontanément et chaleureusement en 1-2 phrases courtes sans mentionner que c'est une consigne technique : {routine.Prompt}]";
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["message"] = routineMsg,
+            ["device_id"] = !string.IsNullOrEmpty(_deviceId) ? _deviceId : _store.ResolveDeviceId(),
+            ["output_modality"] = "voice",
+            ["device"] = "mcu-wearable",
+        };
+        if (!string.IsNullOrWhiteSpace(_sideChatSessionId))
+        {
+            payload["session_id"] = _sideChatSessionId;
+        }
+
+        MuseHttpReply reply = await session.RequestAsync(
+            "POST",
+            "/chat/stream",
+            JsonSerializer.SerializeToUtf8Bytes(payload),
+            MuseServiceType.ServiceDaemon,
+            new[] { new MuseHeader("Content-Type", "application/json") },
+            ct).ConfigureAwait(false);
+
+        if (!reply.IsSuccess)
+        {
+            Log($"/chat/stream (routine:{routine.Id}) FAILED HTTP {reply.Status}: {reply.BodyText}");
+            throw new IOException($"Muse /chat/stream routine refusé (HTTP {reply.Status}).");
+        }
+        _personaHintSent = true;
+        Log($"/chat/stream (routine:{routine.Id}) OK HTTP {reply.Status}");
+
+        if (_sideChatMissing)
+        {
+            _sideChatMissing = false;
+            try { _subscribeWake.Release(); } catch (SemaphoreFullException) { }
+        }
     }
 
     /// <summary>Envoie une photo JPEG/PNG directement dans la discussion Muse (bouton photo tactile).</summary>
@@ -1456,6 +1505,42 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     {
                         ["description"] = "Open the native touch 'Settings' panel on the tablet screen (speakers on the left, microphones on the right with instant switching, plus test-sound, audio-reset, reconnect and NAS update buttons). Call this when the user asks to see settings ('montre-moi les paramètres', 'paramètres de son', 'change de micro/haut-parleur', 'mets à jour').",
                         ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["routine.list"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "List all proactive scheduled routines stored locally on the tablet (routines.json).",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["routine.set"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Create or update a proactive scheduled routine stored locally on the tablet (e.g. weekday 08:30 morning briefing with weather & school info).",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["id"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short slug identifier (e.g. 'briefing-matin', 'pyjama')." },
+                            ["time"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Local time in HH:mm format (e.g. '08:30', '20:00')." },
+                            ["prompt"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Instruction executed by Patate when the routine triggers." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["days"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'weekdays', 'weekend', 'daily', 'once', or comma-separated/array of day names (mon..sun)." },
+                            ["label"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Human-readable French label." },
+                            ["enabled"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Enable or pause the routine (default true)." },
+                            ["require_light"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Wait until the room is lit via LightSensor before speaking (default true)." },
+                            ["window_minutes"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Catch-up window in minutes if asleep/dark/busy at exact time (default 20)." },
+                        },
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["routine.delete"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Delete a proactive routine from the tablet by id.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["id"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Routine id to delete." },
+                        },
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 5000,
                     },

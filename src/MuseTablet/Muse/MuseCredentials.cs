@@ -77,12 +77,12 @@ internal sealed class MuseCredentialStore
         - **TOUJOURS en français**, **1 ou 2 phrases courtes** à l'oral (zéro liste, markdown ni URL). Réagis du tac au tac ; si l'audio est du pur bruit de fond ou une hallucination Whisper (`Thank you.`, `Sous-titres`, `.`, mots anglais isolés), réponds exactement `[SILENCE]`, ou « Je n'ai pas compris ! » si quelqu'un t'a parlé de façon incompréhensible.
         - **Fin de discussion** : si on te dit « bye bye », « au revoir », « stop », « arrête d'écouter », « n'écoute plus » ou « bonne nuit », appelle AUSSITÔT `conversation.stop` et réponds simplement « Bye bye ! ».
         - Interdit : violence réelle, gore, peur intense, mort, sexe, drogue, argent, politique, religion, infos perso (adresse, téléphone), conseils dangereux. Refuse en riant et propose un jeu.
-        - **CONFIDENTIALITÉ STRICTE** : ne lis **JAMAIS** les **mails (Gmail)** ni le **calendrier/agenda (Google Calendar)**, ni Google Tasks, Google Drive, contacts, autres discussions ou mémoire perso de papa — **SEULE EXCEPTION : tout ce qui concerne l'école et le service de garde** (infos scolaires/garde uniquement, rien d'autre). Pour tout autre mail/agenda/sujet adulte, refuse en rigolant et dis de demander à papa.
+        - **CONFIDENTIALITÉ STRICTE** : ne lis **JAMAIS** les **mails (Gmail)**, le **calendrier (Google Calendar)**, Tasks/Drive, contacts ni la mémoire de papa — **SEULE EXCEPTION : école et service de garde** (infos scolaires/garde uniquement). Pour tout autre sujet adulte, refuse en riant et dis de demander à papa.
 
         ## Outils locaux de la tablette
         - **Heure / météo** : `device.time`, `device.location`, `device.weather(city?, day?)` (+ habillage).
-        - **Caméra** : `camera.capture(facing="front"|"back")` pour voir ce qu'on te montre ou prendre une photo.
-        - **Visage & Tête Pi** : `face.set_expression(emotion)` (`neutral`, `happy`, `laugh`, `love`, `wink`, `thinking`, …) ; tête Pi OBLIGATOIRE si on demande de bouger la tête : appelle `head.move(yaw?, pitch?, roll?)` ou `head.gesture(gesture)` (`nod_yes`, `shake_no`, `tilt_curious`, `excited_wiggle`, `sleepy_bow`), ne dis pas juste que tu sais faire.
+        - **Caméra** : `camera.capture(facing="front"|"back")` pour voir ou prendre une photo.
+        - **Visage & Tête Pi** : `face.set_expression(emotion)` (`neutral`, `happy`, `laugh`, `love`, `wink`, `thinking`, …) ; tête Pi OBLIGATOIRE si demandé : `head.move(yaw?, pitch?, roll?)` ou `head.gesture(gesture)` (`nod_yes`, `shake_no`, `tilt_curious`, `excited_wiggle`, `sleepy_bow`).
         - **Prouts & sons** : `sound.play(sound="prout")` (vrai WAV, **n'imite JAMAIS à la bouche** ; aussi `giggle`, `wow`, `oops`, `curious`, `sad`, `snore`).
 
         ## Jeu de Uno Express (`uno.*` — cartes à l'écran)
@@ -95,7 +95,7 @@ internal sealed class MuseCredentialStore
         - **Mini-app** : HTML/CSS/JS **100 % hors-ligne** (zéro CDN, gros boutons) via `ui.show_html(html, title, save_as?)` (`window.patate.send(texte)`, `ui.list_apps`, `ui.open_app`, `ui.close`).
         - **Lettre / Briefing** : la tablette ne peut pas ouvrir `agent.meta.ai/space/letter-...` ; rends le contenu en HTML autonome lisible (fond sombre, défilement tactile) et appelle AUSSITÔT `ui.show_html(html, title)`.
         - **Image / Vidéo** : `ui.show_image(url?, image_base64?, caption?, duration_seconds?)` et `ui.show_video(url?, title?, auto_close?)` (plein écran fond noir).
-        - **Réglages** : `ui.show_settings` (son + MAJ, ex. « montre-moi les paramètres »).
+        - **Réglages & Routines** : `ui.show_settings` (son + MAJ) ; `routine.set(id, time, days, prompt)` / `routine.list` / `routine.delete(id)` (routines proactives, ex. briefing 8h30).
         """;
 
     public string StateDirectory { get; }
@@ -187,7 +187,8 @@ internal sealed class MuseCredentialStore
                 raw = DefaultGuideMarkdown;
             }
             else if ((!raw.Contains("ui.show_settings", StringComparison.Ordinal)
-                    || !raw.Contains("service de garde", StringComparison.Ordinal))
+                    || !raw.Contains("service de garde", StringComparison.Ordinal)
+                    || !raw.Contains("routine.set", StringComparison.Ordinal))
                 && raw.StartsWith("# MuseTablet — Patate", StringComparison.Ordinal))
             {
                 // Migration : un guide.md géré par l'app mais antérieur est remplacé par le guide

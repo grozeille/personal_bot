@@ -39,7 +39,10 @@ internal sealed class MuseDeviceTools
     private readonly Func<string, CancellationToken, Task<byte[]?>> _imageFetcher;
     private readonly Func<string, CancellationToken, Task<MuseCameraCaptureResult>> _cameraCapturer;
     private readonly MuseHeadController _head;
+    private readonly MuseRoutineStore _routines;
     private readonly object _unoLock = new();
+
+    public MuseRoutineStore Routines => _routines;
 
     private static readonly Lazy<IReadOnlyList<byte[]>> EmbeddedProutSamples = new(LoadEmbeddedProutSamples);
     private int _lastProutIndex = -1;
@@ -63,7 +66,8 @@ internal sealed class MuseDeviceTools
         string? appsDirectory = null,
         Func<string, CancellationToken, Task<byte[]?>>? imageFetcher = null,
         Func<string, CancellationToken, Task<MuseCameraCaptureResult>>? cameraCapturer = null,
-        MuseHeadController? headController = null)
+        MuseHeadController? headController = null,
+        MuseRoutineStore? routineStore = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -75,6 +79,7 @@ internal sealed class MuseDeviceTools
         _imageFetcher = imageFetcher ?? DefaultFetchImageAsync;
         _cameraCapturer = cameraCapturer ?? DefaultCaptureCameraAsync;
         _head = headController ?? new MuseHeadController();
+        _routines = routineStore ?? new MuseRoutineStore(Path.GetDirectoryName(_appsDir) ?? MuseCredentialStore.DefaultStateDirectory);
     }
 
     public bool IsUnoTableVisible
@@ -220,9 +225,99 @@ internal sealed class MuseDeviceTools
                     ["message"] = "Panneau « Paramètres » ouvert sur la tablette : haut-parleurs à gauche, micros à droite (bascule immédiate, choix sauvegardé), boutons test son, reset audio, reconnect et mise à jour.",
                 });
 
+            case "routine.list":
+                return HandleRoutineList();
+
+            case "routine.set":
+                return HandleRoutineSet(paramsEl);
+
+            case "routine.delete":
+                return HandleRoutineDelete(paramsEl);
+
             default:
                 return null;
         }
+    }
+
+    private Dictionary<string, object?> HandleRoutineList()
+    {
+        IReadOnlyList<MuseRoutine> list = _routines.List();
+        return Ok(new Dictionary<string, object?>
+        {
+            ["count"] = list.Count,
+            ["routines"] = list.Select(r => new Dictionary<string, object?>
+            {
+                ["id"] = r.Id,
+                ["label"] = r.Label,
+                ["time"] = r.Time,
+                ["days"] = r.Days,
+                ["enabled"] = r.Enabled,
+                ["require_light"] = r.RequireLight,
+                ["window_minutes"] = r.WindowMinutes,
+                ["prompt"] = r.Prompt,
+                ["last_fired_date"] = r.LastFiredDate,
+            }).ToList(),
+        });
+    }
+
+    private Dictionary<string, object?> HandleRoutineSet(JsonElement paramsEl)
+    {
+        string id = ReadString(paramsEl, "id") ?? ReadString(paramsEl, "label") ?? "";
+        string time = ReadString(paramsEl, "time") ?? "";
+        string prompt = ReadString(paramsEl, "prompt") ?? "";
+        string? label = ReadString(paramsEl, "label");
+        bool? enabled = ReadBool(paramsEl, "enabled");
+        bool? requireLight = ReadBool(paramsEl, "require_light");
+        int? windowMinutes = ReadInt(paramsEl, "window_minutes");
+        var days = new List<string>();
+        if (paramsEl.ValueKind == JsonValueKind.Object && paramsEl.TryGetProperty("days", out JsonElement daysEl))
+        {
+            if (daysEl.ValueKind == JsonValueKind.String && daysEl.GetString() is { } s)
+            {
+                days.Add(s);
+            }
+            else if (daysEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in daysEl.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { } d)
+                    {
+                        days.Add(d);
+                    }
+                }
+            }
+        }
+
+        try
+        {
+            MuseRoutine saved = _routines.Upsert(id, time, days, prompt, label, enabled, requireLight, windowMinutes);
+            return Ok(new Dictionary<string, object?>
+            {
+                ["id"] = saved.Id,
+                ["time"] = saved.Time,
+                ["days"] = saved.Days,
+                ["enabled"] = saved.Enabled,
+                ["require_light"] = saved.RequireLight,
+                ["window_minutes"] = saved.WindowMinutes,
+                ["message"] = $"Routine « {saved.Label} » ({saved.Id}) enregistrée pour {saved.Time} ({string.Join(", ", saved.Days)}).",
+            });
+        }
+        catch (ArgumentException ex)
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = ex.Message };
+        }
+    }
+
+    private Dictionary<string, object?> HandleRoutineDelete(JsonElement paramsEl)
+    {
+        string id = ReadString(paramsEl, "id") ?? "";
+        bool removed = _routines.Delete(id);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["deleted"] = removed,
+            ["id"] = id,
+            ["message"] = removed ? $"Routine « {id} » supprimée." : $"Aucune routine trouvée avec l'id « {id} ».",
+        });
     }
 
     internal static int EmbeddedProutCount => EmbeddedProutSamples.Value.Count;

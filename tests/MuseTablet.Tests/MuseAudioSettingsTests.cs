@@ -148,7 +148,7 @@ public sealed class MuseAudioSettingsTests
     public void Guide_ContainsSettingsLine_And_Fits4096Bytes()
     {
         Assert.Contains("ui.show_settings", MuseCredentialStore.DefaultGuideMarkdown);
-        Assert.Contains("école et le service de garde", MuseCredentialStore.DefaultGuideMarkdown);
+        Assert.Contains("école et service de garde", MuseCredentialStore.DefaultGuideMarkdown);
         Assert.True(
             Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes,
             $"DefaultGuideMarkdown exceeds {MuseCredentialStore.MaxGuideUtf8Bytes} UTF-8 bytes");
@@ -367,6 +367,77 @@ public sealed class MuseAudioSettingsTests
         finally
         {
             MuseAudioSelection.ResetForTests();
+            DeleteTempDir(dir);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Routines proactives : persistance routines.json, fenêtre, lumière, tools
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Routines_DefaultMorningBriefing_DarkGating_OnceAutoDisable_AndTools()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            var store = new MuseRoutineStore(dir);
+            IReadOnlyList<MuseRoutine> initial = store.List();
+            Assert.Single(initial);
+            Assert.Equal("briefing-matin", initial[0].Id);
+            Assert.Equal("08:30", initial[0].Time);
+            Assert.True(File.Exists(store.FilePath));
+
+            // Lundi 08:35 dans le noir -> bloqué par require_light=true
+            DateTime monday835 = new(2026, 12, 14, 8, 35, 0);
+            Assert.Null(store.FindNextDue(monday835, isAmbientDark: true));
+
+            // Dès que la lumière s'allume dans la fenêtre (20 min) -> dû !
+            MuseRoutine? due = store.FindNextDue(monday835, isAmbientDark: false);
+            Assert.NotNull(due);
+            Assert.Equal("briefing-matin", due!.Id);
+
+            // Une fois marqué exécuté -> plus de doublon le même jour
+            store.MarkFired(due.Id, monday835);
+            Assert.Null(store.FindNextDue(monday835.AddMinutes(2), isAmbientDark: false));
+
+            // Samedi 08:35 -> hors jours de semaine
+            DateTime saturday835 = new(2026, 12, 19, 8, 35, 0);
+            Assert.Null(store.FindNextDue(saturday835, isAmbientDark: false));
+
+            // Outils routine.set (once) + routine.list + routine.delete
+            var tools = new MuseDeviceTools(appsDirectory: Path.Combine(dir, "apps"), routineStore: store);
+            using JsonDocument setDoc = JsonDocument.Parse("""{"id":"pyjama","time":"20h00","days":"once","prompt":"Dis bonne nuit !","require_light":false}""");
+            var setRes = await tools.TryExecuteAsync("routine.set", setDoc.RootElement, CancellationToken.None);
+            Assert.NotNull(setRes);
+            Assert.Equal(true, setRes!["ok"]);
+
+            DateTime monday2005 = new(2026, 12, 14, 20, 5, 0);
+            MuseRoutine? onceDue = store.FindNextDue(monday2005, isAmbientDark: true);
+            Assert.NotNull(onceDue);
+            Assert.Equal("pyjama", onceDue!.Id);
+            store.MarkFired("pyjama", monday2005);
+            Assert.False(store.List().First(r => r.Id == "pyjama").Enabled);
+
+            using JsonDocument listDoc = JsonDocument.Parse("{}");
+            var listRes = await tools.TryExecuteAsync("routine.list", listDoc.RootElement, CancellationToken.None);
+            Assert.Equal(true, listRes!["ok"]);
+
+            using JsonDocument delDoc = JsonDocument.Parse("""{"id":"pyjama"}""");
+            var delRes = await tools.TryExecuteAsync("routine.delete", delDoc.RootElement, CancellationToken.None);
+            Assert.Equal(true, delRes!["ok"]);
+            Assert.Single(store.List());
+
+            // link.register + guide.md exposent routine.set sous 4096 octets
+            Assert.Contains("routine.set", MuseCredentialStore.DefaultGuideMarkdown);
+            Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
+            string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r1", "n1", "Patate"));
+            Assert.Contains("\"routine.set\"", regJson);
+            Assert.Contains("\"routine.list\"", regJson);
+            Assert.Contains("\"routine.delete\"", regJson);
+        }
+        finally
+        {
             DeleteTempDir(dir);
         }
     }
