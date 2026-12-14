@@ -56,7 +56,7 @@ internal sealed class MuseDeviceTools
     public event Action<MuseSoundEffectRequest>? SoundRequested;
     public event Action<MuseCameraCaptureResult>? CameraPhotoCaptured;
     public event Action? StopConversationRequested;
-    public event Action? SettingsRequested;
+    public event Action<string?>? SettingsRequested;
 
     public MuseDeviceTools(
         IDeviceLocationService? location = null,
@@ -219,11 +219,19 @@ internal sealed class MuseDeviceTools
                 });
 
             case "ui.show_settings":
-                SettingsRequested?.Invoke();
+            {
+                string? tab = ReadString(paramsEl, "tab")?.Trim().ToLowerInvariant();
+                if (tab is not ("audio" or "routines")) tab = null;
+                SettingsRequested?.Invoke(tab);
+                string desc = tab == "routines"
+                    ? "Panneau « Paramètres > Routines » ouvert sur la tablette : liste des routines avec boutons ON/OFF, Tester et Supprimer."
+                    : "Panneau « Paramètres » ouvert sur la tablette (onglets Audio et Routines).";
                 return Ok(new Dictionary<string, object?>
                 {
-                    ["message"] = "Panneau « Paramètres » ouvert sur la tablette : haut-parleurs à gauche, micros à droite (bascule immédiate, choix sauvegardé), boutons test son, reset audio, reconnect et mise à jour.",
+                    ["tab"] = tab ?? "audio",
+                    ["message"] = desc,
                 });
+            }
 
             case "routine.list":
                 return HandleRoutineList();

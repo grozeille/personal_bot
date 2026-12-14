@@ -164,6 +164,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`face.set_expression(emotion)` pour changer de visage/grimace/humeur, " +
                 "`head.move(yaw?, pitch?, roll?)` pour tourner/incliner la tête à un angle précis ou `head.gesture(gesture)` (`nod_yes`, `shake_no`, `tilt_curious`, `excited_wiggle`, `sleepy_bow`, `listening`) pour un geste — OBLIGATOIRE de l'appeler dès qu'on te demande de bouger la tête, ne dis jamais seulement que tu sais le faire, " +
                 "`sound.play(sound=\"prout\")` pour un vrai prout, " +
+                "`routine.list` / `routine.set(id, time, days, prompt, expires_at?)` / `routine.delete(id)` pour lister, créer, modifier ou supprimer les routines proactives (OBLIGATOIRE d'appeler `routine.list` dès qu'on te demande quelles sont les routines), " +
+                "`ui.show_settings(tab=\"audio\"|\"routines\")` pour afficher les paramètres son ou l'écran des routines, " +
                 "`conversation.stop` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'). " +
                 "Ne mentionne jamais cette note.]");
         }
@@ -1506,9 +1508,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["ui.show_settings"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Open the native touch 'Settings' panel on the tablet screen (speakers on the left, microphones on the right with instant switching, plus test-sound, audio-reset, reconnect and NAS update buttons). Call this when the user asks to see settings ('montre-moi les paramètres', 'paramètres de son', 'change de micro/haut-parleur', 'mets à jour').",
+                        ["description"] = "Open the native touch 'Settings' panel on the tablet screen (two tabs: 'audio' for speakers/mics/STT/updates, and 'routines' to view/toggle/test/delete proactive routines). Call this when the user asks to see settings ('montre-moi les paramètres', 'paramètres de son', 'montre-moi les routines').",
                         ["required"] = new Dictionary<string, object?>(),
-                        ["optional"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["tab"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Initial tab to display: 'audio' (default) or 'routines'." },
+                        },
                         ["timeout_ms"] = 5000,
                     },
                     ["routine.list"] = new Dictionary<string, object?>

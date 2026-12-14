@@ -195,16 +195,22 @@ public sealed class MuseAudioSettingsTests
     [Fact]
     public async Task DeviceTools_ShowSettings_RaisesEventAndOk()
     {
-        using var doc = JsonDocument.Parse("{}");
+        using var doc = JsonDocument.Parse("""{"tab":"routines"}""");
         var tools = new MuseDeviceTools();
+        string? requestedTab = null;
         bool raised = false;
-        tools.SettingsRequested += () => raised = true;
+        tools.SettingsRequested += tab =>
+        {
+            raised = true;
+            requestedTab = tab;
+        };
 
         Dictionary<string, object?>? res = await tools.TryExecuteAsync("ui.show_settings", doc.RootElement, CancellationToken.None);
 
         Assert.NotNull(res);
         Assert.Equal(true, res["ok"]);
         Assert.True(raised);
+        Assert.Equal("routines", requestedTab);
     }
 
     // -------------------------------------------------------------------------
@@ -579,6 +585,86 @@ public sealed class MuseAudioSettingsTests
         }
         Assert.True(orangePixels > 100, $"Expected vivid orange face pixels, got {orangePixels}");
         Assert.Equal(0, cyanPixels);
+    }
+
+    [Fact]
+    public void Panel_RoutinesTab_HitTest_TwoTapDelete_PendingBanner_AndRender()
+    {
+        using var panel = new MuseSettingsPanel();
+        MuseRoutine morning = MuseRoutineStore.CreateDefaultMorningBriefing();
+        MuseRoutine anime = MuseRoutineStore.CreateDefaultAnimeVfRoutine();
+        var pending = new MusePendingRoutine
+        {
+            RoutineId = morning.Id,
+            Label = morning.Label,
+            Prompt = morning.Prompt,
+            QueuedAtLocal = new DateTime(2026, 12, 14, 8, 30, 0),
+            ExpiresAtLocal = new DateTime(2026, 12, 14, 9, 0, 0),
+        };
+        panel.SetRoutines(new[] { morning, anime }, pending);
+
+        // Onglets en haut à droite
+        SKRect routTab = MuseSettingsPanel.TabRect(W, SettingsTab.Routines);
+        Assert.Equal(SettingsHitKind.TabRoutines, panel.HitTest(routTab.MidX, routTab.MidY, W, H).Kind);
+        panel.ActiveTab = SettingsTab.Routines;
+        SKRect audioTab = MuseSettingsPanel.TabRect(W, SettingsTab.Audio);
+        Assert.Equal(SettingsHitKind.TabAudio, panel.HitTest(audioTab.MidX, audioTab.MidY, W, H).Kind);
+
+        // Bandeau orange en attente : Dire / Ignorer
+        SKRect deliver = MuseSettingsPanel.PendingDeliverRect(W);
+        SKRect dismiss = MuseSettingsPanel.PendingDismissRect(W);
+        Assert.Equal(SettingsHitKind.PendingDeliver, panel.HitTest(deliver.MidX, deliver.MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.PendingDismiss, panel.HitTest(dismiss.MidX, dismiss.MidY, W, H).Kind);
+
+        // Boutons de la 1re carte : ON/OFF, Tester, Supprimer
+        SKRect card0 = panel.RoutineCardRect(0, W, H);
+        SKRect toggle0 = MuseSettingsPanel.RoutineActionRect(card0, 0);
+        SKRect test0 = MuseSettingsPanel.RoutineActionRect(card0, 1);
+        SKRect del0 = MuseSettingsPanel.RoutineActionRect(card0, 2);
+
+        SettingsHit hToggle = panel.HitTest(toggle0.MidX, toggle0.MidY, W, H);
+        Assert.Equal(SettingsHitKind.RoutineToggle, hToggle.Kind);
+        Assert.Equal("briefing-matin", hToggle.TargetId);
+
+        SettingsHit hTest = panel.HitTest(test0.MidX, test0.MidY, W, H);
+        Assert.Equal(SettingsHitKind.RoutineTest, hTest.Kind);
+        Assert.Equal("briefing-matin", hTest.TargetId);
+
+        SettingsHit hDel = panel.HitTest(del0.MidX, del0.MidY, W, H);
+        Assert.Equal(SettingsHitKind.RoutineDelete, hDel.Kind);
+        Assert.Equal("briefing-matin", hDel.TargetId);
+
+        // Confirmation suppression en 2 taps
+        Assert.False(panel.ConsumeOrArmDeleteConfirm("briefing-matin"));
+        Assert.True(panel.ConsumeOrArmDeleteConfirm("briefing-matin"));
+
+        // Formatage des jours en français
+        Assert.Equal("Lun–Ven", MuseSettingsPanel.FormatDaysFrench(morning.Days));
+        Assert.Equal("Mer, Sam, Dim", MuseSettingsPanel.FormatDaysFrench(anime.Days));
+        Assert.Equal("Une fois", MuseSettingsPanel.FormatDaysFrench(new[] { "once" }));
+
+        // Rendu Skia complet de l'onglet Routines sans erreur
+        using var surface = SKSurface.Create(new SKImageInfo(W, H));
+        Assert.NotNull(surface);
+        panel.Draw(surface.Canvas, W, H);
+        using var snap = surface.Snapshot();
+        Assert.Equal(W, snap.Width);
+
+        // BuildVoiceContextNote mentionne bien routine.list et ui.show_settings
+        string dir = NewTempDir();
+        try
+        {
+            var store = new MuseCredentialStore(dir);
+            using var api = new MuseApiClient();
+            var link = new MuseLiveLink(store, api, new MuseAvatarSync(store));
+            string note = link.BuildVoiceContextNote();
+            Assert.Contains("routine.list", note);
+            Assert.Contains("ui.show_settings", note);
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
     }
 
     private static string NewTempDir() =>

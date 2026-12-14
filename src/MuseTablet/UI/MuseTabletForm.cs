@@ -516,10 +516,13 @@ internal sealed class MuseTabletForm : Form
             }
         });
 
-        link.DeviceTools.SettingsRequested += () => Ui(() =>
+        link.DeviceTools.SettingsRequested += tab => Ui(() =>
         {
-            OpenSettings();
-            AppendLog("Settings opened by Muse (ui.show_settings)");
+            SettingsTab initialTab = string.Equals(tab, "routines", StringComparison.OrdinalIgnoreCase)
+                ? SettingsTab.Routines
+                : SettingsTab.Audio;
+            OpenSettings(initialTab);
+            AppendLog($"Settings opened by Muse (ui.show_settings tab={initialTab})");
         });
 
         link.TranscriptUpdated += (_, text, _) => Ui(() =>
@@ -969,26 +972,43 @@ internal sealed class MuseTabletForm : Form
         }
     }
 
-    private void OpenSettings()
+    private void OpenSettings(SettingsTab? tab = null)
     {
         if (_webAppOverlay.IsOpen)
         {
             _webAppOverlay.CloseApp();
         }
         _renderer.ClearOverlayImage();
-        _renderer.SettingsPanel.Refresh(AppendLog);
+        if (tab.HasValue)
+        {
+            _renderer.SettingsPanel.ActiveTab = tab.Value;
+        }
+        _renderer.SettingsPanel.ClearDeleteConfirm();
+        _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines);
         _renderer.SettingsOpen = true;
-        AppendLog("Settings opened");
+        AppendLog($"Settings opened (tab={_renderer.SettingsPanel.ActiveTab})");
         _canvas.Invalidate();
     }
 
     private void HandleSettingsPanelTap(Point at)
     {
         SettingsHit hit = _renderer.SettingsPanel.HitTest(at.X, at.Y, ClientSize.Width, ClientSize.Height);
+        if (hit.Kind != SettingsHitKind.RoutineDelete)
+        {
+            _renderer.SettingsPanel.ClearDeleteConfirm();
+        }
         switch (hit.Kind)
         {
             case SettingsHitKind.Close:
                 _renderer.SettingsOpen = false;
+                break;
+            case SettingsHitKind.TabAudio:
+                _renderer.SettingsPanel.ActiveTab = SettingsTab.Audio;
+                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines);
+                break;
+            case SettingsHitKind.TabRoutines:
+                _renderer.SettingsPanel.ActiveTab = SettingsTab.Routines;
+                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines);
                 break;
             case SettingsHitKind.Speaker:
                 SwitchPanelSpeaker(hit.DeviceNumber);
@@ -1011,10 +1031,106 @@ internal sealed class MuseTabletForm : Form
             case SettingsHitKind.Update:
                 UpdateButtonTapped();
                 break;
+            case SettingsHitKind.PendingDeliver:
+                _renderer.SettingsOpen = false;
+                TryDeliverPendingRoutine(playChime: true);
+                break;
+            case SettingsHitKind.PendingDismiss:
+                DismissPendingFromPanel();
+                break;
+            case SettingsHitKind.RoutineToggle:
+                ToggleRoutineFromPanel(hit.TargetId);
+                break;
+            case SettingsHitKind.RoutineTest:
+                TestRoutineFromPanel(hit.TargetId);
+                break;
+            case SettingsHitKind.RoutineDelete:
+                DeleteRoutineFromPanel(hit.TargetId);
+                break;
             default:
                 return;
         }
         _canvas.Invalidate();
+    }
+
+    private void DismissPendingFromPanel()
+    {
+        MuseRoutineStore? store = _liveLink?.DeviceTools.Routines;
+        if (store is null) return;
+        store.ClearPending();
+        _renderer.HasPendingAnnouncement = false;
+        _renderer.SettingsPanel.Refresh(AppendLog, store);
+        _renderer.SettingsPanel.ShowNotice("Annonce en attente ignorée");
+        AppendLog("Settings: pending announcement dismissed");
+    }
+
+    private void ToggleRoutineFromPanel(string? routineId)
+    {
+        if (string.IsNullOrWhiteSpace(routineId)) return;
+        MuseRoutineStore? store = _liveLink?.DeviceTools.Routines;
+        if (store is null) return;
+        MuseRoutine? current = store.List().FirstOrDefault(r => string.Equals(r.Id, routineId, StringComparison.OrdinalIgnoreCase));
+        if (current is null) return;
+        bool next = !current.Enabled;
+        store.SetEnabled(routineId, next);
+        if (!next && store.GetActivePending(DateTime.Now) is null)
+        {
+            _renderer.HasPendingAnnouncement = false;
+        }
+        _renderer.SettingsPanel.Refresh(AppendLog, store);
+        _renderer.SettingsPanel.ShowNotice(next ? $"« {current.Label} » activée" : $"« {current.Label} » en pause");
+        AppendLog($"Settings: routine '{routineId}' enabled -> {next}");
+    }
+
+    private void TestRoutineFromPanel(string? routineId)
+    {
+        if (string.IsNullOrWhiteSpace(routineId)) return;
+        MuseLiveLink? link = _liveLink;
+        if (link is null || !link.IsConnected || !link.IsRegistered)
+        {
+            _renderer.SettingsPanel.ShowNotice("Patate n'est pas encore connecté");
+            return;
+        }
+        MuseRoutine? routine = link.DeviceTools.Routines.List()
+            .FirstOrDefault(r => string.Equals(r.Id, routineId, StringComparison.OrdinalIgnoreCase));
+        if (routine is null) return;
+        if (Interlocked.CompareExchange(ref _routineInProgress, 1, 0) != 0)
+        {
+            _renderer.SettingsPanel.ShowNotice("Une routine est déjà en cours…");
+            return;
+        }
+
+        _renderer.SettingsOpen = false;
+        AppendLog($"Settings: manual test routine id={routine.Id} label='{routine.Label}'");
+        _wakeListener?.Pause();
+        _agentBusy = true;
+        _lastAgentActivityUtc = DateTime.UtcNow;
+        _renderer.WakeUp(_clock.Elapsed);
+        _renderer.CallState = MuseCallState.Working;
+        _renderer.StatusText = $"{routine.Label}…";
+        _ = Task.Run(() => SendRoutineNowAsync(link, routine, fromPending: false));
+    }
+
+    private void DeleteRoutineFromPanel(string? routineId)
+    {
+        if (string.IsNullOrWhiteSpace(routineId)) return;
+        MuseRoutineStore? store = _liveLink?.DeviceTools.Routines;
+        if (store is null) return;
+        if (!_renderer.SettingsPanel.ConsumeOrArmDeleteConfirm(routineId))
+        {
+            _renderer.SettingsPanel.ShowNotice("Appuie une 2ᵉ fois pour confirmer la suppression");
+            return;
+        }
+        if (store.Delete(routineId))
+        {
+            if (store.GetActivePending(DateTime.Now) is null)
+            {
+                _renderer.HasPendingAnnouncement = false;
+            }
+            _renderer.SettingsPanel.Refresh(AppendLog, store);
+            _renderer.SettingsPanel.ShowNotice($"Routine « {routineId} » supprimée");
+            AppendLog($"Settings: routine '{routineId}' deleted");
+        }
     }
 
     private void ReconnectFromPanel()

@@ -243,6 +243,37 @@ internal sealed class MuseRoutineStore
         }
     }
 
+    public bool SetEnabled(string id, bool enabled)
+    {
+        string cleanId = SanitizeId(id);
+        if (string.IsNullOrEmpty(cleanId)) return false;
+        lock (_lock)
+        {
+            EnsureLoadedLocked();
+            MuseRoutine? r = _routines.FirstOrDefault(x => string.Equals(x.Id, cleanId, StringComparison.OrdinalIgnoreCase));
+            if (r is null) return false;
+            r.Enabled = enabled;
+            if (!enabled && _pending is not null && string.Equals(_pending.RoutineId, cleanId, StringComparison.OrdinalIgnoreCase))
+            {
+                _pending = null;
+            }
+            SaveLocked();
+            return true;
+        }
+    }
+
+    public bool ClearPending()
+    {
+        lock (_lock)
+        {
+            EnsureLoadedLocked();
+            if (_pending is null) return false;
+            _pending = null;
+            SaveLocked();
+            return true;
+        }
+    }
+
     /// <summary>
     /// Calcule la date/heure locale d'expiration d'une routine déclenchée à <paramref name="triggerLocal"/>.
     /// Si <see cref="MuseRoutine.ExpiresAt"/> est renseigné (ex. "09:00"), la routine expire à cette heure
