@@ -24,8 +24,10 @@ public static class SttWebSocketHandler
         WhisperCudaEngine engine,
         VoiceArchive24h archive,
         ILogger logger,
-        CancellationToken ct)
+        CancellationToken ct,
+        Action<bool, string?>? onActivity = null)
     {
+        onActivity?.Invoke(true, null);
         using var pcm = new MemoryStream(BytesPerSecond * 8);
         byte[] recvBuf = new byte[16384];
         bool isFollowUp = false;
@@ -158,17 +160,20 @@ public static class SttWebSocketHandler
                 if (!string.IsNullOrWhiteSpace(finalText))
                 {
                     string saved = archive.SaveUtterance(fullAudio, finalText, peakRms, finalMs, source: "ws-stt");
+                    onActivity?.Invoke(false, finalText);
                     logger.LogInformation("STT final ({Reason}, {Dur:F1}s, rms={Rms:F0}, {Ms}ms) -> \"{Text}\" [{File}]",
                         endReason, durSec, peakRms, finalMs, finalText, Path.GetFileName(saved));
                 }
                 else
                 {
+                    onActivity?.Invoke(false, null);
                     logger.LogInformation("STT discarded ({Reason}, {Dur:F1}s, rms={Rms:F0}, {Ms}ms) -> empty/hallucination",
                         endReason, durSec, peakRms, finalMs);
                 }
             }
             else
             {
+                onActivity?.Invoke(false, null);
                 logger.LogInformation("STT no speech ({Reason}, {Dur:F1}s, peakRms={Rms:F0})", endReason, durSec, peakRms);
             }
 
@@ -202,6 +207,10 @@ public static class SttWebSocketHandler
         catch (Exception ex)
         {
             logger.LogWarning(ex, "STT WebSocket error");
+        }
+        finally
+        {
+            onActivity?.Invoke(false, null);
         }
     }
 
