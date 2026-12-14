@@ -58,6 +58,7 @@ internal sealed class MuseTabletForm : Form
     private volatile bool _agentBusy;
     private volatile bool _faceDown;
     private volatile bool _stopConversationRequested;
+    private volatile bool _silentStopRequested;
     private int _reinitInProgress;
     private DateTime _lastToolExpressionUtc = DateTime.MinValue;
     private DateTime _lastToolProutUtc = DateTime.MinValue;
@@ -325,8 +326,11 @@ internal sealed class MuseTabletForm : Form
         if (!_wakeWordEnabled || _wakeListener is not null) return;
         try
         {
-            const int wakePatience = 3;
-            var engine = OpenWakeWordEngine.CreateDefault(_store.StateDirectory, threshold: _wakeThreshold, patience: wakePatience);
+            // Quand le serveur STT PC valide le wake word en début de stream (~200 ms), on peut abaisser le seuil
+            // openWakeWord pour mieux capter les voix d'enfants ; si le PC est éteint, le seuil strict (_wakeThreshold) filtre en local.
+            float engineThreshold = MuseAudioSelection.PcSttEnabled ? Math.Min(_wakeThreshold, 0.52f) : _wakeThreshold;
+            int wakePatience = MuseAudioSelection.PcSttEnabled ? 2 : 3;
+            var engine = OpenWakeWordEngine.CreateDefault(_store.StateDirectory, threshold: engineThreshold, patience: wakePatience);
             string wakeDebugDir = Path.Combine(_store.StateDirectory, "wake-debug");
             var listener = new MuseWakeWordListener(engine, wakeDebugDir);
             listener.LogMessage += AppendLog;
@@ -335,25 +339,20 @@ internal sealed class MuseTabletForm : Form
                 if (_recording || _speaking || _faceDown || MuseAudioRecovery.IsRecoveryInProgress) return;
                 _ = Task.Run(() => RecoverDeadMicInBackground(listener, reason));
             };
-            listener.WakeDetected += score => Ui(() =>
+            listener.WakeDetected += (score, wakePcm) => Ui(() =>
             {
                 if (_faceDown || _recording || _speaking)
                 {
                     ResumeWakeWordIfIdle();
                     return;
                 }
-                AppendLog($"WakeWord detected: model={engine.ModelName} score={score:F3}");
-                if (TryDeliverPendingRoutine(playChime: true))
-                {
-                    return;
-                }
-                _speaker.WritePcm24k(MuseWakeWordListener.BuildWakeChimePcm24k());
-                _renderer.WakeUp(_clock.Elapsed);
-                _ = RecordAndSendVoiceNoteAsync(delayBeforeMicMs: 180);
+                AppendLog($"WakeWord detected: model={engine.ModelName} score={score:F3} prefixBytes={wakePcm.Length}");
+                // Plus de bip au réveil : on ouvre directement le flux d'écoute (avec vérif wake word côté PC STT ou fallback Muse)
+                _ = RecordAndSendVoiceNoteAsync(wakePrefixPcm16k: wakePcm, wakeScore: score);
             });
             _wakeListener = listener;
             listener.Start();
-            AppendLog($"WakeWord ready: model={engine.ModelName} threshold={_wakeThreshold:F2} patience={wakePatience} listening={listener.IsListening} audioPitch={_ttsPlayer.PitchFactor:F2} robotMix={_ttsPlayer.RobotMix:F2}");
+            AppendLog($"WakeWord ready: model={engine.ModelName} threshold={engineThreshold:F2} (fallback={_wakeThreshold:F2}) patience={wakePatience} listening={listener.IsListening} audioPitch={_ttsPlayer.PitchFactor:F2} robotMix={_ttsPlayer.RobotMix:F2}");
         }
         catch (Exception ex)
         {
@@ -506,10 +505,30 @@ internal sealed class MuseTabletForm : Form
             AppendLog($"CameraPhotoCaptured: facing={photo.Facing} camera='{photo.DeviceName}' bytes={photo.JpegBytes.Length}");
         };
 
-        link.DeviceTools.StopConversationRequested += () => Ui(() =>
+        link.DeviceTools.StopConversationRequested += silent => Ui(() =>
         {
             _stopConversationRequested = true;
-            AppendLog("ConversationStop requested by Muse -> will return to standby after reply.");
+            if (silent)
+            {
+                _silentStopRequested = true;
+                _agentBusy = false;
+                InterruptSpeech();
+                if (!_recording)
+                {
+                    _renderer.CaptionText = "";
+                    _renderer.CallState = MuseCallState.Idle;
+                    _renderer.StatusText = _wakeListener is not null
+                        ? "En ligne — dis « Hey Patate » ou appuie"
+                        : "En ligne — appuie pour parler";
+                }
+                ResumeWakeWordIfIdle();
+                _canvas.Invalidate();
+                AppendLog("ConversationStop(silent=true) requested by Muse -> silent standby (no bye-bye).");
+            }
+            else
+            {
+                AppendLog("ConversationStop(silent=false) requested by Muse -> will return to standby after reply.");
+            }
             if (_recording && _isFollowUpListening)
             {
                 try { _recordCts?.Cancel(); } catch { }
@@ -527,7 +546,7 @@ internal sealed class MuseTabletForm : Form
 
         link.TranscriptUpdated += (_, text, _) => Ui(() =>
         {
-            if (IsUnsupportedLanguageReply(text) || IsContextLeakReply(text)) return;
+            if (_silentStopRequested || IsUnsupportedLanguageReply(text) || IsContextLeakReply(text)) return;
             _lastAgentActivityUtc = DateTime.UtcNow;
             if (!_faceDown)
             {
@@ -594,6 +613,28 @@ internal sealed class MuseTabletForm : Form
                     }
                 }
                 if (_recording) continue;
+
+                // Arrêt silencieux demandé par Muse (conversation.stop(silent=true)) -> zéro TTS ni bye-bye
+                if (_silentStopRequested)
+                {
+                    _silentStopRequested = false;
+                    _stopConversationRequested = false;
+                    AppendLog($"Suppressed reply after silent conversation.stop: {reply.Text}");
+                    _agentBusy = false;
+                    Ui(() =>
+                    {
+                        if (!_recording)
+                        {
+                            _renderer.CaptionText = "";
+                            _renderer.CallState = MuseCallState.Idle;
+                            _renderer.StatusText = _wakeListener is not null
+                                ? "En ligne — dis « Hey Patate » ou appuie"
+                                : "En ligne — appuie pour parler";
+                        }
+                    });
+                    ResumeWakeWordIfIdle();
+                    continue;
+                }
 
                 // Ignore silencieusement [SILENCE] (bruit de fond / hallucination Whisper) ou ponctuation seule
                 if (IsNoiseOnlyReply(reply.Text))
@@ -1033,7 +1074,7 @@ internal sealed class MuseTabletForm : Form
                 break;
             case SettingsHitKind.PendingDeliver:
                 _renderer.SettingsOpen = false;
-                TryDeliverPendingRoutine(playChime: true);
+                TryDeliverPendingRoutine(playChime: false);
                 break;
             case SettingsHitKind.PendingDismiss:
                 DismissPendingFromPanel();
@@ -1324,6 +1365,8 @@ internal sealed class MuseTabletForm : Form
     {
         try
         {
+            _silentStopRequested = false;
+            _stopConversationRequested = false;
             await link.SendRoutinePromptAsync(routine, fromPending, _appCts.Token).ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -1554,7 +1597,7 @@ internal sealed class MuseTabletForm : Form
 
         if (!_recording && !_agentBusy)
         {
-            if (TryDeliverPendingRoutine(playChime: true))
+            if (TryDeliverPendingRoutine(playChime: false))
             {
                 return;
             }
@@ -1668,7 +1711,9 @@ internal sealed class MuseTabletForm : Form
         int delayBeforeMicMs = 0,
         double noSpeechTimeoutSeconds = 10.0,
         bool isFollowUp = false,
-        bool isQuestionFollowUp = false)
+        bool isQuestionFollowUp = false,
+        byte[]? wakePrefixPcm16k = null,
+        float wakeScore = 1.0f)
     {
         if (_recording) return;
         if (MuseAudioRecovery.IsRecoveryInProgress)
@@ -1684,11 +1729,33 @@ internal sealed class MuseTabletForm : Form
             return;
         }
 
+        bool fromWakeWord = wakePrefixPcm16k is { Length: > 0 };
+        int captureSampleRate = _wakeListener is not null ? OpenWakeWordEngine.SampleRate : MuseVoiceCall.SampleRate;
+        bool expectPcWakeVerify = fromWakeWord && MuseAudioSelection.PcSttEnabled && captureSampleRate == OpenWakeWordEngine.SampleRate;
+
+        // Si le wake word vient du mode PC désactivé avec un score trop faible (hors seuil strict), on rejette sans bruit
+        if (fromWakeWord && !MuseAudioSelection.PcSttEnabled && wakeScore < _wakeThreshold)
+        {
+            AppendLog($"WakeWord weak score={wakeScore:F3} < threshold={_wakeThreshold:F2} (PC STT disabled) -> ignored");
+            ResumeWakeWordIfIdle();
+            return;
+        }
+
+        // Si PC STT désactivé et message orange en attente : on le délivre immédiatement sans bip
+        if (fromWakeWord && !expectPcWakeVerify && TryDeliverPendingRoutine(playChime: false))
+        {
+            return;
+        }
+
         _recording = true;
         _stopConversationRequested = false;
+        _silentStopRequested = false;
         _isFollowUpListening = isFollowUp;
         _heardSpeechInRecording = false;
-        InterruptSpeech();
+        if (!expectPcWakeVerify)
+        {
+            InterruptSpeech();
+        }
         using var recCts = CancellationTokenSource.CreateLinkedTokenSource(_appCts.Token);
         _recordCts = recCts;
         var finishTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1702,17 +1769,23 @@ internal sealed class MuseTabletForm : Form
         double peakRms = 0.0;
         DateTime lastSpeechUtc = DateTime.UtcNow;
         DateTime recordStartUtc = DateTime.UtcNow;
+        bool wakeRejectedByPc = false;
+        bool deliveredPendingAfterWake = false;
 
-        Ui(() =>
+        // En mode vérification wake word sur PC STT, on reste visuellement discret pendant les ~200 ms de vérif :
+        // zéro réveil d'écran ni halo sur faux positif !
+        if (!expectPcWakeVerify)
         {
-            _renderer.WakeUp(_clock.Elapsed);
-            _renderer.CallState = MuseCallState.Listening;
-            _renderer.StatusText = isFollowUp
-                ? (isQuestionFollowUp ? $"{_renderer.MuseName} attend ta réponse…" : $"{_renderer.MuseName} t'écoute encore…")
-                : $"Parle à {_renderer.MuseName}… (appuie pour envoyer)";
-        });
+            Ui(() =>
+            {
+                _renderer.WakeUp(_clock.Elapsed);
+                _renderer.CallState = MuseCallState.Listening;
+                _renderer.StatusText = isFollowUp
+                    ? (isQuestionFollowUp ? $"{_renderer.MuseName} attend ta réponse…" : $"{_renderer.MuseName} t'écoute encore…")
+                    : $"Parle à {_renderer.MuseName}… (appuie pour envoyer)";
+            });
+        }
 
-        int captureSampleRate = _wakeListener is not null ? OpenWakeWordEngine.SampleRate : MuseVoiceCall.SampleRate;
         // Tap / Hey Patate : 2 trames (160 ms) >= 320 RMS ; écoute de suivi : 3 trames (240 ms) >= 480 RMS (évite les bruits ambiants sans bloquer une vraie voix)
         int requiredConsecutiveFrames = isFollowUp
             ? (_wakeListener is not null ? 3 : 5)
@@ -1727,7 +1800,10 @@ internal sealed class MuseTabletForm : Form
             Interlocked.Increment(ref capturedFrames);
             double rms = ComputeMicRms(pcm);
             if (rms > peakRms) peakRms = rms;
-            _renderer.TargetRms = Math.Clamp(rms / 4000.0, 0.0, 1.0);
+            if (!expectPcWakeVerify || pcStt is { IsWakeVerificationPending: false })
+            {
+                _renderer.TargetRms = Math.Clamp(rms / 4000.0, 0.0, 1.0);
+            }
 
             if (rms >= speechRmsThreshold)
             {
@@ -1760,7 +1836,7 @@ internal sealed class MuseTabletForm : Form
 
         try
         {
-            // Tente la connexion WebSocket rapide (< 350 ms) au serveur STT PC CUDA en parallèle du délai bip
+            // Tente la connexion WebSocket rapide (< 350 ms) au serveur STT PC CUDA (avec verify_wake si déclenché par Hey Patate)
             Task<MusePcSttSession?> pcSttConnectTask = (MuseAudioSelection.PcSttEnabled && captureSampleRate == OpenWakeWordEngine.SampleRate)
                 ? MusePcSttSession.TryConnectAsync(
                     MuseAudioSelection.PcSttUrl,
@@ -1770,7 +1846,8 @@ internal sealed class MuseTabletForm : Form
                     silenceEndMs: 950.0,
                     connectTimeoutMs: 350,
                     log: AppendLog,
-                    ct: recCts.Token)
+                    ct: recCts.Token,
+                    wakePrefixPcm16k: expectPcWakeVerify ? wakePrefixPcm16k : null)
                 : Task.FromResult<MusePcSttSession?>(null);
 
             if (delayBeforeMicMs > 0)
@@ -1778,8 +1855,69 @@ internal sealed class MuseTabletForm : Form
                 await Task.Delay(delayBeforeMicMs, recCts.Token).ConfigureAwait(false);
             }
             pcStt = await pcSttConnectTask.ConfigureAwait(false);
+
+            // Repli si le PC est éteint / injoignable après un trigger wake word
+            if (pcStt is null && expectPcWakeVerify)
+            {
+                if (wakeScore < _wakeThreshold)
+                {
+                    wakeRejectedByPc = true;
+                    AppendLog($"WakeWord weak score={wakeScore:F3} < fallback threshold={_wakeThreshold:F2} (PC STT offline) -> discarded silently");
+                    return;
+                }
+
+                var pendingCheckTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Ui(() => pendingCheckTcs.TrySetResult(TryDeliverPendingRoutine(playChime: false)));
+                if (await pendingCheckTcs.Task.ConfigureAwait(false))
+                {
+                    deliveredPendingAfterWake = true;
+                    return;
+                }
+
+                expectPcWakeVerify = false;
+                InterruptSpeech();
+                Ui(() =>
+                {
+                    _renderer.WakeUp(_clock.Elapsed);
+                    _renderer.CallState = MuseCallState.Listening;
+                    _renderer.StatusText = $"Parle à {_renderer.MuseName}… (appuie pour envoyer)";
+                });
+            }
+
             if (pcStt is not null)
             {
+                int wakeHandled = 0;
+                void HandleWakeRejected(string rejectedText)
+                {
+                    if (Interlocked.Exchange(ref wakeHandled, 1) != 0) return;
+                    wakeRejectedByPc = true;
+                    AppendLog($"WakeWord rejected by PC STT: \"{rejectedText}\"");
+                    try { recCts.Cancel(); } catch { }
+                }
+                void HandleWakeConfirmed(string confirmedText)
+                {
+                    if (Interlocked.Exchange(ref wakeHandled, 1) != 0) return;
+                    AppendLog($"WakeWord confirmed by PC STT: \"{confirmedText}\"");
+                    Ui(() =>
+                    {
+                        if (TryDeliverPendingRoutine(playChime: false))
+                        {
+                            deliveredPendingAfterWake = true;
+                            try { recCts.Cancel(); } catch { }
+                            return;
+                        }
+                        InterruptSpeech();
+                        _renderer.WakeUp(_clock.Elapsed);
+                        _renderer.CallState = MuseCallState.Listening;
+                        _renderer.StatusText = $"Parle à {_renderer.MuseName}… (appuie pour envoyer)";
+                        _canvas.Invalidate();
+                    });
+                }
+
+                pcStt.WakeRejected += HandleWakeRejected;
+                pcStt.WakeConfirmed += HandleWakeConfirmed;
+                if (pcStt.WasWakeRejected) HandleWakeRejected(pcStt.WakeVerificationText);
+                else if (pcStt.WasWakeConfirmed) HandleWakeConfirmed(pcStt.WakeVerificationText);
                 pcStt.PartialReceived += partial =>
                 {
                     if (string.IsNullOrWhiteSpace(partial) || string.Equals(partial, lastLiveTranscript, StringComparison.Ordinal))
@@ -1919,6 +2057,11 @@ internal sealed class MuseTabletForm : Form
             byte[] recordedPcm;
             lock (bufLock) { recordedPcm = pcmBuffer.ToArray(); }
 
+            if (pcStt is { WasWakeRejected: true } || wakeRejectedByPc || deliveredPendingAfterWake)
+            {
+                return;
+            }
+
             if (!heardSpeech || recordedPcm.Length < captureSampleRate / 2)
             {
                 AppendLog($"Recording discarded: isFollowUp={isFollowUp} heard={heardSpeech} frames={Volatile.Read(ref capturedFrames)} bytes={recordedPcm.Length} peakRms={peakRms:F1}");
@@ -1940,6 +2083,11 @@ internal sealed class MuseTabletForm : Form
                 MusePcSttFinalResult? finalStt = await pcStt.FinishAndWaitFinalAsync(recCts.Token).ConfigureAwait(false);
                 if (finalStt is not null)
                 {
+                    if (string.Equals(finalStt.Reason, "wake_rejected", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AppendLog("WakeWord rejected on final PC STT result -> silent standby");
+                        return;
+                    }
                     if (string.IsNullOrWhiteSpace(finalStt.Text) || IsNoiseOnlyReply(finalStt.Text))
                     {
                         AppendLog($"PcStt discarded empty/noise ({finalStt.Reason}, {finalStt.ElapsedMs}ms, peakRms={peakRms:F1})");
@@ -1972,6 +2120,8 @@ internal sealed class MuseTabletForm : Form
             }
 
             // 2. Fallback transparent (PC éteint ou mode « Muse direct ») : envoi WAV direct à Muse + archive 24 h tablette
+            // Si déclenché par wake word, on préfixe le WAV par le pré-buffer (~2,5 s) et on demande à Muse d'appeler
+            // conversation.stop(silent=true) si « Hey Patate » n'est pas entendu au début !
             Ui(() =>
             {
                 _lastAgentActivityUtc = DateTime.UtcNow;
@@ -1980,15 +2130,27 @@ internal sealed class MuseTabletForm : Form
             });
 
             _lastSentWasFollowUp = isFollowUp;
-            byte[] cleanPcm = MuseVoiceNoteClient.NormalizeVoicePcm16(recordedPcm, captureSampleRate);
+            byte[] pcmForMuse = recordedPcm;
+            bool verifyWakeInMuse = false;
+            if (fromWakeWord && captureSampleRate == OpenWakeWordEngine.SampleRate && wakePrefixPcm16k is { Length: > 0 })
+            {
+                pcmForMuse = new byte[wakePrefixPcm16k.Length + recordedPcm.Length];
+                Buffer.BlockCopy(wakePrefixPcm16k, 0, pcmForMuse, 0, wakePrefixPcm16k.Length);
+                Buffer.BlockCopy(recordedPcm, 0, pcmForMuse, wakePrefixPcm16k.Length, recordedPcm.Length);
+                verifyWakeInMuse = true;
+            }
+            byte[] cleanPcm = MuseVoiceNoteClient.NormalizeVoicePcm16(pcmForMuse, captureSampleRate);
             byte[] wav = MuseVoiceNoteClient.BuildWavPcm16Mono(cleanPcm, captureSampleRate);
             _voiceHistory.TrySaveVoiceNote(wav, peakRms, MuseAudioSelection.PcSttEnabled ? "muse-fallback" : "muse-direct");
-            await link.SendVoiceNoteAsync(wav, recCts.Token).ConfigureAwait(false);
+            await link.SendVoiceNoteAsync(wav, verifyWakeWordInAudio: verifyWakeInMuse, ct: recCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
-            _agentBusy = false;
-            Ui(() => _renderer.CallState = MuseCallState.Idle);
+            if (!wakeRejectedByPc && !deliveredPendingAfterWake)
+            {
+                _agentBusy = false;
+                Ui(() => _renderer.CallState = MuseCallState.Idle);
+            }
         }
         catch (Exception ex)
         {

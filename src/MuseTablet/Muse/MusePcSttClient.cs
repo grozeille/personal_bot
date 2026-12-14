@@ -32,12 +32,19 @@ internal sealed class MusePcSttSession : IAsyncDisposable
     private int _endSent;
 
     public event Action<string>? PartialReceived;
+    public event Action<string>? WakeConfirmed;
+    public event Action<string>? WakeRejected;
     public Task<MusePcSttFinalResult?> FinalResultTask => _finalTcs.Task;
     public bool IsFinished => _finalTcs.Task.IsCompleted;
+    public bool IsWakeVerificationPending { get; private set; }
+    public bool WasWakeConfirmed { get; private set; }
+    public bool WasWakeRejected { get; private set; }
+    public string WakeVerificationText { get; private set; } = "";
 
-    private MusePcSttSession(ClientWebSocket ws)
+    private MusePcSttSession(ClientWebSocket ws, bool verifyWake)
     {
         _ws = ws;
+        IsWakeVerificationPending = verifyWake;
         _sendTask = Task.Run(() => RunSendLoopAsync(_cts.Token));
         _recvTask = Task.Run(() => RunRecvLoopAsync(_cts.Token));
     }
@@ -50,13 +57,15 @@ internal sealed class MusePcSttSession : IAsyncDisposable
         double silenceEndMs = 950.0,
         int connectTimeoutMs = 350,
         Action<string>? log = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        byte[]? wakePrefixPcm16k = null)
     {
         if (string.IsNullOrWhiteSpace(wsUrl) || !Uri.TryCreate(wsUrl.Trim(), UriKind.Absolute, out Uri? uri))
         {
             return null;
         }
 
+        bool verifyWake = wakePrefixPcm16k is { Length: > 0 };
         var ws = new ClientWebSocket();
         try
         {
@@ -69,12 +78,26 @@ internal sealed class MusePcSttSession : IAsyncDisposable
                 type = "start",
                 language = "fr",
                 is_follow_up = isFollowUp,
+                verify_wake = verifyWake,
+                wake_prefix_bytes = verifyWake ? wakePrefixPcm16k!.Length : 0,
                 speech_rms_threshold = speechRmsThreshold,
                 silence_end_ms = silenceEndMs,
                 no_speech_timeout_ms = noSpeechTimeoutSeconds * 1000.0,
             });
             await ws.SendAsync(startJson, WebSocketMessageType.Text, endOfMessage: true, connectCts.Token).ConfigureAwait(false);
-            return new MusePcSttSession(ws);
+
+            // Envoie immédiatement le pré-buffer wake word (~2,5 s) en blocs de 8 Ko pour déclencher la vérif Whisper sans délai
+            if (verifyWake)
+            {
+                const int chunkSize = 8192;
+                for (int offset = 0; offset < wakePrefixPcm16k!.Length; offset += chunkSize)
+                {
+                    int len = Math.Min(chunkSize, wakePrefixPcm16k.Length - offset);
+                    await ws.SendAsync(new ArraySegment<byte>(wakePrefixPcm16k, offset, len), WebSocketMessageType.Binary, endOfMessage: true, connectCts.Token).ConfigureAwait(false);
+                }
+            }
+
+            return new MusePcSttSession(ws, verifyWake);
         }
         catch (Exception ex)
         {
@@ -190,7 +213,23 @@ internal sealed class MusePcSttSession : IAsyncDisposable
             string? type = root.TryGetProperty("type", out JsonElement tEl) ? tEl.GetString() : null;
             string text = root.TryGetProperty("text", out JsonElement txtEl) ? (txtEl.GetString() ?? "") : "";
 
-            if (string.Equals(type, "partial", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(type, "wake_confirmed", StringComparison.OrdinalIgnoreCase))
+            {
+                IsWakeVerificationPending = false;
+                WasWakeConfirmed = true;
+                WakeVerificationText = text.Trim();
+                WakeConfirmed?.Invoke(WakeVerificationText);
+            }
+            else if (string.Equals(type, "wake_rejected", StringComparison.OrdinalIgnoreCase))
+            {
+                IsWakeVerificationPending = false;
+                WasWakeRejected = true;
+                WakeVerificationText = text.Trim();
+                long ms = root.TryGetProperty("ms", out JsonElement msEl) && msEl.TryGetInt64(out long m) ? m : 0;
+                WakeRejected?.Invoke(WakeVerificationText);
+                _finalTcs.TrySetResult(new MusePcSttFinalResult("", ms, 0, "wake_rejected"));
+            }
+            else if (string.Equals(type, "partial", StringComparison.OrdinalIgnoreCase))
             {
                 if (!string.IsNullOrWhiteSpace(text))
                 {

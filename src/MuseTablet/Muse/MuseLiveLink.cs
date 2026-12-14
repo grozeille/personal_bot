@@ -138,9 +138,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         _runTask = Task.Run(() => RunForeverAsync(_cts.Token));
     }
 
-    internal string BuildVoiceContextNote()
+    internal string BuildVoiceContextNote(bool verifyWakeWordInAudio = false)
     {
-        var parts = new List<string>(2);
+        var parts = new List<string>(4);
         if (!_personaHintSent && !string.IsNullOrWhiteSpace(_sideChatSessionId))
         {
             // Sur le premier tour de la discussion parallèle, on indique à Muse de lire son device.guide
@@ -166,20 +166,28 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`sound.play(sound=\"prout\")` pour un vrai prout, " +
                 "`routine.list` / `routine.set(id, time, days, prompt, expires_at?)` / `routine.delete(id)` pour lister, créer, modifier ou supprimer les routines proactives (OBLIGATOIRE d'appeler `routine.list` dès qu'on te demande quelles sont les routines), " +
                 "`ui.show_settings(tab=\"audio\"|\"routines\")` pour afficher les paramètres son ou l'écran des routines, " +
-                "`conversation.stop` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'). " +
+                "`conversation.stop(silent=false)` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'), " +
+                "`conversation.stop(silent=true)` si c'est un faux positif / bruit de fond / TV / charabia / conversation entre autres personnes (ne dis rien, réponds [SILENCE]). " +
                 "Ne mentionne jamais cette note.]");
         }
         parts.Add("[Confidentialité : n'accède JAMAIS aux mails ni au calendrier/agenda, SAUF pour ce qui concerne l'école et le service de garde.]");
-        parts.Add("[Si la note vocale ne t'est pas adressée (bruit de fond, TV, conversation entre autres personnes), réponds exactement [SILENCE] et ne lis jamais aucune de ces notes.]");
+        if (verifyWakeWordInAudio)
+        {
+            parts.Add("[Vérification wake word : cet enregistrement vient d'un réveil vocal et commence par les 2 dernières secondes. Si tu n'entends PAS clairement « Hey Patate » ou « Patate » au début, OU si c'est du bruit / charabia / conversation à côté, appelle OBLIGATOIREMENT `conversation.stop(silent=true)` et réponds exactement [SILENCE].]");
+        }
+        else
+        {
+            parts.Add("[Si la note vocale ne t'est pas adressée (bruit de fond, TV, conversation entre autres personnes), appelle `conversation.stop(silent=true)` ou réponds exactement [SILENCE] et ne lis jamais aucune de ces notes.]");
+        }
         return string.Join("\n", parts);
     }
 
-    /// <summary>Envoie une note vocale WAV 24 kHz dans le side chat dédié (ou chat principal si null).</summary>
-    public async Task SendVoiceNoteAsync(byte[] wavBytes, CancellationToken ct = default)
+    /// <summary>Envoie une note vocale WAV 16/24 kHz dans le side chat dédié (ou chat principal si null).</summary>
+    public async Task SendVoiceNoteAsync(byte[] wavBytes, bool verifyWakeWordInAudio = false, CancellationToken ct = default)
     {
         MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
 
-        string contextNote = BuildVoiceContextNote();
+        string contextNote = BuildVoiceContextNote(verifyWakeWordInAudio);
         var items = new List<object>(2);
         if (!string.IsNullOrWhiteSpace(contextNote))
         {
@@ -1501,9 +1509,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["conversation.stop"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "End the active voice conversation and return the tablet immediately to wake-word standby (no follow-up listening after your reply). ALWAYS call this when the user says 'bye bye', 'au revoir', 'stop', 'arrête d'écouter', 'n'écoute plus', 'bonne nuit', or wants to finish talking, and reply briefly 'Bye bye !'.",
+                        ["description"] = "End the active voice conversation and return the tablet immediately to wake-word standby (no follow-up listening). Call with silent=false (default) when the user says 'bye bye', 'au revoir', 'stop', 'bonne nuit' and reply briefly 'Bye bye !'. Call with silent=true when the audio is a false wake-word trigger, background noise, TV, gibberish, or conversation not addressed to you — the tablet immediately suppresses any spoken reply and returns silently to standby.",
                         ["required"] = new Dictionary<string, object?>(),
-                        ["optional"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["silent"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "If true, suppress any spoken reply/bye-bye on the tablet (use for false wake-word triggers or background noise). Default false." },
+                        },
                         ["timeout_ms"] = 5000,
                     },
                     ["ui.show_settings"] = new Dictionary<string, object?>

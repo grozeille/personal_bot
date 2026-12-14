@@ -24,6 +24,7 @@ internal sealed class MuseWakeWordListener : IDisposable
     private readonly OpenWakeWordEngine _engine;
     private readonly string? _debugWavDir;
     private readonly Queue<byte[]> _debugRing = new(DebugRingChunkCapacity + 1);
+    private readonly Queue<byte[]> _rawWakeRing = new(DebugRingChunkCapacity + 1);
     private readonly object _micLock = new();
     private readonly ManualResetEventSlim _stoppedEvent = new(true);
     private readonly Channel<byte[]> _chunks = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(24)
@@ -66,7 +67,7 @@ internal sealed class MuseWakeWordListener : IDisposable
     public bool IsListening => _mode == ModeWakeWord && _waveIn is not null;
     public bool HasLiveSignal => HasRecentFrames(2.0) && Volatile.Read(ref _consecutiveZeroFrames) < 18;
 
-    public event Action<float>? WakeDetected;
+    public event Action<float, byte[]>? WakeDetected;
     public event Action<string>? MicDeadDetected;
     public event Action<string>? LogMessage;
 
@@ -337,6 +338,7 @@ internal sealed class MuseWakeWordListener : IDisposable
                     AccumulateRawHealth(chunk);
                 }
                 UpdateAmbientPresence(chunk);
+                AppendRawWakeRing(chunk);
                 ApplySoftGainInPlace(chunk, WakeInputGain);
                 AppendDebugRing(chunk);
                 long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -373,11 +375,15 @@ internal sealed class MuseWakeWordListener : IDisposable
                     LogMessage?.Invoke($"WakeWord debug wav saved: {Path.GetFileName(savedWav)}");
                 }
 
+                // Snapshot du pré-buffer brut (~2,56 s contenant « Hey Patate ») avant nettoyage
+                byte[] wakePcmSnapshot = SnapshotRawWakeRing();
+
                 // Coupe immédiatement le wake word en logiciel avant de notifier l'UI
                 _mode = ModeMuted;
                 _engine.Reset();
                 _debugRing.Clear();
-                WakeDetected?.Invoke(score);
+                _rawWakeRing.Clear();
+                WakeDetected?.Invoke(score, wakePcmSnapshot);
             }
         }
         catch (OperationCanceledException)
@@ -526,6 +532,32 @@ internal sealed class MuseWakeWordListener : IDisposable
                 }
             }
         }
+    }
+
+    private void AppendRawWakeRing(byte[] rawChunk)
+    {
+        byte[] copy = new byte[rawChunk.Length];
+        Buffer.BlockCopy(rawChunk, 0, copy, 0, rawChunk.Length);
+        _rawWakeRing.Enqueue(copy);
+        while (_rawWakeRing.Count > DebugRingChunkCapacity)
+        {
+            _rawWakeRing.Dequeue();
+        }
+    }
+
+    private byte[] SnapshotRawWakeRing()
+    {
+        if (_rawWakeRing.Count == 0) return Array.Empty<byte>();
+        int totalBytes = 0;
+        foreach (byte[] c in _rawWakeRing) totalBytes += c.Length;
+        byte[] pcm = new byte[totalBytes];
+        int offset = 0;
+        foreach (byte[] c in _rawWakeRing)
+        {
+            Buffer.BlockCopy(c, 0, pcm, offset, c.Length);
+            offset += c.Length;
+        }
+        return pcm;
     }
 
     internal void AppendDebugRing(byte[] chunk)

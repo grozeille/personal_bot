@@ -1191,7 +1191,7 @@ public sealed class MuseProtocolAndClientTests
         Assert.Contains("conversation.stop", MuseCredentialStore.DefaultGuideMarkdown);
         Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
         int stopCount = 0;
-        tools.StopConversationRequested += () => stopCount++;
+        tools.StopConversationRequested += _ => stopCount++;
         var stopRes = await tools.TryExecuteAsync("conversation.stop", p3.RootElement, CancellationToken.None);
         Assert.Equal(true, stopRes!["ok"]);
         Assert.Equal(1, stopCount);

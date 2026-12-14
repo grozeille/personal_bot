@@ -55,7 +55,7 @@ internal sealed class MuseDeviceTools
     public event Action<MuseVideoDisplayRequest>? VideoRequested;
     public event Action<MuseSoundEffectRequest>? SoundRequested;
     public event Action<MuseCameraCaptureResult>? CameraPhotoCaptured;
-    public event Action? StopConversationRequested;
+    public event Action<bool>? StopConversationRequested;
     public event Action<string?>? SettingsRequested;
 
     public MuseDeviceTools(
@@ -212,11 +212,17 @@ internal sealed class MuseDeviceTools
                 return await HandleHeadMoveAsync(paramsEl, ct).ConfigureAwait(false);
 
             case "conversation.stop":
-                StopConversationRequested?.Invoke();
+            {
+                bool silent = ReadBool(paramsEl, "silent") ?? false;
+                StopConversationRequested?.Invoke(silent);
                 return Ok(new Dictionary<string, object?>
                 {
-                    ["message"] = "Écoute de suivi arrêtée : la tablette repassera en veille 'Hey Patate' dès la fin de ta réponse (dis simplement 'Bye bye !').",
+                    ["silent"] = silent,
+                    ["message"] = silent
+                        ? "Arrêt silencieux activé (faux positif / bruit de fond) : la tablette coupe tout son et repasse en veille immédiatement. Réponds exactement [SILENCE] sans rien dire."
+                        : "Écoute de suivi arrêtée : la tablette repassera en veille 'Hey Patate' dès la fin de ta réponse (dis simplement 'Bye bye !').",
                 });
+            }
 
             case "ui.show_settings":
             {

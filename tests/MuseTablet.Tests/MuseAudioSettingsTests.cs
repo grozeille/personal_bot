@@ -660,11 +660,39 @@ public sealed class MuseAudioSettingsTests
             string note = link.BuildVoiceContextNote();
             Assert.Contains("routine.list", note);
             Assert.Contains("ui.show_settings", note);
+            Assert.Contains("conversation.stop(silent=true)", note);
+
+            string wakeNote = link.BuildVoiceContextNote(verifyWakeWordInAudio: true);
+            Assert.Contains("Vérification wake word", wakeNote);
+            Assert.Contains("conversation.stop(silent=true)", wakeNote);
         }
         finally
         {
             DeleteTempDir(dir);
         }
+    }
+
+    [Fact]
+    public async Task ConversationStop_SilentFlag_PassedThroughEventAndRegisterSchema()
+    {
+        var tools = new MuseDeviceTools();
+        var received = new List<bool>();
+        tools.StopConversationRequested += silent => received.Add(silent);
+
+        using (var d1 = JsonDocument.Parse("{}"))
+        {
+            var r1 = await tools.TryExecuteAsync("conversation.stop", d1.RootElement, CancellationToken.None);
+            Assert.Equal(true, r1!["ok"]);
+        }
+        using (var d2 = JsonDocument.Parse("""{"silent":true}"""))
+        {
+            var r2 = await tools.TryExecuteAsync("conversation.stop", d2.RootElement, CancellationToken.None);
+            Assert.Equal(true, r2!["ok"]);
+        }
+
+        Assert.Equal(new[] { false, true }, received);
+        string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r1", "n1", "Patate"));
+        Assert.Contains("\"silent\"", regJson);
     }
 
     private static string NewTempDir() =>
