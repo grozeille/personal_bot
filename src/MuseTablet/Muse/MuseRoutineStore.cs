@@ -517,7 +517,7 @@ internal sealed class MuseRoutineStore
         ExpiresAt = "20:00",
         RequireLight = true,
         Enabled = true,
-        Prompt = "Cherche sur le web s'il y a de nouveaux dessins animés, animés ou nouveaux épisodes disponibles EN FRANÇAIS (audio VF obligatoire, JAMAIS uniquement en anglais ni en VOSTFR) sur Netflix ou Crunchyroll, adaptés pour une enfant de 7 ans (elle regarde aussi Demon Slayer malgré l'action). Vérifie d'abord ta mémoire/tes notes sur ses préférences de dessins animés et exclus tout titre qu'elle a dit ne pas aimer ou déjà vu. Annonce-lui en 2 phrases joyeuses 1 ou 2 pépites en VF et demande si ça lui plaît ; dès qu'elle dit qu'elle aime ou n'aime pas un titre, note-le durablement dans ta mémoire pour les prochaines fois.",
+        Prompt = "Cherche sur le web s'il y a de nouveaux dessins animés, animés ou nouveaux épisodes disponibles EN FRANÇAIS (audio VF obligatoire, JAMAIS uniquement en anglais ni en VOSTFR) sur Netflix ou Crunchyroll, adaptés pour une enfant de 7 ans (elle adore déjà Demon Slayer et The Apothecary Diaries / Les Carnets de l'apothicaire). Vérifie d'abord ta mémoire/tes notes sur ses préférences de dessins animés et exclus tout titre qu'elle a dit ne pas aimer ou déjà vu. Annonce-lui en 2 phrases joyeuses 1 ou 2 pépites en VF et demande si ça lui plaît ; dès qu'elle dit qu'elle aime ou n'aime pas un titre, note-le durablement dans ta mémoire pour les prochaines fois.",
     };
 
     internal static string SanitizeId(string? raw)

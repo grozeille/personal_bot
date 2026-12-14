@@ -480,6 +480,7 @@ public sealed class MuseAudioSettingsTests
             Assert.Contains("Crunchyroll", anime.Prompt);
             Assert.Contains("VF", anime.Prompt);
             Assert.Contains("Demon Slayer", anime.Prompt);
+            Assert.Contains("Apothecary Diaries", anime.Prompt);
 
             // 2. Passé 09:00 -> briefing-matin n'est plus déclenchable même si window_minutes=45
             DateTime monday901 = new(2026, 12, 14, 9, 1, 0);
