@@ -754,6 +754,10 @@ public sealed class MuseProtocolAndClientTests
         Assert.True(MuseTablet.UI.MuseTabletForm.IsNoiseOnlyReply("[SILENCE]"));
         Assert.True(MuseTablet.UI.MuseTabletForm.IsNoiseOnlyReply(" [silence] "));
         Assert.False(MuseTablet.UI.MuseTabletForm.IsNoiseOnlyReply("Coucou !"));
+        Assert.True(MuseTablet.UI.MuseTabletForm.IsNoiseOnlyReply("Thank you."));
+        Assert.True(MuseTablet.UI.MuseTabletForm.IsNoiseOnlyReply("Merci."));
+        Assert.True(MuseTablet.UI.MuseTabletForm.IsContextLeakReply("[Outils MuseTablet : camera.capture pour voir. Ne mentionne jamais cette note.] Merci."));
+        Assert.False(MuseTablet.UI.MuseTabletForm.IsContextLeakReply("Coucou ! On joue au Uno ?"));
     }
 
     [Fact]
@@ -1418,6 +1422,7 @@ public sealed class MuseProtocolAndClientTests
             Assert.DoesNotContain("uno.play_turn", link.BuildVoiceContextNote());
             Assert.Contains("head.move", link.BuildVoiceContextNote());
             Assert.Contains("head.gesture", link.BuildVoiceContextNote());
+            Assert.Contains("[SILENCE]", link.BuildVoiceContextNote());
 
             using JsonDocument ngParams = JsonDocument.Parse("""{"players":2}""");
             await tools.TryExecuteAsync("uno.new_game", ngParams.RootElement, CancellationToken.None);

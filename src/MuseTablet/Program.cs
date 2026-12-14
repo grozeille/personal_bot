@@ -30,7 +30,7 @@ internal static class Program
         bool startWithAvatar = args.Contains("--avatar");
         string displayName = ReadOption(args, "--name") ?? "Patate";
         bool wakeWordEnabled = !args.Contains("--no-wake-word");
-        float wakeThreshold = ParseRange(ReadOption(args, "--wake-threshold"), 0.05f, 0.99f, 0.52f);
+        float wakeThreshold = ParseRange(ReadOption(args, "--wake-threshold"), 0.05f, 0.99f, 0.70f);
         float pitchFactor = ParseRange(ReadOption(args, "--pitch"), 0.5f, 2.0f, MuseVoiceNoteClient.DefaultPitchFactor);
         float robotMix = ParseRange(ReadOption(args, "--robot"), 0.0f, 1.0f, MuseVoiceNoteClient.DefaultRobotMix);
         Size? windowSize = ParseSize(ReadOption(args, "--size"));
@@ -58,7 +58,7 @@ internal static class Program
 
         if (ReadOption(args, "--test-wake") is { } pcmPath && File.Exists(pcmPath))
         {
-            using var engine = OpenWakeWordEngine.CreateDefault(store.StateDirectory, threshold: wakeThreshold, patience: 2);
+            using var engine = OpenWakeWordEngine.CreateDefault(store.StateDirectory, threshold: wakeThreshold, patience: 3);
             byte[] raw = File.ReadAllBytes(pcmPath);
             // Pad 0.8s silence before and 0.4s after (same as Python evaluation)
             byte[] padPre = new byte[(int)(0.8 * OpenWakeWordEngine.SampleRate) * 2];

@@ -93,7 +93,7 @@ internal sealed class MuseTabletForm : Form
         float pitchFactor = MuseVoiceNoteClient.DefaultPitchFactor,
         float robotMix = MuseVoiceNoteClient.DefaultRobotMix,
         bool wakeWordEnabled = true,
-        float wakeThreshold = 0.52f,
+        float wakeThreshold = 0.70f,
         string displayName = "Patate",
         string? updateSource = null)
     {
@@ -311,7 +311,7 @@ internal sealed class MuseTabletForm : Form
         if (!_wakeWordEnabled || _wakeListener is not null) return;
         try
         {
-            const int wakePatience = 2;
+            const int wakePatience = 3;
             var engine = OpenWakeWordEngine.CreateDefault(_store.StateDirectory, threshold: _wakeThreshold, patience: wakePatience);
             string wakeDebugDir = Path.Combine(_store.StateDirectory, "wake-debug");
             var listener = new MuseWakeWordListener(engine, wakeDebugDir);
@@ -506,7 +506,7 @@ internal sealed class MuseTabletForm : Form
 
         link.TranscriptUpdated += (_, text, _) => Ui(() =>
         {
-            if (IsUnsupportedLanguageReply(text)) return;
+            if (IsUnsupportedLanguageReply(text) || IsContextLeakReply(text)) return;
             _lastAgentActivityUtc = DateTime.UtcNow;
             if (!_faceDown)
             {
@@ -583,6 +583,25 @@ internal sealed class MuseTabletForm : Form
                     {
                         if (!_recording)
                         {
+                            _renderer.CallState = MuseCallState.Idle;
+                            _renderer.StatusText = "En ligne — dis « Hey Patate » ou appuie";
+                        }
+                    });
+                    ResumeWakeWordIfIdle();
+                    continue;
+                }
+
+                // Filet anti-fuite : Muse a lu la note de contexte a voix haute (enregistrement
+                // ambiant non adresse) -> jamais de TTS, retour en veille sans ecoute de suivi.
+                if (IsContextLeakReply(reply.Text))
+                {
+                    AppendLog($"Ignored context-leak reply: {reply.Text}");
+                    _agentBusy = false;
+                    Ui(() =>
+                    {
+                        if (!_recording)
+                        {
+                            _renderer.CaptionText = "";
                             _renderer.CallState = MuseCallState.Idle;
                             _renderer.StatusText = "En ligne — dis « Hey Patate » ou appuie";
                         }
@@ -1218,12 +1237,30 @@ internal sealed class MuseTabletForm : Form
             || (lower.Contains("sorry") && lower.Contains("english, french"));
     }
 
+    internal static bool IsContextLeakReply(string? text)
+    {
+        // Fuite de la note de contexte vocal (injectee a chaque tour) lue a voix haute
+        // par Muse sur un enregistrement ambiant non adresse : signatures inimitables.
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        string lower = text.Trim().ToLowerInvariant();
+        return lower.Contains("outils musetablet")
+            || lower.Contains("ne mentionne jamais cette note")
+            || lower.Contains("ne mentionne pas cette note")
+            || lower.Contains("obligatoire de l'appeler")
+            || lower.Contains("conversation.stop si l'utilisateur dit");
+    }
+
     internal static bool IsNoiseOnlyReply(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return true;
         string trimmed = text.Trim();
         if (trimmed.Equals("[SILENCE]", StringComparison.OrdinalIgnoreCase)
-            || trimmed.Equals("SILENCE", StringComparison.OrdinalIgnoreCase))
+            || trimmed.Equals("SILENCE", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("Thank you.", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("Thank you", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("Thanks.", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("Merci.", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("Merci", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }

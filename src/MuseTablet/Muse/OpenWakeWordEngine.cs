@@ -53,8 +53,8 @@ internal sealed class OpenWakeWordEngine : IDisposable
         byte[] embeddingOnnxBytes,
         byte[] classifierOnnxBytes,
         string modelName = "hey_patate",
-        float threshold = 0.60f,
-        int patience = 2)
+        float threshold = 0.70f,
+        int patience = 3)
     {
         ModelName = modelName;
         Threshold = Math.Clamp(threshold, 0.05f, 0.99f);
@@ -78,7 +78,7 @@ internal sealed class OpenWakeWordEngine : IDisposable
         Reset();
     }
 
-    public static OpenWakeWordEngine CreateDefault(string stateDirectory, float threshold = 0.60f, int patience = 2)
+    public static OpenWakeWordEngine CreateDefault(string stateDirectory, float threshold = 0.70f, int patience = 3)
     {
         byte[] melBytes = LoadResourceOrFile(stateDirectory, "melspectrogram.onnx", "MuseTablet.Models.WakeWord.melspectrogram.onnx");
         byte[] embBytes = LoadResourceOrFile(stateDirectory, "embedding_model.onnx", "MuseTablet.Models.WakeWord.embedding_model.onnx");
