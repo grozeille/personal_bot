@@ -1451,7 +1451,7 @@ internal sealed class MuseTabletForm : Form
                     {
                         if (_recording)
                         {
-                            _renderer.CaptionText = $"🎤 {partial}";
+                            _renderer.CaptionText = $"» {partial}";
                         }
                     });
                 };
@@ -1619,7 +1619,7 @@ internal sealed class MuseTabletForm : Form
                     Ui(() =>
                     {
                         _lastAgentActivityUtc = DateTime.UtcNow;
-                        _renderer.CaptionText = $"🎤 {finalStt.Text}";
+                        _renderer.CaptionText = $"» {finalStt.Text}";
                         _renderer.CallState = MuseCallState.Working;
                         _renderer.StatusText = $"{_renderer.MuseName} réfléchit…";
                     });
