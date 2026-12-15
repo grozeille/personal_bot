@@ -871,6 +871,16 @@ public sealed class MuseAudioSettingsTests
         }
 
         Assert.Equal("Bonjour monde", MuseCanvasRenderer.SanitizeSingleLine("  Bonjour\r\n\t monde \u0007 "));
+
+        // Nettoyage Markdown (complet + partiel en cours de streaming) sans abîmer 2 * 3 ni hey_patate
+        Assert.Equal("Voici un message en gras et en italique !",
+            MuseCanvasRenderer.StripMarkdownForCaption("Voici **un message en gras** et *en italique* !"));
+        Assert.Equal("Titre\n• Point 1 avec code et lien",
+            MuseCanvasRenderer.StripMarkdownForCaption("### Titre\n- Point 1 avec `code` et [lien](https://example.com)"));
+        Assert.Equal("Calcul : 2 * 3 = 6 (hey_patate)",
+            MuseCanvasRenderer.StripMarkdownForCaption("Calcul : 2 * 3 = 6 (hey_patate)"));
+        Assert.Equal("En cours de streaming gras",
+            MuseCanvasRenderer.StripMarkdownForCaption("En cours de streaming **gras"));
     }
 
     private static string NewTempDir() =>

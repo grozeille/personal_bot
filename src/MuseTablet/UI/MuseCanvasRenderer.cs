@@ -1,4 +1,5 @@
 using MuseTablet.Muse;
+using System.Text.RegularExpressions;
 using SkiaSharp;
 using TabletApp.UI;
 
@@ -683,10 +684,10 @@ internal sealed class MuseCanvasRenderer : IDisposable
 
     private void DrawCaptions(SKCanvas canvas, int width, int height, string text)
     {
-        string trimmed = (text ?? "").Trim();
-        if (trimmed.Length > 260) trimmed = "…" + trimmed[^259..];
+        string cleaned = StripMarkdownForCaption(text);
+        if (cleaned.Length > 260) cleaned = "…" + cleaned[^259..];
 
-        var lines = WrapText(trimmed, _captionFont, width - 110f, maxLines: 3);
+        var lines = WrapText(cleaned, _captionFont, width - 110f, maxLines: 3);
         if (lines.Count == 0) return;
         float boxH = 22f + lines.Count * 26f;
         var rect = new SKRect(36f, height - boxH - 18f, width - 36f, height - 18f);
@@ -696,6 +697,40 @@ internal sealed class MuseCanvasRenderer : IDisposable
         {
             canvas.DrawText(lines[i], width * 0.5f, rect.Top + 29f + i * 26f, SKTextAlign.Center, _captionFont, _whitePaint);
         }
+    }
+
+    private static readonly Regex MdImageOrLinkRegex = new(@"!?\[([^\]]+)\]\([^)]*\)", RegexOptions.Compiled);
+    private static readonly Regex MdHeadingRegex = new(@"(?m)^\s*#{1,6}\s+", RegexOptions.Compiled);
+    private static readonly Regex MdQuoteRegex = new(@"(?m)^\s*>\s?", RegexOptions.Compiled);
+    private static readonly Regex MdBulletRegex = new(@"(?m)^\s*[-*+]\s+", RegexOptions.Compiled);
+    private static readonly Regex MdCodeFenceRegex = new(@"```[a-zA-Z0-9_-]*\s*", RegexOptions.Compiled);
+    private static readonly Regex MdBoldItalicStarRegex = new(@"\*{2,3}(.+?)\*{2,3}", RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex MdBoldUnderscoreRegex = new(@"__(.+?)__", RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex MdStrikeRegex = new(@"~~(.+?)~~", RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex MdItalicStarRegex = new(@"(?<!\w)\*(?!\s)(.+?)(?<!\s)\*(?!\w)", RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex MdItalicUnderscoreRegex = new(@"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)", RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex MdDanglingEmphasisRegex = new(@"(\*{2,3}|__|~~|`)", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Retire la syntaxe Markdown (gras, italique, code, titres, liens, puces) pour un affichage propre en sous-titres,
+    /// y compris sur les fragments en cours de streaming où une balise ** n'est pas encore refermée.
+    /// </summary>
+    internal static string StripMarkdownForCaption(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        string s = text.Replace("\r\n", "\n").Replace('\r', '\n');
+        s = MdCodeFenceRegex.Replace(s, "");
+        s = MdImageOrLinkRegex.Replace(s, "$1");
+        s = MdHeadingRegex.Replace(s, "");
+        s = MdQuoteRegex.Replace(s, "");
+        s = MdBulletRegex.Replace(s, "• ");
+        s = MdBoldItalicStarRegex.Replace(s, "$1");
+        s = MdBoldUnderscoreRegex.Replace(s, "$1");
+        s = MdStrikeRegex.Replace(s, "$1");
+        s = MdItalicStarRegex.Replace(s, "$1");
+        s = MdItalicUnderscoreRegex.Replace(s, "$1");
+        s = MdDanglingEmphasisRegex.Replace(s, "");
+        return s.Trim();
     }
 
     private void DrawUnpairedGuide(SKCanvas canvas, int width, int height)
