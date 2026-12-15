@@ -41,10 +41,15 @@ internal sealed class MuseDeviceTools
     private readonly MuseHeadController _head;
     private readonly MuseRoutineStore _routines;
     private readonly MuseUrlSafetyFilter _urlFilter;
+    private readonly MuseImagePrinter _printer;
     private readonly object _unoLock = new();
+    private readonly object _lastImageLock = new();
+    private byte[]? _lastDisplayedImageBytes;
+    private string? _lastDisplayedImageCaption;
 
     public MuseRoutineStore Routines => _routines;
     public MuseUrlSafetyFilter UrlFilter => _urlFilter;
+    public MuseImagePrinter Printer => _printer;
 
     /// <summary>Fournisseurs optionnels branchés par MuseTabletForm sur MuseWebAppOverlay pour diagnostiquer les mini-apps.</summary>
     public Func<int, CancellationToken, Task<MuseWebDiagnostics?>>? WebInitialDiagnosticsWaiter { get; set; }
@@ -75,7 +80,8 @@ internal sealed class MuseDeviceTools
         Func<string, CancellationToken, Task<MuseCameraCaptureResult>>? cameraCapturer = null,
         MuseHeadController? headController = null,
         MuseRoutineStore? routineStore = null,
-        MuseUrlSafetyFilter? urlSafetyFilter = null)
+        MuseUrlSafetyFilter? urlSafetyFilter = null,
+        MuseImagePrinter? imagePrinter = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -90,6 +96,7 @@ internal sealed class MuseDeviceTools
         string stateDir = Path.GetDirectoryName(_appsDir) ?? MuseCredentialStore.DefaultStateDirectory;
         _routines = routineStore ?? new MuseRoutineStore(stateDir);
         _urlFilter = urlSafetyFilter ?? new MuseUrlSafetyFilter(stateDir);
+        _printer = imagePrinter ?? new MuseImagePrinter();
     }
 
     public bool IsUnoTableVisible
@@ -211,6 +218,9 @@ internal sealed class MuseDeviceTools
 
             case "ui.show_image":
                 return await HandleUiShowImageAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "printer.print_image":
+                return await HandlePrintImageAsync(paramsEl, ct).ConfigureAwait(false);
 
             case "ui.show_video":
                 return await HandleUiShowVideoAsync(paramsEl, ct).ConfigureAwait(false);
@@ -576,12 +586,109 @@ internal sealed class MuseDeviceTools
             };
         }
 
+        RememberDisplayedImage(bytes, caption);
         ImageRequested?.Invoke(new MuseImageDisplayRequest(bytes, caption, duration));
         return Ok(new Dictionary<string, object?>
         {
-            ["message"] = $"Image affichée en plein écran sur la tablette pendant {Math.Round(duration)} secondes (fermeture tactile possible).",
+            ["message"] = $"Image affichée en plein écran sur la tablette pendant {Math.Round(duration)} secondes (fermeture tactile ou impression possible).",
             ["bytes"] = bytes.Length,
             ["duration_seconds"] = duration,
+        });
+    }
+
+    public void RememberDisplayedImage(byte[] imageBytes, string? caption = null)
+    {
+        if (imageBytes is not { Length: > 0 }) return;
+        lock (_lastImageLock)
+        {
+            _lastDisplayedImageBytes = imageBytes;
+            _lastDisplayedImageCaption = string.IsNullOrWhiteSpace(caption) ? null : caption.Trim();
+        }
+    }
+
+    public MusePrintResult PrintLastDisplayedImage(bool color = true, int copies = 1)
+    {
+        byte[]? bytes;
+        string? caption;
+        lock (_lastImageLock)
+        {
+            bytes = _lastDisplayedImageBytes;
+            caption = _lastDisplayedImageCaption;
+        }
+        if (bytes is not { Length: > 0 })
+        {
+            return new MusePrintResult(false, "Aucune image affichée récemment à imprimer.");
+        }
+        return _printer.PrintImageBytes(bytes, color: color, copies: copies, title: caption);
+    }
+
+    private async Task<Dictionary<string, object?>> HandlePrintImageAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? b64 = ReadString(paramsEl, "image_base64") ?? ReadString(paramsEl, "data_base64") ?? ReadString(paramsEl, "base64");
+        string? url = ReadString(paramsEl, "url") ?? ReadString(paramsEl, "image_url") ?? ReadString(paramsEl, "path");
+        string? title = ReadString(paramsEl, "title") ?? ReadString(paramsEl, "caption");
+        bool color = ReadBool(paramsEl, "color") ?? true;
+        string? colorMode = ReadString(paramsEl, "color_mode");
+        if (!string.IsNullOrWhiteSpace(colorMode)
+            && (colorMode.Equals("grayscale", StringComparison.OrdinalIgnoreCase)
+                || colorMode.Equals("bw", StringComparison.OrdinalIgnoreCase)
+                || colorMode.Equals("mono", StringComparison.OrdinalIgnoreCase)))
+        {
+            color = false;
+        }
+        int copies = ReadInt(paramsEl, "copies") ?? 1;
+
+        byte[]? bytes = null;
+        if (!string.IsNullOrWhiteSpace(b64))
+        {
+            bytes = TryDecodeBase64Image(b64);
+        }
+        else if (!string.IsNullOrWhiteSpace(url))
+        {
+            bytes = url.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+                ? TryDecodeBase64Image(url)
+                : await _imageFetcher(url, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            lock (_lastImageLock)
+            {
+                bytes = _lastDisplayedImageBytes;
+                title ??= _lastDisplayedImageCaption;
+            }
+        }
+
+        if (bytes is not { Length: > 0 } || bytes.Length > MaxImageBytes)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "Aucune image disponible à imprimer : affiche d'abord une image avec ui.show_image ou fournis url/image_base64.",
+            };
+        }
+
+        MusePrintResult res = await Task.Run(
+            () => _printer.PrintImageBytes(bytes, color: color, copies: copies, title: title),
+            ct).ConfigureAwait(false);
+
+        if (!res.Ok)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = res.Message,
+                ["printer"] = res.PrinterName,
+            };
+        }
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = res.Message,
+            ["printer"] = res.PrinterName,
+            ["paper"] = res.Paper,
+            ["color"] = res.Color,
+            ["orientation"] = res.Orientation,
+            ["copies"] = res.Copies,
         });
     }
 

@@ -133,6 +133,19 @@ internal sealed class MuseCanvasRenderer : IDisposable
         }
     }
 
+    public void ExtendOverlayImage(TimeSpan now, double extraSeconds = 12.0, string? caption = null)
+    {
+        lock (_lock)
+        {
+            if (_overlayImage is null) return;
+            _overlayUntil = now + TimeSpan.FromSeconds(Math.Clamp(extraSeconds, 4.0, 60.0));
+            if (!string.IsNullOrWhiteSpace(caption))
+            {
+                _overlayCaption = caption.Trim();
+            }
+        }
+    }
+
     public void SetAvatarBytes(byte[]? imageBytes)
     {
         SKImage? prepared = null;
@@ -280,6 +293,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     public static SKRect PhotoButtonRect(int width) => new(width - 132f, 16f, width - 80f, 68f);
     public static SKRect SettingsButtonRect(int width) => new(width - 68f, 16f, width - 16f, 68f);
     public static SKRect CloseOverlayButtonRect(int width) => new(width - 244f, 16f, width - 144f, 68f);
+    public static SKRect PrintOverlayButtonRect(int width) => new(width - 134f, 16f, width - 16f, 68f);
 
     public MuseSettingsPanel SettingsPanel { get; } = new();
     public bool SettingsOpen { get; set; }
@@ -787,13 +801,27 @@ internal sealed class MuseCanvasRenderer : IDisposable
         };
         canvas.DrawCircle(quit.Right + 16f, quit.MidY, 5.5f, dotPaint);
 
-        // Bouton contextuel « Fermer / Ranger Uno » (ni switch de visage ni reconnect ici)
+        // Bouton contextuel « Fermer / Ranger Uno » + bouton « Imprimer » sur une image plein écran
         if (HasOverlayImage || UnoTable is not null)
         {
             SKRect closeOverlay = CloseOverlayButtonRect(width);
             canvas.DrawRoundRect(closeOverlay, 14f, 14f, _chipBgPaint);
             string closeLabel = HasOverlayImage ? "Fermer" : "Ranger Uno";
             canvas.DrawText(closeLabel, closeOverlay.MidX, closeOverlay.MidY + 5f, SKTextAlign.Center, _smallFont, _whitePaint);
+        }
+
+        if (HasOverlayImage)
+        {
+            SKRect printBtn = PrintOverlayButtonRect(width);
+            using var printBg = new SKPaint { Color = new SKColor(24, 96, 148, 225), IsAntialias = true };
+            canvas.DrawRoundRect(printBtn, 14f, 14f, printBg);
+            // Mini icône vectorielle imprimante à gauche du libellé
+            float ix = printBtn.Left + 21f;
+            float iy = printBtn.MidY;
+            canvas.DrawRect(ix - 6f, iy - 10f, 12f, 6f, iconStroke);
+            canvas.DrawRoundRect(new SKRect(ix - 10f, iy - 4f, ix + 10f, iy + 5f), 2f, 2f, iconStroke);
+            canvas.DrawRect(ix - 6f, iy + 3f, 12f, 7f, iconStroke);
+            canvas.DrawText("Imprimer", printBtn.Left + 38f, printBtn.MidY + 5f, SKTextAlign.Left, _smallFont, _whitePaint);
         }
 
         // Boutons photo + paramètres quand appairé (le reconnect vit dans le panneau Paramètres)

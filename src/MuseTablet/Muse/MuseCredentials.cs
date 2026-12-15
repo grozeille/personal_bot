@@ -95,7 +95,7 @@ internal sealed class MuseCredentialStore
         - **Mini-app HTML** : `ui.show_html(html, title, save_as?)` (`window.patate.send`, `ui.list_apps`, `ui.open_app`, `ui.close`). Vérifie toujours `error_count` / `dom_summary` retournés et appelle `ui.get_logs` si un jeu plante ou affiche un écran vide, puis corrige et relance.
         - **Site web (child-safe)** : `ui.open_url(url, title?)` pour ouvrir un vrai site HTTPS sûr adapté à 7 ans (filtré Cloudflare Family + anti-pub).
         - **Lettre / Briefing** : rends le contenu en HTML autonome lisible et appelle AUSSITÔT `ui.show_html(html, title)`.
-        - **Image / Vidéo / Réglages** : `ui.show_image`, `ui.show_video`, `ui.show_settings`, `routine.set`/`list`/`delete`.
+        - **Image / Impression / Vidéo / Réglages** : `ui.show_image`, `printer.print_image` (imprime la dernière image/coloriage en couleur Letter US), `ui.show_video`, `ui.show_settings`, `routine.set`/`list`/`delete`.
         """;
 
     public string StateDirectory { get; }

@@ -979,6 +979,113 @@ public sealed class MuseAudioSettingsTests
         Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
     }
 
+    [Fact]
+    public async Task ImagePrinter_ResolutionGeometryCooldown_AndPrintTool()
+    {
+        // 1. Filtrage des imprimantes virtuelles + priorité EPSON ET-2980
+        DateTime fakeNow = new(2026, 12, 15, 13, 0, 0, DateTimeKind.Utc);
+        int executedCount = 0;
+        bool lastColor = false;
+        int lastCopies = 0;
+        string? lastPrinter = null;
+
+        var printer = new MuseImagePrinter(
+            utcNow: () => fakeNow,
+            installedPrintersProvider: () => new[]
+            {
+                "Microsoft Print to PDF",
+                "OneNote for Windows 10",
+                "Fax",
+                "EPSON ET-2980 Series",
+            },
+            printExecutorOverride: (_, pName, color, copies, _) =>
+            {
+                executedCount++;
+                lastPrinter = pName;
+                lastColor = color;
+                lastCopies = copies;
+            });
+
+        Assert.Equal("EPSON ET-2980 Series", printer.ResolvePrinterName());
+        Assert.True(MuseImagePrinter.IsVirtualPrinter("Microsoft Print to PDF"));
+        Assert.False(MuseImagePrinter.IsVirtualPrinter("EPSON ET-2980 Series"));
+
+        // 2. Orientation auto & calcul de ratio Letter US
+        Assert.False(MuseImagePrinter.ShouldUseLandscape(800, 1000));
+        Assert.True(MuseImagePrinter.ShouldUseLandscape(1600, 900));
+        var fit = MuseImagePrinter.ComputeFitRect(1000, 500, new System.Drawing.RectangleF(40, 40, 770, 1020));
+        Assert.Equal(770f, fit.Width, 1);
+        Assert.Equal(385f, fit.Height, 1);
+
+        // 3. Génère un vrai mini PNG via SkiaSharp et teste l'outil printer.print_image
+        byte[] pngBytes;
+        using (var surf = SKSurface.Create(new SKImageInfo(64, 48)))
+        {
+            surf.Canvas.Clear(SKColors.DeepSkyBlue);
+            using SKImage img = surf.Snapshot();
+            using SKData data = img.Encode(SKEncodedImageFormat.Png, 90);
+            pngBytes = data.ToArray();
+        }
+
+        string dir = NewTempDir();
+        try
+        {
+            var tools = new MuseDeviceTools(appsDirectory: Path.Combine(dir, "apps"), imagePrinter: printer);
+
+            // Sans image préalable -> erreur claire
+            using (JsonDocument emptyDoc = JsonDocument.Parse("{}"))
+            {
+                var r0 = await tools.TryExecuteAsync("printer.print_image", emptyDoc.RootElement, CancellationToken.None);
+                Assert.NotNull(r0);
+                Assert.Equal(false, r0!["ok"]);
+            }
+
+            // Affiche une image -> mémorisée -> printer.print_image sans argument l'imprime en couleur Letter US (copies clampées à 3)
+            using (JsonDocument showDoc = JsonDocument.Parse(JsonSerializer.Serialize(new
+            {
+                image_base64 = Convert.ToBase64String(pngBytes),
+                caption = "Coloriage Pikachu",
+            })))
+            {
+                var rShow = await tools.TryExecuteAsync("ui.show_image", showDoc.RootElement, CancellationToken.None);
+                Assert.Equal(true, rShow!["ok"]);
+            }
+
+            using (JsonDocument printDoc = JsonDocument.Parse("""{"copies":9}"""))
+            {
+                var rPrint = await tools.TryExecuteAsync("printer.print_image", printDoc.RootElement, CancellationToken.None);
+                Assert.NotNull(rPrint);
+                Assert.Equal(true, rPrint!["ok"]);
+                Assert.Equal(1, executedCount);
+                Assert.Equal("EPSON ET-2980 Series", lastPrinter);
+                Assert.True(lastColor);
+                Assert.Equal(3, lastCopies); // clampé à MaxCopiesPerJob
+            }
+
+            // Cooldown anti-spam 8 s -> refuse une 2e impression immédiate, accepte après 10 s
+            using (JsonDocument printAgain = JsonDocument.Parse("""{"color":false}"""))
+            {
+                var rBlocked = await tools.TryExecuteAsync("printer.print_image", printAgain.RootElement, CancellationToken.None);
+                Assert.Equal(false, rBlocked!["ok"]);
+
+                fakeNow = fakeNow.AddSeconds(10);
+                var rOk2 = await tools.TryExecuteAsync("printer.print_image", printAgain.RootElement, CancellationToken.None);
+                Assert.Equal(true, rOk2!["ok"]);
+                Assert.Equal(2, executedCount);
+                Assert.False(lastColor);
+            }
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+
+        // 4. Bouton tactile Imprimer ne chevauche pas Fermer
+        SKRect closeBtn = MuseCanvasRenderer.CloseOverlayButtonRect(1280);
+        SKRect printBtn = MuseCanvasRenderer.PrintOverlayButtonRect(1280);
+        Assert.False(closeBtn.IntersectsWith(printBtn));
+    }
+
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "musetablet-audio-" + Guid.NewGuid().ToString("N"));
 

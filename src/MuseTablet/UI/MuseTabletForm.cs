@@ -1013,6 +1013,33 @@ internal sealed class MuseTabletForm : Form
             return;
         }
 
+        if (_renderer.HasOverlayImage
+            && MuseCanvasRenderer.PrintOverlayButtonRect(ClientSize.Width).Contains(up.X, up.Y))
+        {
+            MuseLiveLink? link = _liveLink;
+            if (link is not null)
+            {
+                _renderer.ExtendOverlayImage(_clock.Elapsed, 15.0, "Impression en cours (couleur, Letter US)…");
+                _ = Task.Run(() =>
+                {
+                    MusePrintResult res = link.DeviceTools.PrintLastDisplayedImage(color: true, copies: 1);
+                    AppendLog($"Tactile PrintImage: ok={res.Ok} msg={res.Message}");
+                    Ui(() =>
+                    {
+                        if (_renderer.HasOverlayImage)
+                        {
+                            _renderer.ExtendOverlayImage(_clock.Elapsed, 10.0, res.Ok ? "Impression lancée !" : res.Message);
+                        }
+                        else
+                        {
+                            _renderer.CaptionText = res.Ok ? "Impression lancée !" : res.Message;
+                        }
+                    });
+                });
+            }
+            return;
+        }
+
         if ((_renderer.HasOverlayImage || _renderer.UnoTable is not null)
             && MuseCanvasRenderer.CloseOverlayButtonRect(ClientSize.Width).Contains(up.X, up.Y))
         {

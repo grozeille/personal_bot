@@ -166,6 +166,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`sound.play(sound=\"prout\")` pour un vrai prout, " +
                 "`routine.list` / `routine.set(id, time, days, prompt, expires_at?)` / `routine.delete(id)` pour lister, créer, modifier ou supprimer les routines proactives (OBLIGATOIRE d'appeler `routine.list` dès qu'on te demande quelles sont les routines), " +
                 "`ui.open_url(url, title?)` pour ouvrir un vrai site web HTTPS adapté aux enfants, `ui.show_html(html, title)` pour une mini-app/jeu codé sur mesure, `ui.get_logs(clear?)` pour lire les logs/erreurs JS d'une mini-app ou page ouverte afin de la corriger si elle bugue, " +
+                "`printer.print_image(url?, color?, copies?)` pour imprimer sur l'imprimante maison (couleur, Letter US) la dernière image/coloriage affichée ou une image donnée, " +
                 "`ui.show_settings(tab=\"audio\"|\"stt\"|\"routines\")` pour afficher les paramètres son/STT/routines, " +
                 "`conversation.stop(silent=false)` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'), " +
                 "`conversation.stop(silent=true)` si c'est un faux positif / bruit de fond / TV / charabia / conversation entre autres personnes (ne dis rien, réponds [SILENCE]). " +
@@ -867,7 +868,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 using var invokeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 invokeCts.CancelAfter(command == "ui.show_video"
                     ? TimeSpan.FromSeconds(45)
-                    : (command == "camera.capture" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
+                    : (command is "camera.capture" or "printer.print_image" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
                 result = await ExecuteCommandAsync(command, root, invokeCts.Token).ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -1610,6 +1611,20 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                             ["duration_seconds"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Seconds before auto-returning to the EVE face (default 12, range 3..60)." },
                         },
                         ["timeout_ms"] = 15000,
+                    },
+                    ["printer.print_image"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Print an image (e.g. a coloring page / coloriage or generated drawing) on the home physical color printer (EPSON ET-2980, US Letter paper, color by default, auto portrait/landscape). If url and image_base64 are omitted, automatically prints the last image displayed on the tablet.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional image URL or Muse workspace path (omit to print the last displayed image)." },
+                            ["image_base64"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional Base64-encoded PNG/JPEG/WebP image." },
+                            ["color"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Print in color (default true; set false for grayscale/B&W)." },
+                            ["copies"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Number of copies (default 1, max 3)." },
+                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional short French job title." },
+                        },
+                        ["timeout_ms"] = 25000,
                     },
                     ["ui.show_video"] = new Dictionary<string, object?>
                     {
