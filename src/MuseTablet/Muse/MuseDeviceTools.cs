@@ -44,7 +44,7 @@ internal sealed class MuseDeviceTools
     private readonly MuseImagePrinter _printer;
     private readonly MuseChromecastClient _cast;
     private readonly MuseAndroidTvAdbClient _adb;
-    private readonly MuseAnimeWatchStore _animeWatch;
+    private readonly MuseInboxStore _inbox;
     private readonly object _unoLock = new();
     private readonly object _lastImageLock = new();
     private byte[]? _lastDisplayedImageBytes;
@@ -55,7 +55,7 @@ internal sealed class MuseDeviceTools
     public MuseImagePrinter Printer => _printer;
     public MuseChromecastClient Chromecast => _cast;
     public MuseAndroidTvAdbClient AndroidTvAdb => _adb;
-    public MuseAnimeWatchStore AnimeWatch => _animeWatch;
+    public MuseInboxStore Inbox => _inbox;
 
     /// <summary>Fournisseurs optionnels branchés par MuseTabletForm sur MuseWebAppOverlay pour diagnostiquer les mini-apps.</summary>
     public Func<int, CancellationToken, Task<MuseWebDiagnostics?>>? WebInitialDiagnosticsWaiter { get; set; }
@@ -90,7 +90,7 @@ internal sealed class MuseDeviceTools
         MuseImagePrinter? imagePrinter = null,
         MuseChromecastClient? chromecastClient = null,
         MuseAndroidTvAdbClient? androidTvAdbClient = null,
-        MuseAnimeWatchStore? animeWatchStore = null)
+        MuseInboxStore? inboxStore = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -108,7 +108,7 @@ internal sealed class MuseDeviceTools
         _printer = imagePrinter ?? new MuseImagePrinter();
         _cast = chromecastClient ?? new MuseChromecastClient();
         _adb = androidTvAdbClient ?? new MuseAndroidTvAdbClient(stateDir);
-        _animeWatch = animeWatchStore ?? new MuseAnimeWatchStore(stateDir);
+        _inbox = inboxStore ?? new MuseInboxStore(stateDir);
     }
 
     public bool IsUnoTableVisible
@@ -249,14 +249,14 @@ internal sealed class MuseDeviceTools
             case "tv.launch_show":
                 return await HandleTvLaunchShowAsync(paramsEl, ct).ConfigureAwait(false);
 
-            case "tv.save_suggestion":
-                return HandleTvSaveSuggestion(paramsEl);
+            case "inbox.add":
+                return HandleInboxAdd(paramsEl);
 
-            case "tv.show_suggestions":
-                return await HandleTvShowSuggestionsAsync(paramsEl, ct).ConfigureAwait(false);
+            case "inbox.list":
+                return HandleInboxList();
 
-            case "tv.record_preference":
-                return HandleTvRecordPreference(paramsEl);
+            case "inbox.consume":
+                return HandleInboxConsume(paramsEl);
 
             case "ui.show_video":
                 return await HandleUiShowVideoAsync(paramsEl, ct).ConfigureAwait(false);
@@ -331,15 +331,19 @@ internal sealed class MuseDeviceTools
                 ["label"] = pending.Label,
                 ["expires_at"] = pending.ExpiresAtLocal.ToString("HH:mm"),
             },
+            ["inbox_count"] = _inbox.CountActive(DateTime.UtcNow),
             ["routines"] = list.Select(r => new Dictionary<string, object?>
             {
                 ["id"] = r.Id,
                 ["label"] = r.Label,
+                ["trigger"] = r.Trigger,
+                ["delivery"] = r.Delivery,
                 ["time"] = r.Time,
                 ["days"] = r.Days,
                 ["enabled"] = r.Enabled,
                 ["require_light"] = r.RequireLight,
                 ["window_minutes"] = r.WindowMinutes,
+                ["cooldown_minutes"] = r.CooldownMinutes,
                 ["expires_at"] = r.ExpiresAt,
                 ["expires_after_minutes"] = r.ExpiresAfterMinutes,
                 ["prompt"] = r.Prompt,
@@ -351,9 +355,12 @@ internal sealed class MuseDeviceTools
     private Dictionary<string, object?> HandleRoutineSet(JsonElement paramsEl)
     {
         string id = ReadString(paramsEl, "id") ?? ReadString(paramsEl, "label") ?? "";
-        string time = ReadString(paramsEl, "time") ?? "";
+        string? time = ReadString(paramsEl, "time");
         string prompt = ReadString(paramsEl, "prompt") ?? "";
         string? label = ReadString(paramsEl, "label");
+        string? trigger = ReadString(paramsEl, "trigger");
+        string? delivery = ReadString(paramsEl, "delivery");
+        int? cooldownMinutes = ReadInt(paramsEl, "cooldown_minutes");
         bool? enabled = ReadBool(paramsEl, "enabled");
         bool? requireLight = ReadBool(paramsEl, "require_light");
         int? windowMinutes = ReadInt(paramsEl, "window_minutes");
@@ -380,18 +387,27 @@ internal sealed class MuseDeviceTools
 
         try
         {
-            MuseRoutine saved = _routines.Upsert(id, time, days, prompt, label, enabled, requireLight, windowMinutes, expiresAt, expiresAfterMinutes);
+            MuseRoutine saved = _routines.Upsert(
+                id, time, days, prompt, label, enabled, requireLight, windowMinutes, expiresAt, expiresAfterMinutes,
+                trigger, delivery, cooldownMinutes);
+            string whenDesc = saved.IsEventTrigger
+                ? $"événement « {saved.Trigger} »"
+                : $"{saved.Time} ({string.Join(", ", saved.Days)})";
+            string modeDesc = saved.IsQueuedDelivery ? "en file d'attente (notification)" : "immédiat";
             return Ok(new Dictionary<string, object?>
             {
                 ["id"] = saved.Id,
+                ["trigger"] = saved.Trigger,
+                ["delivery"] = saved.Delivery,
                 ["time"] = saved.Time,
                 ["days"] = saved.Days,
                 ["enabled"] = saved.Enabled,
                 ["require_light"] = saved.RequireLight,
                 ["window_minutes"] = saved.WindowMinutes,
+                ["cooldown_minutes"] = saved.CooldownMinutes,
                 ["expires_at"] = saved.ExpiresAt,
                 ["expires_after_minutes"] = saved.ExpiresAfterMinutes,
-                ["message"] = $"Routine « {saved.Label} » ({saved.Id}) enregistrée pour {saved.Time} ({string.Join(", ", saved.Days)}).",
+                ["message"] = $"Routine « {saved.Label} » ({saved.Id}) enregistrée ({whenDesc}, livraison {modeDesc}).",
             });
         }
         catch (ArgumentException ex)
@@ -917,7 +933,6 @@ internal sealed class MuseDeviceTools
         {
             ["count"] = list.Count,
             ["tvs"] = list,
-            ["profile"] = _animeWatch.BuildProfileSummaryForPrompt(),
         });
     }
 
@@ -927,20 +942,6 @@ internal sealed class MuseDeviceTools
         string? url = ReadString(paramsEl, "url");
         string? platform = ReadString(paramsEl, "platform");
         string? title = ReadString(paramsEl, "title");
-
-        if (string.IsNullOrWhiteSpace(url) && !string.IsNullOrWhiteSpace(title))
-        {
-            string key = MuseAnimeWatchStore.NormalizeKey(title);
-            MuseTvSuggestion? match = _animeWatch.GetActiveSuggestions(onlyUnpresented: false)
-                .FirstOrDefault(s => MuseAnimeWatchStore.NormalizeKey(s.Title).Contains(key, StringComparison.Ordinal)
-                                     || key.Contains(MuseAnimeWatchStore.NormalizeKey(s.Title), StringComparison.Ordinal));
-            if (match is not null)
-            {
-                url = match.Url;
-                platform ??= match.Platform;
-                title = match.Title;
-            }
-        }
 
         if (string.IsNullOrWhiteSpace(url))
         {
@@ -962,11 +963,6 @@ internal sealed class MuseDeviceTools
             };
         }
 
-        if (!string.IsNullOrWhiteSpace(title))
-        {
-            _animeWatch.MarkPresented(new[] { title }, DateTime.UtcNow);
-        }
-
         return Ok(new Dictionary<string, object?>
         {
             ["message"] = res.Message,
@@ -977,87 +973,58 @@ internal sealed class MuseDeviceTools
         });
     }
 
-    private Dictionary<string, object?> HandleTvSaveSuggestion(JsonElement paramsEl)
+    private Dictionary<string, object?> HandleInboxAdd(JsonElement paramsEl)
     {
-        string? title = ReadString(paramsEl, "title");
-        string? platform = ReadString(paramsEl, "platform") ?? "";
-        string? url = ReadString(paramsEl, "url");
-        string? summary = ReadString(paramsEl, "summary_fr") ?? ReadString(paramsEl, "summary") ?? "";
-        string? posterUrl = ReadString(paramsEl, "poster_url") ?? ReadString(paramsEl, "poster");
-        string? episodeNote = ReadString(paramsEl, "episode_note") ?? ReadString(paramsEl, "episode");
+        string title = ReadString(paramsEl, "title") ?? "";
+        string message = ReadString(paramsEl, "message") ?? ReadString(paramsEl, "text") ?? "";
+        double? expiresHours = ReadDouble(paramsEl, "expires_after_hours");
+        string? sourceId = ReadString(paramsEl, "source_routine_id");
 
-        if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(url))
-        {
-            return new Dictionary<string, object?>
-            {
-                ["ok"] = false,
-                ["error"] = "Paramètres requis : title et url (Netflix ou Crunchyroll).",
-            };
-        }
-
-        var (added, msg, item) = _animeWatch.SaveSuggestion(title, platform, url, summary, posterUrl, episodeNote);
+        var (added, summary, item) = _inbox.Add(title, message, expiresHours, sourceId);
         if (!added)
         {
-            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = msg };
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = summary };
         }
-
         return Ok(new Dictionary<string, object?>
         {
-            ["message"] = msg,
             ["id"] = item?.Id,
             ["title"] = item?.Title,
-            ["platform"] = item?.Platform,
-            ["url"] = item?.Url,
+            ["count"] = _inbox.CountActive(DateTime.UtcNow),
+            ["message"] = summary,
         });
     }
 
-    private async Task<Dictionary<string, object?>> HandleTvShowSuggestionsAsync(JsonElement paramsEl, CancellationToken ct)
+    private Dictionary<string, object?> HandleInboxList()
     {
-        bool onlyNew = ReadBool(paramsEl, "only_new") ?? false;
-        IReadOnlyList<MuseTvSuggestion> list = _animeWatch.GetActiveSuggestions(onlyUnpresented: onlyNew);
-        if (list.Count == 0 && onlyNew)
-        {
-            list = _animeWatch.GetActiveSuggestions(onlyUnpresented: false);
-        }
-
-        IReadOnlyList<MuseCastDevice> tvs = await _cast.DiscoverDevicesAsync(forceRefresh: false, ct).ConfigureAwait(false);
-        string html = MuseAnimeWatchStore.BuildSuggestionsHtml(list, tvs);
-        WebAppRequested?.Invoke(new MuseWebAppRequest("Dessins animés VF", html));
-
-        if (list.Count > 0)
-        {
-            _animeWatch.MarkPresented(list.Take(6).Select(s => s.Id), DateTime.UtcNow);
-        }
-
+        IReadOnlyList<MuseInboxMessage> list = _inbox.ListActive(DateTime.UtcNow);
         return Ok(new Dictionary<string, object?>
         {
             ["count"] = list.Count,
-            ["titles"] = list.Take(6).Select(s => s.Title).ToList(),
-            ["profile"] = _animeWatch.BuildProfileSummaryForPrompt(),
-            ["message"] = list.Count == 0
-                ? "Aucune suggestion VF sauvegardée pour l'instant : utilise tv.save_suggestion après recherche web puis rappelle tv.show_suggestions."
-                : $"Carte des {Math.Min(list.Count, 6)} suggestion(s) VF affichée sur la tablette avec boutons 1-tap vers la TV.",
+            ["messages"] = list.Select(m => new Dictionary<string, object?>
+            {
+                ["id"] = m.Id,
+                ["title"] = m.Title,
+                ["message"] = m.Message,
+                ["source_routine_id"] = m.SourceRoutineId,
+                ["created_local"] = m.CreatedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm"),
+            }).ToList(),
         });
     }
 
-    private Dictionary<string, object?> HandleTvRecordPreference(JsonElement paramsEl)
+    private Dictionary<string, object?> HandleInboxConsume(JsonElement paramsEl)
     {
-        string? title = ReadString(paramsEl, "title");
-        bool? liked = ReadBool(paramsEl, "liked");
-        if (string.IsNullOrWhiteSpace(title) || liked is null)
-        {
-            return new Dictionary<string, object?>
-            {
-                ["ok"] = false,
-                ["error"] = "Paramètres requis : title (string) et liked (boolean).",
-            };
-        }
-
-        string msg = _animeWatch.RecordPreference(title, liked.Value);
+        string? id = ReadString(paramsEl, "id");
+        IReadOnlyList<MuseInboxMessage> consumed = _inbox.Consume(id, DateTime.UtcNow);
         return Ok(new Dictionary<string, object?>
         {
-            ["message"] = msg,
-            ["profile"] = _animeWatch.BuildProfileSummaryForPrompt(),
+            ["consumed_count"] = consumed.Count,
+            ["remaining_count"] = _inbox.CountActive(DateTime.UtcNow),
+            ["messages"] = consumed.Select(m => new Dictionary<string, object?>
+            {
+                ["id"] = m.Id,
+                ["title"] = m.Title,
+                ["message"] = m.Message,
+            }).ToList(),
         });
     }
 

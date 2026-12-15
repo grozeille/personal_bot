@@ -72,6 +72,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     public bool IsOnline { get; set; }
     public bool UseEveFace { get; set; } = true;
     public bool HasPendingAnnouncement { get; set; }
+    public int InboxCount { get; set; }
     public string MuseName { get; set; } = "Patate";
     public string StatusText { get; set; } = "Connexion à Muse…";
     public string StateDirectory { get; set; } = "";
@@ -304,6 +305,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     }
 
     public static SKRect QuitButtonRect() => new(16f, 16f, 68f, 68f);
+    public static SKRect InboxButtonRect(int width) => new(width - 196f, 16f, width - 144f, 68f);
     public static SKRect PhotoButtonRect(int width) => new(width - 132f, 16f, width - 80f, 68f);
     public static SKRect SettingsButtonRect(int width) => new(width - 68f, 16f, width - 16f, 68f);
     public static SKRect CloseOverlayButtonRect(int width) => new(width - 244f, 16f, width - 144f, 68f);
@@ -343,13 +345,13 @@ internal sealed class MuseCanvasRenderer : IDisposable
         {
             canvas.Clear(new SKColor(10, 14, 24));
             DrawUnpairedGuide(canvas, width, height);
-            DrawTopChrome(canvas, width);
+            DrawTopChrome(canvas, width, timeSec);
             return;
         }
 
         if (TryDrawOverlayImage(canvas, width, height, now, timeSec))
         {
-            DrawTopChrome(canvas, width);
+            DrawTopChrome(canvas, width, timeSec);
             return;
         }
 
@@ -388,7 +390,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
             canvas.DrawText(SanitizeSingleLine(StatusText), width * 0.5f, height - 26f, SKTextAlign.Center, _statusFont, statusPaint);
         }
 
-        DrawTopChrome(canvas, width);
+        DrawTopChrome(canvas, width, timeSec);
     }
 
     private void DrawEveFace(SKCanvas canvas, int width, int height, TimeSpan now, double timeSec, double dtSec)
@@ -787,7 +789,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
         canvas.DrawText("Puis appuyez sur ↻ en haut à droite (ou touche R).", cx, y, SKTextAlign.Center, _statusFont, _whitePaint);
     }
 
-    private void DrawTopChrome(SKCanvas canvas, int width)
+    private void DrawTopChrome(SKCanvas canvas, int width, double timeSec = 0.0)
     {
         using var iconStroke = new SKPaint
         {
@@ -850,9 +852,54 @@ internal sealed class MuseCanvasRenderer : IDisposable
             canvas.DrawText("Imprimer", printBtn.Left + 38f, printBtn.MidY + 5f, SKTextAlign.Left, _smallFont, _whitePaint);
         }
 
-        // Boutons photo + paramètres quand appairé (le reconnect vit dans le panneau Paramètres)
+        // Boutons notification (clignotant si messages en file) + photo + paramètres quand appairé
         if (IsPaired && !HasOverlayImage)
         {
+            if (InboxCount > 0)
+            {
+                SKRect inbox = InboxButtonRect(width);
+                float blink = 0.5f + 0.5f * MathF.Sin((float)(timeSec * 5.2));
+                // Halo lumineux pulsant autour de l'enveloppe pour donner envie de cliquer
+                using var glowPaint = new SKPaint
+                {
+                    Color = new SKColor(255, 180, 45, (byte)(55 + 145 * blink)),
+                    Style = SKPaintStyle.Stroke,
+                    StrokeWidth = 3.5f + 3.0f * blink,
+                    IsAntialias = true,
+                };
+                SKRect haloRect = inbox;
+                haloRect.Inflate(2.5f + 2.5f * blink, 2.5f + 2.5f * blink);
+                canvas.DrawRoundRect(haloRect, 16f, 16f, glowPaint);
+
+                using var inboxBg = new SKPaint
+                {
+                    Color = new SKColor(
+                        (byte)(195 + 55 * blink),
+                        (byte)(108 + 52 * blink),
+                        (byte)(18 + 20 * blink),
+                        245),
+                    IsAntialias = true,
+                };
+                canvas.DrawRoundRect(inbox, 14f, 14f, inboxBg);
+
+                // Icône enveloppe vectorielle blanche
+                float ex = inbox.MidX;
+                float ey = inbox.MidY + 1f;
+                var envRect = new SKRect(ex - 12f, ey - 8.5f, ex + 12f, ey + 8.5f);
+                canvas.DrawRoundRect(envRect, 3f, 3f, iconStroke);
+                canvas.DrawLine(envRect.Left + 1.5f, envRect.Top + 1.5f, ex, ey + 1.5f, iconStroke);
+                canvas.DrawLine(envRect.Right - 1.5f, envRect.Top + 1.5f, ex, ey + 1.5f, iconStroke);
+
+                // Pastille rouge avec compteur de messages en haut à droite du bouton
+                using var badgeBg = new SKPaint { Color = new SKColor(235, 52, 62), IsAntialias = true };
+                float bx = inbox.Right - 3f;
+                float by = inbox.Top + 3f;
+                canvas.DrawCircle(bx, by, 10.5f, badgeBg);
+                string countLabel = InboxCount > 9 ? "9+" : InboxCount.ToString();
+                using var badgeFont = new SKFont(SKTypeface.FromFamilyName("Segoe UI", SKFontStyle.Bold), 12f);
+                canvas.DrawText(countLabel, bx, by + 4.5f, SKTextAlign.Center, badgeFont, _whitePaint);
+            }
+
             SKRect photo = PhotoButtonRect(width);
             canvas.DrawRoundRect(photo, 14f, 14f, _chipBgPaint);
             float px = photo.MidX;

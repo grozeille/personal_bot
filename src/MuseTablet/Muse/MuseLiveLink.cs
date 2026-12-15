@@ -165,11 +165,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`face.set_expression(emotion)` pour changer de visage/grimace/humeur, " +
                 "`head.move(yaw?, pitch?, roll?)` pour tourner/incliner la tête à un angle précis ou `head.gesture(gesture)` (`nod_yes`, `shake_no`, `tilt_curious`, `excited_wiggle`, `sleepy_bow`, `listening`) pour un geste — OBLIGATOIRE de l'appeler dès qu'on te demande de bouger la tête, ne dis jamais seulement que tu sais le faire, " +
                 "`sound.play(sound=\"prout\")` pour un vrai prout, " +
-                "`routine.list` / `routine.set(id, time, days, prompt, expires_at?)` / `routine.delete(id)` pour lister, créer, modifier ou supprimer les routines proactives (OBLIGATOIRE d'appeler `routine.list` dès qu'on te demande quelles sont les routines), " +
+                "`routine.list` / `routine.set(id, prompt, trigger=\"schedule\"|\"tv_youtube\", delivery=\"immediate\"|\"queue\", time?, days?, expires_at?, cooldown_minutes?)` / `routine.delete(id)` pour gérer les routines (horaires ou déclenchées par événement `tv_youtube`, en mode `immediate` ou `queue` silencieux vers la boîte à messages), " +
+                "`inbox.add(title, message, expires_after_hours?)` / `inbox.list` / `inbox.consume(id?)` pour mettre en attente ou lire/dépiler les messages de la boîte à notifications de Patate (OBLIGATOIRE d'appeler `inbox.consume` quand l'utilisateur demande d'écouter ses messages), " +
                 "`ui.open_url(url, title?)` pour ouvrir un vrai site web HTTPS adapté aux enfants, `ui.show_html(html, title)` pour une mini-app/jeu codé sur mesure, `ui.get_logs(clear?)` pour lire les logs/erreurs JS d'une mini-app ou page ouverte afin de la corriger si elle bugue, " +
                 "`ui.show_image(url?, caption?, keep_open?)` (mets `keep_open=true` quand on veut garder l'image affichée sans timer pour dessiner/colorier), `printer.print_image(url?, color?, copies?)` (si on demande « imprimer en coloriage », génère d'abord une version coloriage N&B contours noirs nets sur fond blanc pur, affiche-la avec `keep_open=true` puis imprime avec `color=false`), " +
-                "`cast.show_image(device, url?, title?)` / `cast.list_devices` / `cast.stop(device)` pour afficher une image en Chromecast sur une Google TV de la maison (« Télé du haut » ou « Télé du bas »), " +
-                "`tv.now_playing(device?)` / `tv.launch_show(device, url, platform?, title?)` / `tv.save_suggestion(title, platform, url, summary_fr, poster_url?, episode_note?)` / `tv.show_suggestions` / `tv.record_preference(title, liked)` pour voir ce qui passe sur la Google TV, noter les goûts VF (Netflix/Crunchyroll Canada) de Mayssam et lancer directement un dessin animé/anime VF sur la Télé du bas ou du haut, " +
+                "`cast.show_image(device, url?, title?)` / `cast.list_devices` / `cast.stop(device)` pour afficher une image en Chromecast sur une Google TV (« Télé du haut » ou « Télé du bas »), " +
+                "`tv.now_playing(device?)` / `tv.launch_show(device, url, platform?, title?)` pour savoir ce qui passe sur la Google TV ou lancer directement une série/épisode Netflix ou Crunchyroll sur la Télé du bas ou du haut, " +
                 "`ui.show_settings(tab=\"audio\"|\"stt\"|\"routines\")` pour afficher les paramètres son/STT/routines, " +
                 "`conversation.stop(silent=false)` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'), " +
                 "`conversation.stop(silent=true)` si c'est un faux positif / bruit de fond / TV / charabia / conversation entre autres personnes (ne dis rien, réponds [SILENCE]). " +
@@ -313,26 +314,49 @@ internal sealed class MuseLiveLink : IAsyncDisposable
     }
 
     /// <summary>
-    /// Déclenche une routine proactive locale (`routines.json`) en demandant à Muse
-    /// de parler spontanément à voix haute dans le fil `muse-tablet` (`output_modality = "voice"`).
+    /// Déclenche une routine locale (`routines.json`) :
+    /// - mode `immediate` : demande à Muse de parler spontanément (`output_modality = "voice"`).
+    /// - mode `queue` : exécution silencieuse (`output_modality = "text"`) ; si Muse a un message utile,
+    ///   il appelle `inbox.add(...)` et répond `[SILENCE]`, sinon il répond simplement `[SILENCE]`.
     /// </summary>
-    public async Task SendRoutinePromptAsync(MuseRoutine routine, bool fromPending = false, CancellationToken ct = default)
+    public async Task SendRoutinePromptAsync(
+        MuseRoutine routine,
+        bool fromPending = false,
+        string? eventContext = null,
+        CancellationToken ct = default)
     {
         MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
         string contextNote = BuildVoiceContextNote();
-        string deliveryHint = fromPending
-            ? "Tu avais ce message en attente (visage orange) et on vient de te réveiller pour l'écouter : dis-le directement avec enthousiasme sans demander « comment puis-je t'aider » ni mentionner cette consigne technique"
-            : "Parle spontanément et chaleureusement en 1-2 phrases courtes sans mentionner que c'est une consigne technique";
-        string routineMsg =
-            $"{contextNote}\n" +
-            $"[Routine proactive déclenchée à {DateTime.Now:HH:mm} ({routine.Label}, id={routine.Id}). " +
-            $"{deliveryHint} : {routine.Prompt}]";
+        bool queuedMode = routine.IsQueuedDelivery && !fromPending;
+        string eventBlock = string.IsNullOrWhiteSpace(eventContext) ? "" : $" Contexte événement : {eventContext}.";
+
+        string routineMsg;
+        if (queuedMode)
+        {
+            routineMsg =
+                $"{contextNote}\n" +
+                $"[Routine SILENCIEUSE en file d'attente déclenchée à {DateTime.Now:HH:mm} ({routine.Label}, id={routine.Id}, trigger={routine.Trigger}).{eventBlock} " +
+                "MODE SILENCIEUX : ne parle PAS à voix haute ! Exécute la consigne ci-dessous. " +
+                $"Si tu as une vraie info/nouveauté utile à dire plus tard, appelle `inbox.add(title=..., message=..., source_routine_id=\"{routine.Id}\")` (en 1-2 phrases naturelles françaises prêtes à être lues plus tard). " +
+                "Si rien n'est nouveau ou pertinent, n'appelle PAS `inbox.add`. Dans TOUS les cas, termine ta réponse par exactement `[SILENCE]`.\n" +
+                $"Consigne : {routine.Prompt}]";
+        }
+        else
+        {
+            string deliveryHint = fromPending
+                ? "Tu avais ce message en attente (visage orange) et on vient de te réveiller pour l'écouter : dis-le directement avec enthousiasme sans demander « comment puis-je t'aider » ni mentionner cette consigne technique"
+                : "Parle spontanément et chaleureusement en 1-2 phrases courtes sans mentionner que c'est une consigne technique (si la consigne ne s'applique pas, réponds exactement [SILENCE])";
+            routineMsg =
+                $"{contextNote}\n" +
+                $"[Routine proactive déclenchée à {DateTime.Now:HH:mm} ({routine.Label}, id={routine.Id}, trigger={routine.Trigger}).{eventBlock} " +
+                $"{deliveryHint} : {routine.Prompt}]";
+        }
 
         var payload = new Dictionary<string, object?>
         {
             ["message"] = routineMsg,
             ["device_id"] = !string.IsNullOrEmpty(_deviceId) ? _deviceId : _store.ResolveDeviceId(),
-            ["output_modality"] = "voice",
+            ["output_modality"] = queuedMode ? "text" : "voice",
             ["device"] = "mcu-wearable",
         };
         if (!string.IsNullOrWhiteSpace(_sideChatSessionId))
@@ -340,10 +364,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             payload["session_id"] = _sideChatSessionId;
         }
 
-        // Autorise la réponse vocale répétée à passer le filtre anti-doublon texte (même phrase que le message silencieux)
-        lock (_seenLock)
+        if (!queuedMode)
         {
-            _recentReplyTexts.Clear();
+            lock (_seenLock)
+            {
+                _recentReplyTexts.Clear();
+            }
         }
 
         MuseHttpReply reply = await session.RequestAsync(
@@ -360,7 +386,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             throw new IOException($"Muse /chat/stream routine refusé (HTTP {reply.Status}).");
         }
         _personaHintSent = true;
-        Log($"/chat/stream (routine:{routine.Id}) OK HTTP {reply.Status}");
+        Log($"/chat/stream (routine:{routine.Id}, delivery={routine.Delivery}, trigger={routine.Trigger}) OK HTTP {reply.Status}");
 
         if (_sideChatMissing)
         {
@@ -1025,9 +1051,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 using var invokeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 invokeCts.CancelAfter(command == "ui.show_video"
                     ? TimeSpan.FromSeconds(45)
-                    : (command is "camera.capture" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" or "tv.now_playing" or "tv.launch_show" or "tv.show_suggestions" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
+                    : (command is "camera.capture" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" or "tv.now_playing" or "tv.launch_show" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
                 result = await ExecuteCommandAsync(command, root, invokeCts.Token).ConfigureAwait(false);
-                if (command.StartsWith("cast.", StringComparison.Ordinal) || command.StartsWith("printer.", StringComparison.Ordinal) || command.StartsWith("tv.", StringComparison.Ordinal))
+                if (command.StartsWith("cast.", StringComparison.Ordinal) || command.StartsWith("printer.", StringComparison.Ordinal) || command.StartsWith("tv.", StringComparison.Ordinal) || command.StartsWith("inbox.", StringComparison.Ordinal) || command.StartsWith("routine.", StringComparison.Ordinal))
                 {
                     bool okFlag = result.TryGetValue("ok", out object? okObj) && okObj is true;
                     string? detail = null;
@@ -1914,21 +1940,24 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["routine.set"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Create or update a proactive scheduled routine stored locally on the tablet (e.g. weekday 08:30 morning briefing with weather & school info).",
+                        ["description"] = "Create or update a local automation routine stored on the tablet (routines.json). Supports scheduled routines (trigger='schedule' with time/days) AND event-driven routines (trigger='tv_youtube' when a Google TV plays YouTube), plus delivery mode ('immediate' to speak now/orange pending face, or 'queue' to run silently and queue a notification in Patate's inbox for later).",
                         ["required"] = new Dictionary<string, object?>
                         {
-                            ["id"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short slug identifier (e.g. 'briefing-matin', 'pyjama')." },
-                            ["time"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Local time in HH:mm format (e.g. '08:30', '20:00')." },
+                            ["id"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short slug identifier (e.g. 'briefing-matin', 'veille-anime', 'youtube-tv')." },
                             ["prompt"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Instruction executed by Patate when the routine triggers." },
                         },
                         ["optional"] = new Dictionary<string, object?>
                         {
+                            ["trigger"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'schedule' (default, time-based) or 'tv_youtube' (triggered when a Google TV plays a YouTube video for >= 90s; passes TV name, video title & channel)." },
+                            ["delivery"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'immediate' (default, speak now or orange pending face) or 'queue' (run silently and queue message into inbox with blinking notification badge, offered at end of conversation or on tap)." },
+                            ["time"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Local time in HH:mm format (required for trigger='schedule', e.g. '07:15', '17:00')." },
                             ["days"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'weekdays', 'weekend', 'daily', 'once', or comma-separated/array of day names (mon..sun)." },
                             ["label"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Human-readable French label." },
                             ["enabled"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Enable or pause the routine (default true)." },
                             ["require_light"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Wait until the room is lit via LightSensor before speaking (default true)." },
-                            ["window_minutes"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Catch-up window in minutes if asleep/dark/busy at exact time (default 20)." },
-                            ["expires_at"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Local expiration time HH:mm (e.g. '09:00' for morning briefing). Past this time the routine and any queued announcement expire." },
+                            ["window_minutes"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Catch-up window in minutes for scheduled routines (default 20)." },
+                            ["cooldown_minutes"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Cooldown in minutes between triggers for event routines like 'tv_youtube' (default 30)." },
+                            ["expires_at"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Local expiration time HH:mm (e.g. '08:00' for morning briefing)." },
                             ["expires_after_minutes"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Alternative expiration duration in minutes when expires_at is not set (default 120)." },
                         },
                         ["timeout_ms"] = 5000,
@@ -1943,6 +1972,38 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 5000,
                     },
+                    ["inbox.add"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Queue a notification message into Patate's local inbox (triggers a blinking envelope badge on the tablet face; Patate will ask 'J'ai des messages pour toi, veux-tu les écouter ?' at the end of a conversation or read them when tapped/asked).",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short French title (e.g. 'Nouvel épisode VF', 'Rappel école')." },
+                            ["message"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Natural French message (1-2 sentences) to be spoken later when the user wants to listen." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["expires_after_hours"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Auto-expiration in hours (default 48)." },
+                            ["source_routine_id"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional originating routine id." },
+                        },
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["inbox.list"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "List all pending non-expired notification messages in Patate's inbox without removing them.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["inbox.consume"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Pop and remove pending message(s) from Patate's inbox so they are read aloud once and never repeated. Omit id to consume all pending messages.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["id"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional specific message id to consume; omit to consume all messages." },
+                        },
+                        ["timeout_ms"] = 5000,
+                    },
                     ["tv.now_playing"] = new Dictionary<string, object?>
                     {
                         ["description"] = "Inspect what is currently playing on the home Google TV Streamers (Télé du bas / Télé du haut) via local ADB, including active app and exact YouTube video title + channel.",
@@ -1955,56 +2016,18 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["tv.launch_show"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Launch a specific Netflix or Crunchyroll series/episode directly in the native Google TV app on 'Télé du bas' or 'Télé du haut' via local ADB deep-link. Always confirm French dub (VF) availability in Canada before recommending.",
+                        ["description"] = "Launch a specific Netflix or Crunchyroll series/episode directly in the native Google TV app on 'Télé du bas' or 'Télé du haut' via local ADB deep-link.",
                         ["required"] = new Dictionary<string, object?>
                         {
                             ["device"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Target TV name: 'Télé du bas' or 'Télé du haut'." },
-                        },
-                        ["optional"] = new Dictionary<string, object?>
-                        {
                             ["url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Direct HTTPS URL: https://www.netflix.com/title/<id> or /watch/<id>, or https://www.crunchyroll.com/series/<id> or /watch/<id>." },
-                            ["platform"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'netflix' or 'crunchyroll'." },
-                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Human-readable show title (can also match a saved suggestion)." },
-                        },
-                        ["timeout_ms"] = 25000,
-                    },
-                    ["tv.save_suggestion"] = new Dictionary<string, object?>
-                    {
-                        ["description"] = "Save a verified French-dubbed (VF, Canada catalog) Netflix or Crunchyroll cartoon/anime suggestion locally so Patate can mention it once later without repeating it.",
-                        ["required"] = new Dictionary<string, object?>
-                        {
-                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Show title in French/common name." },
-                            ["platform"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'netflix' or 'crunchyroll'." },
-                            ["url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Direct HTTPS Netflix or Crunchyroll series/watch URL." },
-                            ["summary_fr"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short kid-friendly French summary (1-2 sentences)." },
                         },
                         ["optional"] = new Dictionary<string, object?>
                         {
-                            ["poster_url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional HTTPS poster image URL (e.g. TMDB)." },
-                            ["episode_note"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional new season/episode badge (e.g. 'Saison 2 Ép. 4 VF')." },
-                        },
-                        ["timeout_ms"] = 5000,
-                    },
-                    ["tv.show_suggestions"] = new Dictionary<string, object?>
-                    {
-                        ["description"] = "Display the full-screen interactive touch card of saved French-dubbed (VF) Netflix/Crunchyroll suggestions on the tablet with 1-tap buttons to launch on Télé du bas / Télé du haut or mark disliked.",
-                        ["required"] = new Dictionary<string, object?>(),
-                        ["optional"] = new Dictionary<string, object?>
-                        {
-                            ["only_new"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "If true, prioritize suggestions not yet shown (default false)." },
+                            ["platform"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'netflix' or 'crunchyroll'." },
+                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Human-readable show title." },
                         },
                         ["timeout_ms"] = 25000,
-                    },
-                    ["tv.record_preference"] = new Dictionary<string, object?>
-                    {
-                        ["description"] = "Persist whether Mayssam likes or dislikes a cartoon/anime so Patate personalizes future Netflix/Crunchyroll VF suggestions and never re-proposes disliked titles.",
-                        ["required"] = new Dictionary<string, object?>
-                        {
-                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Show title." },
-                            ["liked"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "true if she likes it, false if she does not like it." },
-                        },
-                        ["optional"] = new Dictionary<string, object?>(),
-                        ["timeout_ms"] = 5000,
                     },
                 },
             },

@@ -859,7 +859,10 @@ internal sealed class MuseSettingsPanel : IDisposable
         canvas.DrawRoundRect(card, 16f, 16f, _idleBgPaint);
         canvas.DrawRoundRect(card, 16f, 16f, r.Enabled ? _activeBorderPaint : _idleBorderPaint);
 
-        string timePill = string.IsNullOrWhiteSpace(r.ExpiresAt) ? r.Time : $"{r.Time}  ·  exp. {r.ExpiresAt}";
+        string baseTime = r.IsEventTrigger
+            ? "TV YouTube"
+            : (string.IsNullOrWhiteSpace(r.ExpiresAt) ? r.Time : $"{r.Time}  ·  exp. {r.ExpiresAt}");
+        string timePill = r.IsQueuedDelivery ? $"{baseTime}  ·  file" : baseTime;
         float pillW = _subtitleFont.MeasureText(timePill) + 22f;
         var pillRect = new SKRect(card.Right - 14f - pillW, card.Top + 12f, card.Right - 14f, card.Top + 40f);
         canvas.DrawRoundRect(pillRect, 10f, 10f, _pillBgPaint);

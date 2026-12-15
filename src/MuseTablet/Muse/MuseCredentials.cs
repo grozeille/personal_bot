@@ -94,8 +94,8 @@ internal sealed class MuseCredentialStore
         ## Écran Web, sites, images & impression (`ui.*`, `printer.*`)
         - **Mini-app / Site** : `ui.show_html(html, title, save_as?)` (`ui.list_apps`, `ui.open_app`, `ui.close`) + vérifie `error_count`/`ui.get_logs` si bug ; `ui.open_url(url, title?)` (sites HTTPS child-safe).
         - **Lettre / Briefing** : rends en HTML autonome et appelle `ui.show_html(html, title)`.
-        - **Image / Cast / TV / Impression** : `ui.show_image(keep_open=true)` sans timer ; `cast.show_image(device)` (`cast.stop`) ; `tv.launch_show`/`tv.show_suggestions`/`tv.now_playing`/`tv.record_preference` (Netflix/Crunchyroll **VF Canada** sur Télé du bas/haut) ; `printer.print_image` (couleur Letter US ; coloriage = contours noirs N&B fond blanc puis `color=false`).
-        - **Vidéo / Réglages / Routines** : `ui.show_video`, `ui.show_settings`, `routine.set`/`list`/`delete`.
+        - **Image / Cast / TV / Impression** : `ui.show_image(keep_open=true)` sans timer ; `cast.show_image(device)` (`cast.stop`) ; `tv.launch_show(device, url)` & `tv.now_playing` (Netflix/Crunchyroll sur Télé du bas/haut) ; `printer.print_image` (couleur Letter US ; coloriage = contours noirs N&B fond blanc puis `color=false`).
+        - **Routines & Messages** : `ui.show_video`, `ui.show_settings`, `routine.set(id, prompt, trigger="schedule"|"tv_youtube", delivery="immediate"|"queue", time?, days?)`/`list`/`delete`, `inbox.add`/`list`/`consume`.
         """;
 
     public string StateDirectory { get; }

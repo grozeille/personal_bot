@@ -44,8 +44,33 @@ internal sealed class MuseRoutine
     [JsonPropertyName("prompt")]
     public string Prompt { get; set; } = "";
 
+    /// <summary>
+    /// Déclencheur : `"schedule"` (horaire, défaut) ou `"tv_youtube"` (quand YouTube tourne sur une Google TV).
+    /// </summary>
+    [JsonPropertyName("trigger")]
+    public string Trigger { get; set; } = "schedule";
+
+    /// <summary>
+    /// Mode de livraison : `"immediate"` (parle ou visage orange, défaut) ou `"queue"` (silencieux -> boîte à messages inbox).
+    /// </summary>
+    [JsonPropertyName("delivery")]
+    public string Delivery { get; set; } = "immediate";
+
+    /// <summary>Cooldown en minutes entre deux déclenchements pour une routine événementielle (`tv_youtube`, défaut 30 min).</summary>
+    [JsonPropertyName("cooldown_minutes")]
+    public int? CooldownMinutes { get; set; }
+
     [JsonPropertyName("last_fired_date")]
     public string? LastFiredDate { get; set; }
+
+    [JsonPropertyName("last_event_fired_utc")]
+    public DateTime? LastEventFiredUtc { get; set; }
+
+    [JsonPropertyName("last_event_key")]
+    public string? LastEventKey { get; set; }
+
+    public bool IsEventTrigger => !string.Equals(Trigger, "schedule", StringComparison.OrdinalIgnoreCase);
+    public bool IsQueuedDelivery => string.Equals(Delivery, "queue", StringComparison.OrdinalIgnoreCase);
 
     public MuseRoutine Clone() => new()
     {
@@ -59,7 +84,12 @@ internal sealed class MuseRoutine
         RequireLight = RequireLight,
         Enabled = Enabled,
         Prompt = Prompt,
+        Trigger = Trigger,
+        Delivery = Delivery,
+        CooldownMinutes = CooldownMinutes,
         LastFiredDate = LastFiredDate,
+        LastEventFiredUtc = LastEventFiredUtc,
+        LastEventKey = LastEventKey,
     };
 }
 
@@ -118,14 +148,17 @@ internal sealed class MuseRoutineStore
 {
     public const string FileName = "routines.json";
     public const string MorningBriefingId = "briefing-matin";
-    public const string AnimeVfRoutineId = "dessins-animes-vf";
+    public const string TriggerSchedule = "schedule";
+    public const string TriggerTvYouTube = "tv_youtube";
+    public const string DeliveryImmediate = "immediate";
+    public const string DeliveryQueue = "queue";
     public const int DefaultExpiresAfterMinutes = 120;
+    public const int DefaultEventCooldownMinutes = 30;
 
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
     private static readonly string[] Weekdays = { "mon", "tue", "wed", "thu", "fri" };
     private static readonly string[] Weekend = { "sat", "sun" };
     private static readonly string[] Daily = { "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
-    private static readonly string[] AnimeDays = { "wed", "sat", "sun" };
 
     private readonly object _lock = new();
     private readonly string _filePath;
@@ -155,7 +188,7 @@ internal sealed class MuseRoutineStore
 
     public MuseRoutine Upsert(
         string id,
-        string time,
+        string? time,
         IReadOnlyList<string> days,
         string prompt,
         string? label = null,
@@ -163,14 +196,29 @@ internal sealed class MuseRoutineStore
         bool? requireLight = null,
         int? windowMinutes = null,
         string? expiresAt = null,
-        int? expiresAfterMinutes = null)
+        int? expiresAfterMinutes = null,
+        string? trigger = null,
+        string? delivery = null,
+        int? cooldownMinutes = null)
     {
         string cleanId = SanitizeId(id);
         if (string.IsNullOrEmpty(cleanId)) throw new ArgumentException("Identifiant de routine invalide.", nameof(id));
-        if (!TryNormalizeTime(time, out string normTime, out _))
+
+        string normTrigger = NormalizeTrigger(trigger);
+        string normDelivery = NormalizeDelivery(delivery);
+        string normTime = "00:00";
+        if (normTrigger == TriggerSchedule)
         {
-            throw new ArgumentException($"Heure invalide '{time}' (format attendu HH:mm, ex. 08:30).", nameof(time));
+            if (!TryNormalizeTime(time, out normTime, out _))
+            {
+                throw new ArgumentException($"Heure invalide '{time}' (format attendu HH:mm, ex. 08:30).", nameof(time));
+            }
         }
+        else if (!string.IsNullOrWhiteSpace(time) && TryNormalizeTime(time, out string parsedT, out _))
+        {
+            normTime = parsedT;
+        }
+
         if (string.IsNullOrWhiteSpace(prompt))
         {
             throw new ArgumentException("Le prompt de la routine ne peut pas être vide.", nameof(prompt));
@@ -211,6 +259,9 @@ internal sealed class MuseRoutineStore
             existing.Time = normTime;
             existing.Days = normDays;
             existing.Prompt = prompt.Trim();
+            if (trigger is not null || string.IsNullOrWhiteSpace(existing.Trigger)) existing.Trigger = normTrigger;
+            if (delivery is not null || string.IsNullOrWhiteSpace(existing.Delivery)) existing.Delivery = normDelivery;
+            if (cooldownMinutes.HasValue) existing.CooldownMinutes = Math.Clamp(cooldownMinutes.Value, 1, 1440);
             if (enabled.HasValue) existing.Enabled = enabled.Value;
             if (requireLight.HasValue) existing.RequireLight = requireLight.Value;
             if (windowMinutes.HasValue) existing.WindowMinutes = Math.Clamp(windowMinutes.Value, 1, 180);
@@ -220,6 +271,26 @@ internal sealed class MuseRoutineStore
             SaveLocked();
             return existing.Clone();
         }
+    }
+
+    public static string NormalizeTrigger(string? raw)
+    {
+        string s = (raw ?? "").Trim().ToLowerInvariant();
+        return s switch
+        {
+            "tv_youtube" or "youtube" or "youtube_tv" or "tv.youtube" => TriggerTvYouTube,
+            _ => TriggerSchedule,
+        };
+    }
+
+    public static string NormalizeDelivery(string? raw)
+    {
+        string s = (raw ?? "").Trim().ToLowerInvariant();
+        return s switch
+        {
+            "queue" or "queued" or "inbox" or "silent" or "later" => DeliveryQueue,
+            _ => DeliveryImmediate,
+        };
     }
 
     public bool Delete(string id)
@@ -317,8 +388,9 @@ internal sealed class MuseRoutineStore
             foreach (MuseRoutine r in _routines)
             {
                 if (!r.Enabled) continue;
+                if (r.IsEventTrigger) continue;
                 if (string.Equals(r.LastFiredDate, today, StringComparison.Ordinal)) continue;
-                if (r.RequireLight && isAmbientDark) continue;
+                if (r.RequireLight && !r.IsQueuedDelivery && isAmbientDark) continue;
                 if (!TryNormalizeTime(r.Time, out _, out TimeSpan schedTime)) continue;
 
                 bool dayMatches = r.Days.Count == 0
@@ -347,6 +419,57 @@ internal sealed class MuseRoutineStore
                 }
             }
             return null;
+        }
+    }
+
+    public bool HasEnabledEventTrigger(string trigger)
+    {
+        string norm = NormalizeTrigger(trigger);
+        lock (_lock)
+        {
+            EnsureLoadedLocked();
+            return _routines.Any(r => r.Enabled && string.Equals(r.Trigger, norm, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    public IReadOnlyList<MuseRoutine> FindDueEventRoutines(string trigger, string eventKey, DateTime utcNow, DateTime localNow, bool isAmbientDark)
+    {
+        string norm = NormalizeTrigger(trigger);
+        string dayCode = DayOfWeekToCode(localNow.DayOfWeek);
+        var due = new List<MuseRoutine>();
+        lock (_lock)
+        {
+            EnsureLoadedLocked();
+            foreach (MuseRoutine r in _routines)
+            {
+                if (!r.Enabled) continue;
+                if (!string.Equals(r.Trigger, norm, StringComparison.OrdinalIgnoreCase)) continue;
+                if (r.RequireLight && !r.IsQueuedDelivery && isAmbientDark) continue;
+                if (r.Days.Count > 0
+                    && !r.Days.Any(d => string.Equals(d, "once", StringComparison.OrdinalIgnoreCase))
+                    && !r.Days.Any(d => string.Equals(d, dayCode, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+                if (string.Equals(r.LastEventKey, eventKey, StringComparison.OrdinalIgnoreCase)) continue;
+                int cooldownMin = Math.Clamp(r.CooldownMinutes ?? DefaultEventCooldownMinutes, 1, 1440);
+                if (r.LastEventFiredUtc is DateTime last && (utcNow - last) < TimeSpan.FromMinutes(cooldownMin)) continue;
+                due.Add(r.Clone());
+            }
+        }
+        return due;
+    }
+
+    public void MarkEventFired(string id, string eventKey, DateTime utcNow)
+    {
+        lock (_lock)
+        {
+            EnsureLoadedLocked();
+            MuseRoutine? r = _routines.FirstOrDefault(x => string.Equals(x.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (r is null) return;
+            r.LastEventFiredUtc = utcNow;
+            r.LastEventKey = eventKey;
+            SaveLocked();
         }
     }
 
@@ -477,14 +600,18 @@ internal sealed class MuseRoutineStore
             _routines = new List<MuseRoutine>
             {
                 CreateDefaultMorningBriefing(),
-                CreateDefaultAnimeVfRoutine(),
             };
-            _seededDefaults = new List<string> { MorningBriefingId, AnimeVfRoutineId };
+            _seededDefaults = new List<string> { MorningBriefingId };
             _pending = null;
         }
         else
         {
-            // Migration douce : renseigne expires_at=09:00 sur briefing-matin s'il n'en a pas encore
+            // Migration douce : normalise Trigger/Delivery et renseigne expires_at=09:00 sur briefing-matin s'il n'en a pas encore
+            foreach (MuseRoutine r in _routines)
+            {
+                if (string.IsNullOrWhiteSpace(r.Trigger)) { r.Trigger = TriggerSchedule; dirty = true; }
+                if (string.IsNullOrWhiteSpace(r.Delivery)) { r.Delivery = DeliveryImmediate; dirty = true; }
+            }
             MuseRoutine? morning = _routines.FirstOrDefault(r => string.Equals(r.Id, MorningBriefingId, StringComparison.OrdinalIgnoreCase));
             if (morning is not null && string.IsNullOrWhiteSpace(morning.ExpiresAt) && !morning.ExpiresAfterMinutes.HasValue)
             {
@@ -494,17 +621,6 @@ internal sealed class MuseRoutineStore
             if (!_seededDefaults.Contains(MorningBriefingId, StringComparer.OrdinalIgnoreCase))
             {
                 _seededDefaults.Add(MorningBriefingId);
-                dirty = true;
-            }
-
-            // Migration unique : ajoute la routine dessins animés VF sans la recréer si l'utilisateur l'a supprimée
-            if (!_seededDefaults.Contains(AnimeVfRoutineId, StringComparer.OrdinalIgnoreCase))
-            {
-                if (!_routines.Any(r => string.Equals(r.Id, AnimeVfRoutineId, StringComparison.OrdinalIgnoreCase)))
-                {
-                    _routines.Add(CreateDefaultAnimeVfRoutine());
-                }
-                _seededDefaults.Add(AnimeVfRoutineId);
                 dirty = true;
             }
         }
@@ -546,20 +662,9 @@ internal sealed class MuseRoutineStore
         ExpiresAt = "08:00",
         RequireLight = true,
         Enabled = true,
+        Trigger = TriggerSchedule,
+        Delivery = DeliveryImmediate,
         Prompt = "Appelle device.weather pour aujourd'hui et vérifie s'il y a un événement ou mail d'école ou service de garde aujourd'hui. Fais un bonjour joyeux en 2 phrases courtes avec la météo/habillage et l'info école s'il y en a une.",
-    };
-
-    public static MuseRoutine CreateDefaultAnimeVfRoutine() => new()
-    {
-        Id = AnimeVfRoutineId,
-        Label = "Dessins animés VF",
-        Time = "17:00",
-        Days = new List<string>(AnimeDays),
-        WindowMinutes = 30,
-        ExpiresAt = "20:00",
-        RequireLight = true,
-        Enabled = false,
-        Prompt = "Cherche sur le web s'il y a de nouveaux dessins animés, animés ou nouveaux épisodes disponibles EN FRANÇAIS (audio VF obligatoire, JAMAIS uniquement en anglais ni en VOSTFR) sur Netflix ou Crunchyroll, adaptés pour une enfant de 7 ans (elle adore déjà Demon Slayer et The Apothecary Diaries / Les Carnets de l'apothicaire). Vérifie d'abord ta mémoire/tes notes sur ses préférences de dessins animés et exclus tout titre qu'elle a dit ne pas aimer ou déjà vu. Annonce-lui en 2 phrases joyeuses 1 ou 2 pépites en VF et demande si ça lui plaît ; dès qu'elle dit qu'elle aime ou n'aime pas un titre, note-le durablement dans ta mémoire pour les prochaines fois.",
     };
 
     internal static string SanitizeId(string? raw)

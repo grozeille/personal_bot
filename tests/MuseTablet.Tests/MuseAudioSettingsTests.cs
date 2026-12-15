@@ -389,9 +389,8 @@ public sealed class MuseAudioSettingsTests
         {
             var store = new MuseRoutineStore(dir);
             IReadOnlyList<MuseRoutine> initial = store.List();
-            Assert.Equal(2, initial.Count);
+            Assert.Single(initial);
             Assert.Contains(initial, r => r.Id == "briefing-matin" && r.Time == "07:15" && r.ExpiresAt == "08:00");
-            Assert.Contains(initial, r => r.Id == "dessins-animes-vf" && r.Time == "17:00" && r.ExpiresAt == "20:00");
             Assert.True(File.Exists(store.FilePath));
 
             // Lundi 07:20 dans le noir -> bloqué par require_light=true
@@ -435,7 +434,7 @@ public sealed class MuseAudioSettingsTests
             using JsonDocument delDoc = JsonDocument.Parse("""{"id":"pyjama"}""");
             var delRes = await tools.TryExecuteAsync("routine.delete", delDoc.RootElement, CancellationToken.None);
             Assert.Equal(true, delRes!["ok"]);
-            Assert.Equal(2, store.List().Count);
+            Assert.Single(store.List());
 
             // link.register + guide.md exposent routine.set + expires_at sous 4096 octets
             Assert.Contains("routine.set", MuseCredentialStore.DefaultGuideMarkdown);
@@ -480,15 +479,11 @@ public sealed class MuseAudioSettingsTests
 
             var store = new MuseRoutineStore(dir);
             IReadOnlyList<MuseRoutine> migrated = store.List();
-            Assert.Equal(2, migrated.Count);
+            Assert.Single(migrated);
             MuseRoutine morning = migrated.First(r => r.Id == "briefing-matin");
-            MuseRoutine anime = migrated.First(r => r.Id == "dessins-animes-vf");
             Assert.Equal("09:00", morning.ExpiresAt);
-            Assert.Contains("Netflix", anime.Prompt);
-            Assert.Contains("Crunchyroll", anime.Prompt);
-            Assert.Contains("VF", anime.Prompt);
-            Assert.Contains("Demon Slayer", anime.Prompt);
-            Assert.Contains("Apothecary Diaries", anime.Prompt);
+            Assert.Equal("schedule", morning.Trigger);
+            Assert.Equal("immediate", morning.Delivery);
 
             // 2. Passé 09:00 -> briefing-matin n'est plus déclenchable même si window_minutes=45
             DateTime monday901 = new(2026, 12, 14, 9, 1, 0);
@@ -513,10 +508,25 @@ public sealed class MuseAudioSettingsTests
             Assert.True(reloaded.ClearExpiredPending(new DateTime(2026, 12, 14, 9, 0, 0)));
             Assert.Null(reloaded.GetActivePending(new DateTime(2026, 12, 14, 9, 0, 1)));
 
-            // 5. Suppression de dessins-animes-vf -> ne réapparaît pas au rechargement grâce à seeded_defaults
-            Assert.True(reloaded.Delete("dessins-animes-vf"));
-            var reloaded2 = new MuseRoutineStore(dir);
-            Assert.Single(reloaded2.List());
+            // 5. Routine événementielle tv_youtube + cooldown + déduplication eventKey
+            MuseRoutine ytRoutine = reloaded.Upsert(
+                id: "youtube-enfant",
+                time: null,
+                days: Array.Empty<string>(),
+                prompt: "Si vidéo enfant, propose une alternative.",
+                label: "Surveillance YouTube",
+                trigger: "tv_youtube",
+                delivery: "queue",
+                cooldownMinutes: 30);
+            Assert.True(ytRoutine.IsEventTrigger);
+            Assert.True(ytRoutine.IsQueuedDelivery);
+            Assert.True(reloaded.HasEnabledEventTrigger("tv_youtube"));
+            DateTime t0 = new(2026, 12, 15, 17, 0, 0, DateTimeKind.Utc);
+            Assert.Single(reloaded.FindDueEventRoutines("tv_youtube", "vid1", t0, t0.ToLocalTime(), isAmbientDark: false));
+            reloaded.MarkEventFired("youtube-enfant", "vid1", t0);
+            Assert.Empty(reloaded.FindDueEventRoutines("tv_youtube", "vid1", t0.AddHours(2), t0.AddHours(2).ToLocalTime(), isAmbientDark: false));
+            Assert.Empty(reloaded.FindDueEventRoutines("tv_youtube", "vid2", t0.AddMinutes(10), t0.AddMinutes(10).ToLocalTime(), isAmbientDark: false));
+            Assert.Single(reloaded.FindDueEventRoutines("tv_youtube", "vid2", t0.AddMinutes(31), t0.AddMinutes(31).ToLocalTime(), isAmbientDark: false));
         }
         finally
         {
@@ -594,7 +604,15 @@ public sealed class MuseAudioSettingsTests
     {
         using var panel = new MuseSettingsPanel();
         MuseRoutine morning = MuseRoutineStore.CreateDefaultMorningBriefing();
-        MuseRoutine anime = MuseRoutineStore.CreateDefaultAnimeVfRoutine();
+        var tvEvent = new MuseRoutine
+        {
+            Id = "youtube-tv",
+            Label = "Surveillance YouTube",
+            Trigger = MuseRoutineStore.TriggerTvYouTube,
+            Delivery = MuseRoutineStore.DeliveryQueue,
+            Enabled = true,
+            Prompt = "Si vidéo enfant, propose une alternative.",
+        };
         var pending = new MusePendingRoutine
         {
             RoutineId = morning.Id,
@@ -603,7 +621,7 @@ public sealed class MuseAudioSettingsTests
             QueuedAtLocal = new DateTime(2026, 12, 14, 8, 30, 0),
             ExpiresAtLocal = new DateTime(2026, 12, 14, 9, 0, 0),
         };
-        panel.SetRoutines(new[] { morning, anime }, pending);
+        panel.SetRoutines(new[] { morning, tvEvent }, pending);
 
         // Onglets en haut à droite
         SKRect routTab = MuseSettingsPanel.TabRect(W, SettingsTab.Routines);
@@ -642,7 +660,7 @@ public sealed class MuseAudioSettingsTests
 
         // Formatage des jours en français
         Assert.Equal("Lun–Ven", MuseSettingsPanel.FormatDaysFrench(morning.Days));
-        Assert.Equal("Mer, Sam, Dim", MuseSettingsPanel.FormatDaysFrench(anime.Days));
+        Assert.Equal("Mer, Sam, Dim", MuseSettingsPanel.FormatDaysFrench(new[] { "wed", "sat", "sun" }));
         Assert.Equal("Une fois", MuseSettingsPanel.FormatDaysFrench(new[] { "once" }));
 
         // Rendu Skia complet de l'onglet Routines sans erreur
@@ -1209,7 +1227,7 @@ public sealed class MuseAudioSettingsTests
     }
 
     [Fact]
-    public async Task AndroidTvAdb_AnimeWatchStore_AndTvTools()
+    public async Task AndroidTvAdb_InboxStore_EventRoutines_AndTvTools()
     {
         // 1. Validation stricte URLs streaming (anti-injection shell + whitelist Netflix/Crunchyroll uniquement)
         Assert.True(MuseAndroidTvAdbClient.TryValidateStreamingUrl("https://www.netflix.com/watch/81091393", "netflix", out _, out string p1, out string pkg1, out _));
@@ -1248,13 +1266,7 @@ public sealed class MuseAudioSettingsTests
         Assert.Equal("O Come, All Ye Faithful", songTitle);
         Assert.Equal("Pentatonix", songArtist);
 
-        // 3. Fenêtre horaire fin de conversation (jamais avant l'école à 7h30 !)
-        Assert.False(MuseTabletForm.IsEndOfConversationTvWindowAllowed(new DateTime(2026, 12, 16, 7, 30, 0))); // Mercredi 7h30
-        Assert.True(MuseTabletForm.IsEndOfConversationTvWindowAllowed(new DateTime(2026, 12, 16, 17, 15, 0))); // Mercredi 17h15
-        Assert.True(MuseTabletForm.IsEndOfConversationTvWindowAllowed(new DateTime(2026, 12, 19, 10, 0, 0)));  // Samedi 10h00
-        Assert.False(MuseTabletForm.IsEndOfConversationTvWindowAllowed(new DateTime(2026, 12, 19, 21, 0, 0))); // Samedi 21h00
-
-        // 4. Store préférences + suggestions VF + outils tv.* + carte HTML 1-tap
+        // 3. Boîte à messages générique (inbox.add/list/consume) + outils tv.* + routine.set événementielle
         string dir = NewTempDir();
         try
         {
@@ -1274,36 +1286,49 @@ public sealed class MuseAudioSettingsTests
                 }
                 return Task.FromResult(sampleDump);
             });
-            var watchStore = new MuseAnimeWatchStore(dir);
+            var inbox = new MuseInboxStore(dir);
+            int lastBadgeCount = -1;
+            inbox.CountChanged += c => lastBadgeCount = c;
+
             var tools = new MuseDeviceTools(
                 appsDirectory: Path.Combine(dir, "apps"),
                 chromecastClient: cast,
                 androidTvAdbClient: adb,
-                animeWatchStore: watchStore);
+                inboxStore: inbox);
 
-            string? shownHtml = null;
-            tools.WebAppRequested += req => shownHtml = req.Html;
-
-            using (JsonDocument saveDoc = JsonDocument.Parse("""{"title":"SPY x FAMILY","platform":"crunchyroll","url":"https://www.crunchyroll.com/series/G4PH0WXVJ/spy-x-family","summary_fr":"Une famille d'espions trop drôle en VF !","episode_note":"Saison 2 VF"}"""))
+            using (JsonDocument addDoc = JsonDocument.Parse("""{"title":"Nouvel épisode VF","message":"L'épisode 9 des Carnets de l'apothicaire vient de sortir sur Crunchyroll !","expires_after_hours":24}"""))
             {
-                var rSave = await tools.TryExecuteAsync("tv.save_suggestion", saveDoc.RootElement, CancellationToken.None);
-                Assert.Equal(true, rSave!["ok"]);
+                var rAdd = await tools.TryExecuteAsync("inbox.add", addDoc.RootElement, CancellationToken.None);
+                Assert.Equal(true, rAdd!["ok"]);
+                Assert.Equal(1, lastBadgeCount);
             }
-            Assert.Single(watchStore.GetActiveSuggestions(onlyUnpresented: true));
-
-            using (JsonDocument showDoc = JsonDocument.Parse("""{"only_new":true}"""))
+            // Déduplication sur ajout identique
+            using (JsonDocument addDup = JsonDocument.Parse("""{"title":"Nouvel épisode VF","message":"L'épisode 9 des Carnets de l'apothicaire vient de sortir sur Crunchyroll !"}"""))
             {
-                var rShow = await tools.TryExecuteAsync("tv.show_suggestions", showDoc.RootElement, CancellationToken.None);
-                Assert.Equal(true, rShow!["ok"]);
+                await tools.TryExecuteAsync("inbox.add", addDup.RootElement, CancellationToken.None);
+                Assert.Equal(1, inbox.CountActive(DateTime.UtcNow));
             }
-            Assert.NotNull(shownHtml);
-            Assert.Contains("SPY x FAMILY", shownHtml);
-            Assert.Contains("Télé du bas", System.Net.WebUtility.HtmlDecode(shownHtml));
-            Assert.Contains("tv_launch", shownHtml);
-            // Déjà présentée -> ne doit plus revenir en onlyUnpresented
-            Assert.Empty(watchStore.GetActiveSuggestions(onlyUnpresented: true));
+            using (JsonDocument listDoc = JsonDocument.Parse("{}"))
+            {
+                var rList = await tools.TryExecuteAsync("inbox.list", listDoc.RootElement, CancellationToken.None);
+                Assert.Equal(true, rList!["ok"]);
+            }
+            using (JsonDocument consumeDoc = JsonDocument.Parse("{}"))
+            {
+                var rCons = await tools.TryExecuteAsync("inbox.consume", consumeDoc.RootElement, CancellationToken.None);
+                Assert.Equal(true, rCons!["ok"]);
+                Assert.Equal(0, lastBadgeCount);
+            }
 
-            using (JsonDocument launchDoc = JsonDocument.Parse("""{"device":"Télé du bas","title":"SPY x FAMILY"}"""))
+            // Routine générique trigger=tv_youtube + delivery=queue via routine.set
+            using (JsonDocument rSetDoc = JsonDocument.Parse("""{"id":"yt-alternative","trigger":"tv_youtube","delivery":"queue","cooldown_minutes":45,"prompt":"Si vidéo enfant, mets une alternative VF en file."}"""))
+            {
+                var rSet = await tools.TryExecuteAsync("routine.set", rSetDoc.RootElement, CancellationToken.None);
+                Assert.Equal(true, rSet!["ok"]);
+                Assert.True(tools.Routines.HasEnabledEventTrigger("tv_youtube"));
+            }
+
+            using (JsonDocument launchDoc = JsonDocument.Parse("""{"device":"Télé du bas","url":"https://www.crunchyroll.com/series/G4PH0WXVJ/spy-x-family","title":"SPY x FAMILY"}"""))
             {
                 var rLaunch = await tools.TryExecuteAsync("tv.launch_show", launchDoc.RootElement, CancellationToken.None);
                 Assert.Equal(true, rLaunch!["ok"]);
@@ -1316,21 +1341,6 @@ public sealed class MuseAudioSettingsTests
                 var rNp = await tools.TryExecuteAsync("tv.now_playing", npDoc.RootElement, CancellationToken.None);
                 Assert.Equal(true, rNp!["ok"]);
             }
-
-            using (JsonDocument prefDoc = JsonDocument.Parse("""{"title":"SPY x FAMILY","liked":false}"""))
-            {
-                var rPref = await tools.TryExecuteAsync("tv.record_preference", prefDoc.RootElement, CancellationToken.None);
-                Assert.Equal(true, rPref!["ok"]);
-            }
-            Assert.Empty(watchStore.GetActiveSuggestions(onlyUnpresented: false));
-
-            // Cooldown YouTube anti-spam
-            DateTime t0 = new(2026, 12, 15, 17, 0, 0, DateTimeKind.Utc);
-            Assert.True(watchStore.CanTriggerYouTubeIntervention("vid1", t0, TimeSpan.FromMinutes(30)));
-            watchStore.RecordYouTubeIntervention("vid1", t0);
-            Assert.False(watchStore.CanTriggerYouTubeIntervention("vid1", t0.AddHours(2), TimeSpan.FromMinutes(30)));
-            Assert.False(watchStore.CanTriggerYouTubeIntervention("vid2", t0.AddMinutes(10), TimeSpan.FromMinutes(30)));
-            Assert.True(watchStore.CanTriggerYouTubeIntervention("vid2", t0.AddMinutes(31), TimeSpan.FromMinutes(30)));
         }
         finally
         {
@@ -1339,7 +1349,7 @@ public sealed class MuseAudioSettingsTests
 
         Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
 
-        // 5. Nettoyage VoiceRepeat : ne jamais épeler de base64, UUID, lien markdown ou chemin sandbox
+        // 4. Nettoyage VoiceRepeat : ne jamais épeler de base64, UUID, lien markdown ou chemin sandbox
         string cleaned = MuseLiveLink.SanitizeTextForVoiceRepeat(
             "Super, ton coloriage est lancé ! ![Nezuko](sandbox://workspace/imagine_media/media-generation-nezuko-coloriage-nouveau-0-02ef839c-fa53-46f3-a9bd-2e2329d2c8b9.png) data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ");
         Assert.Equal("Super, ton coloriage est lancé !", cleaned);
