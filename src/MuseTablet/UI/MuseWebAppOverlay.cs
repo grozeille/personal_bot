@@ -145,6 +145,8 @@ internal sealed class MuseWebAppOverlay : Panel
     private readonly ConcurrentDictionary<string, Task<byte[]?>> _inFlightAssets = new(StringComparer.Ordinal);
     private readonly Panel _topBar;
     private readonly RoundedChipButton _backButton;
+    private readonly Panel _navBackSpacer;
+    private readonly RoundedChipButton _navBackButton;
     private readonly Label _titleLabel;
     private readonly RoundedChipButton _talkButton;
     private readonly Panel _hostPanel;
@@ -204,6 +206,33 @@ internal sealed class MuseWebAppOverlay : Panel
         };
         _backButton.Click += (_, _) => CloseApp();
 
+        _navBackSpacer = new Panel
+        {
+            Dock = DockStyle.Left,
+            Width = 10,
+            BackColor = Color.Black,
+            Visible = false,
+        };
+
+        _navBackButton = new RoundedChipButton
+        {
+            Text = "◀ Précédent",
+            Dock = DockStyle.Left,
+            Width = 136,
+            ChipColor = ChipNormal,
+            CornerRadius = 14,
+            Font = new Font("Segoe UI", 11.5f, FontStyle.Regular),
+            ForeColor = Color.White,
+            Visible = false,
+        };
+        _navBackButton.Click += (_, _) =>
+        {
+            if (_webView?.CoreWebView2 is { CanGoBack: true } core)
+            {
+                core.GoBack();
+            }
+        };
+
         _talkButton = new RoundedChipButton
         {
             Text = "Parler",
@@ -228,6 +257,8 @@ internal sealed class MuseWebAppOverlay : Panel
         };
 
         _topBar.Controls.Add(_titleLabel);
+        _topBar.Controls.Add(_navBackButton);
+        _topBar.Controls.Add(_navBackSpacer);
         _topBar.Controls.Add(_backButton);
         _topBar.Controls.Add(_talkButton);
 
@@ -274,6 +305,7 @@ internal sealed class MuseWebAppOverlay : Panel
         _currentExternalUrl = null;
         ResetDiagnostics();
         _navCompletedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        UpdateNavBackVisibility(false);
         _titleLabel.Text = string.IsNullOrWhiteSpace(title) ? "Mini-app Patate" : title.Trim();
         Visible = true;
         BringToFront();
@@ -317,6 +349,7 @@ internal sealed class MuseWebAppOverlay : Panel
         _currentExternalUrl = uri.AbsoluteUri;
         ResetDiagnostics();
         _navCompletedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        UpdateNavBackVisibility(false);
         _titleLabel.Text = string.IsNullOrWhiteSpace(title) ? _allowedExternalRootHost : title.Trim();
         _loadingLabel.Text = $"Chargement de {_titleLabel.Text}…";
         _loadingLabel.Visible = true;
@@ -449,6 +482,17 @@ internal sealed class MuseWebAppOverlay : Panel
         catch
         {
             return null;
+        }
+    }
+
+    private void UpdateNavBackVisibility(bool? force = null)
+    {
+        if (_disposed) return;
+        bool show = force ?? (!_isVideoPlaying && _isOpen && _webView?.CoreWebView2 is { CanGoBack: true });
+        if (_navBackButton.Visible != show)
+        {
+            _navBackButton.Visible = show;
+            _navBackSpacer.Visible = show;
         }
     }
 
@@ -607,6 +651,7 @@ internal sealed class MuseWebAppOverlay : Panel
         _allowedExternalRootHost = null;
         _currentExternalUrl = null;
         _navCompletedTcs?.TrySetResult(false);
+        UpdateNavBackVisibility(false);
         CancelPrefetch();
         Visible = false;
         DestroyWebView();
@@ -751,12 +796,14 @@ internal sealed class MuseWebAppOverlay : Panel
                 AddWebLog("warn", $"Navigation blocked: {uri}", "nav");
             }
         };
+        core.HistoryChanged += (_, _) => UpdateNavBackVisibility();
         core.NavigationCompleted += (_, e) =>
         {
             if (!e.IsSuccess)
             {
                 AddWebLog("error", $"Navigation failed: {e.WebErrorStatus}", "navigation");
             }
+            UpdateNavBackVisibility();
             _navCompletedTcs?.TrySetResult(e.IsSuccess);
         };
         core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
