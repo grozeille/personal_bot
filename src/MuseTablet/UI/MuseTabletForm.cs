@@ -89,6 +89,8 @@ internal sealed class MuseTabletForm : Form
     private string? _youtubeCandidateVideoKey;
     private DateTime _youtubeCandidateFirstSeenUtc;
     private bool _endOfConvSuggestionSentThisSession;
+    private DateTime _lastColoringPrintTapUtc = DateTime.MinValue;
+    private int _lastOverlayImageBytesLen;
     private int _updateCheckInProgress;
     private int _updateApplyInProgress;
     private PowerLineStatus? _lastPowerLine;
@@ -500,8 +502,13 @@ internal sealed class MuseTabletForm : Form
             {
                 _webAppOverlay.CloseApp();
             }
-            bool ok = _renderer.SetOverlayImage(req.ImageBytes, req.Caption, _clock.Elapsed, req.DurationSeconds, req.KeepOpen);
-            AppendLog($"ImageOverlay shown={ok} bytes={req.ImageBytes.Length} duration={req.DurationSeconds:F0}s keepOpen={req.KeepOpen}");
+            // Empêche un événement `delta.presentation` redondant (10 s après) de retirer `keep_open=true` sur la même image
+            bool keepOpen = req.KeepOpen
+                || (_renderer.HasOverlayImage && _renderer.IsOverlayPinned && req.ImageBytes.Length == _lastOverlayImageBytesLen);
+            double duration = keepOpen ? 0.0 : req.DurationSeconds;
+            bool ok = _renderer.SetOverlayImage(req.ImageBytes, req.Caption, _clock.Elapsed, duration, keepOpen);
+            if (ok) _lastOverlayImageBytesLen = req.ImageBytes.Length;
+            AppendLog($"ImageOverlay shown={ok} bytes={req.ImageBytes.Length} duration={duration:F0}s keepOpen={keepOpen}");
         });
 
         link.DeviceTools.VideoRequested += req => Ui(() =>
@@ -1031,9 +1038,14 @@ internal sealed class MuseTabletForm : Form
         if (_renderer.HasOverlayImage
             && MuseCanvasRenderer.ColoringOverlayButtonRect(ClientSize.Width).Contains(up.X, up.Y))
         {
+            if ((DateTime.UtcNow - _lastColoringPrintTapUtc).TotalSeconds < 8.0)
+            {
+                return;
+            }
             MuseLiveLink? link = _liveLink;
             if (link is not null && link.IsConnected && link.DeviceTools.TryGetLastDisplayedImage() is { } lastImg)
             {
+                _lastColoringPrintTapUtc = DateTime.UtcNow;
                 _renderer.ExtendOverlayImage(_clock.Elapsed, 60.0, "Patate prépare la version coloriage…", pin: true);
                 _agentBusy = true;
                 _lastAgentActivityUtc = DateTime.UtcNow;

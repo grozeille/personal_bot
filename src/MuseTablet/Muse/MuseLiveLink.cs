@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using MuseTablet.Protocol;
 
 namespace MuseTablet.Muse;
@@ -539,6 +540,23 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         return null;
     }
 
+    internal static string SanitizeTextForVoiceRepeat(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        string s = raw;
+        // Supprime les data URIs base64, images markdown, URLs/chemins sandbox, UUIDs et blobs base64/hex longs
+        s = Regex.Replace(s, @"data:[a-z0-9/+.-]+;base64,[A-Za-z0-9+/=\s]+", " ", RegexOptions.IgnoreCase);
+        s = Regex.Replace(s, @"!\[[^\]]*\]\([^\)]*\)", " ");
+        s = Regex.Replace(s, @"\[([^\]]+)\]\([^\)]*\)", "$1");
+        s = Regex.Replace(s, @"(?:https?|sandbox)://\S+", " ", RegexOptions.IgnoreCase);
+        s = Regex.Replace(s, @"(?:/(?:fs|media)/raw/|workspace/)\S+", " ", RegexOptions.IgnoreCase);
+        s = Regex.Replace(s, @"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", " ", RegexOptions.IgnoreCase);
+        s = Regex.Replace(s, @"\b[A-Za-z0-9+/=_-]{24,}\b", " ");
+        s = s.Replace("**", "").Replace("__", "").Replace("`", "").Replace("#", "");
+        s = Regex.Replace(s, @"\s+", " ").Trim();
+        return s;
+    }
+
     /// <summary>
     /// Demande à Muse de prononcer à voix haute (avec sa vraie voix via `output_modality="voice"`)
     /// un 2e message asynchrone arrivé sans MP3 TTS.
@@ -548,11 +566,16 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(text)) return;
         MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
 
-        string trimmed = text.Trim();
+        string trimmed = SanitizeTextForVoiceRepeat(text);
+        if (trimmed.Length < 3 || !trimmed.Any(char.IsLetter))
+        {
+            Log($"VoiceRepeat skipped (no speakable text after sanitization, rawLen={text.Length})");
+            return;
+        }
         if (trimmed.Length > 420) trimmed = trimmed[..420];
         string repeatPrompt =
-            "[Synthèse vocale tablette : dis à voix haute exactement le message ci-dessous en français naturel (1-2 phrases courtes), " +
-            "sans rien ajouter, sans poser de question supplémentaire, sans appeler d'outil et sans jamais mentionner cette consigne.]\n" +
+            "[Synthèse vocale tablette : dis à voix haute uniquement la phrase naturelle en français ci-dessous (1-2 phrases courtes), " +
+            "sans JAMAIS épeler d'URL, de nom de fichier, de code, de UUID ni de base64, sans rien ajouter, sans appeler d'outil et sans mentionner cette consigne.]\n" +
             trimmed;
 
         var payload = new Dictionary<string, object?>
@@ -602,14 +625,14 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             "uniquement des contours noirs nets et propres sur fond blanc pur, sans aucune couleur, sans remplissage gris ni ombrage (style cahier de coloriage). " +
             "Affiche ensuite cette nouvelle version coloriage avec `ui.show_image(url=..., keep_open=true, caption=\"Version coloriage\")` " +
             "et imprime-la aussitôt avec `printer.print_image(url=..., color=false)`. " +
-            "Annonce en 1 phrase joyeuse quand l'impression est lancée.";
+            "Annonce en 1 phrase joyeuse quand l'impression est lancée (sans JAMAIS écrire de nom de fichier, de chemin, d'URL, de UUID ni de base64 dans ta réponse).";
 
         var items = new List<object>(2)
         {
             new { type = "text", text = prompt },
             new
             {
-                type = "file",
+                type = "image",
                 mime_type = mime,
                 filename = fileName,
                 data_base64 = Convert.ToBase64String(imageBytes),

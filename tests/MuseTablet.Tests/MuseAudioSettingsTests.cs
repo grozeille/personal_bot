@@ -1338,6 +1338,12 @@ public sealed class MuseAudioSettingsTests
         }
 
         Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
+
+        // 5. Nettoyage VoiceRepeat : ne jamais épeler de base64, UUID, lien markdown ou chemin sandbox
+        string cleaned = MuseLiveLink.SanitizeTextForVoiceRepeat(
+            "Super, ton coloriage est lancé ! ![Nezuko](sandbox://workspace/imagine_media/media-generation-nezuko-coloriage-nouveau-0-02ef839c-fa53-46f3-a9bd-2e2329d2c8b9.png) data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ");
+        Assert.Equal("Super, ton coloriage est lancé !", cleaned);
+        Assert.Equal("", MuseLiveLink.SanitizeTextForVoiceRepeat("02ef839c-fa53-46f3-a9bd-2e2329d2c8b9"));
     }
 
     private static string NewTempDir() =>
