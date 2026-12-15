@@ -1105,6 +1105,97 @@ public sealed class MuseAudioSettingsTests
         Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
     }
 
+    [Fact]
+    public async Task ChromecastClient_ProtobufMatching_AndCastTools()
+    {
+        // 1. Round-trip Protobuf CastMessage
+        byte[] encoded = MuseChromecastClient.EncodeCastMessage("sender-0", "receiver-0", "urn:x-cast:com.google.cast.receiver", """{"type":"LAUNCH","appId":"CC1AD845"}""");
+        var decoded = MuseChromecastClient.DecodeCastMessage(encoded);
+        Assert.NotNull(decoded);
+        Assert.Equal("sender-0", decoded!.SourceId);
+        Assert.Equal("receiver-0", decoded.DestinationId);
+        Assert.Equal("urn:x-cast:com.google.cast.receiver", decoded.Namespace);
+        Assert.Contains("CC1AD845", decoded.PayloadUtf8);
+
+        // 2. Extraction transportId depuis RECEIVER_STATUS
+        const string statusJson = """{"type":"RECEIVER_STATUS","status":{"applications":[{"appId":"CC1AD845","transportId":"web-42","sessionId":"sess-1"}]}}""";
+        Assert.True(MuseChromecastClient.TryExtractAppTransportId(statusJson, "CC1AD845", out string? tid));
+        Assert.Equal("web-42", tid);
+
+        // 3. Matching souple français (« Télé du haut » / « Télé du bas »)
+        var tvs = new List<MuseCastDevice>
+        {
+            new("Télé du haut", "192.168.0.16", 8009),
+            new("Télé du bas", "192.168.0.22", 8009),
+            new("Grande Télé", "192.168.0.41", 8009),
+        };
+        Assert.Equal("192.168.0.16", MuseChromecastClient.ResolveDevice(tvs, "télé du haut")?.IpAddress);
+        Assert.Equal("192.168.0.16", MuseChromecastClient.ResolveDevice(tvs, "en haut")?.IpAddress);
+        Assert.Equal("192.168.0.22", MuseChromecastClient.ResolveDevice(tvs, "la télé du bas")?.IpAddress);
+        Assert.Equal("192.168.0.22", MuseChromecastClient.ResolveDevice(tvs, "bas")?.IpAddress);
+        Assert.Null(MuseChromecastClient.ResolveDevice(tvs, null)); // ambigu -> Muse demande laquelle
+
+        // 4. Outils cast.list_devices / cast.show_image / cast.stop
+        string? castedTv = null;
+        string? stoppedTv = null;
+        using var cast = new MuseChromecastClient(
+            discoverOverride: _ => Task.FromResult<IReadOnlyList<MuseCastDevice>>(tvs),
+            castImageOverride: (dev, _, _, _, _) =>
+            {
+                castedTv = dev.Name;
+                return Task.FromResult(new MuseCastResult(true, $"Image affichée sur {dev.Name}", dev.Name, dev.IpAddress));
+            },
+            stopCastOverride: (dev, _) =>
+            {
+                stoppedTv = dev.Name;
+                return Task.FromResult(new MuseCastResult(true, $"Cast arrêté sur {dev.Name}", dev.Name, dev.IpAddress));
+            });
+
+        byte[] pngBytes;
+        using (var surf = SKSurface.Create(new SKImageInfo(32, 32)))
+        {
+            surf.Canvas.Clear(SKColors.MediumPurple);
+            using SKImage img = surf.Snapshot();
+            using SKData data = img.Encode(SKEncodedImageFormat.Png, 90);
+            pngBytes = data.ToArray();
+        }
+
+        string dir = NewTempDir();
+        try
+        {
+            var tools = new MuseDeviceTools(appsDirectory: Path.Combine(dir, "apps"), chromecastClient: cast);
+
+            using (JsonDocument listDoc = JsonDocument.Parse("{}"))
+            {
+                var rList = await tools.TryExecuteAsync("cast.list_devices", listDoc.RootElement, CancellationToken.None);
+                Assert.Equal(true, rList!["ok"]);
+                var payload = (Dictionary<string, object?>)rList["payload"]!;
+                Assert.Equal(3, payload["count"]);
+            }
+
+            tools.RememberDisplayedImage(pngBytes, "Pikachu");
+            using (JsonDocument castDoc = JsonDocument.Parse("""{"device":"Télé du haut"}"""))
+            {
+                var rCast = await tools.TryExecuteAsync("cast.show_image", castDoc.RootElement, CancellationToken.None);
+                Assert.Equal(true, rCast!["ok"]);
+                Assert.Equal("Télé du haut", castedTv);
+            }
+
+            using (JsonDocument stopDoc = JsonDocument.Parse("""{"device":"en bas"}"""))
+            {
+                var rStop = await tools.TryExecuteAsync("cast.stop", stopDoc.RootElement, CancellationToken.None);
+                Assert.Equal(true, rStop!["ok"]);
+                Assert.Equal("Télé du bas", stoppedTv);
+            }
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+
+        Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
+    }
+
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "musetablet-audio-" + Guid.NewGuid().ToString("N"));
 

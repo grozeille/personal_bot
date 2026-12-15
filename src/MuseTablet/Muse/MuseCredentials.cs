@@ -94,7 +94,7 @@ internal sealed class MuseCredentialStore
         ## Écran Web, sites, images & impression (`ui.*`, `printer.*`)
         - **Mini-app / Site** : `ui.show_html(html, title, save_as?)` (`ui.list_apps`, `ui.open_app`, `ui.close`) + vérifie `error_count`/`ui.get_logs` si bug ; `ui.open_url(url, title?)` (sites HTTPS child-safe).
         - **Lettre / Briefing** : rends en HTML autonome et appelle `ui.show_html(html, title)`.
-        - **Image / Coloriage / Impression** : `ui.show_image(keep_open=true)` sans timer (modèle dessin/coloriage) ; `printer.print_image` (couleur Letter US ; version coloriage = génère contours noirs N&B fond blanc puis `color=false`).
+        - **Image / Cast TV / Impression** : `ui.show_image(keep_open=true)` sans timer (modèle dessin) ; `cast.show_image(device="Télé du haut"|"Télé du bas")` (+ `cast.stop`) ; `printer.print_image` (couleur Letter US ; version coloriage = contours noirs N&B fond blanc puis `color=false`).
         - **Vidéo / Réglages / Routines** : `ui.show_video`, `ui.show_settings`, `routine.set`/`list`/`delete`.
         """;
 

@@ -42,6 +42,7 @@ internal sealed class MuseDeviceTools
     private readonly MuseRoutineStore _routines;
     private readonly MuseUrlSafetyFilter _urlFilter;
     private readonly MuseImagePrinter _printer;
+    private readonly MuseChromecastClient _cast;
     private readonly object _unoLock = new();
     private readonly object _lastImageLock = new();
     private byte[]? _lastDisplayedImageBytes;
@@ -50,6 +51,7 @@ internal sealed class MuseDeviceTools
     public MuseRoutineStore Routines => _routines;
     public MuseUrlSafetyFilter UrlFilter => _urlFilter;
     public MuseImagePrinter Printer => _printer;
+    public MuseChromecastClient Chromecast => _cast;
 
     /// <summary>Fournisseurs optionnels branchés par MuseTabletForm sur MuseWebAppOverlay pour diagnostiquer les mini-apps.</summary>
     public Func<int, CancellationToken, Task<MuseWebDiagnostics?>>? WebInitialDiagnosticsWaiter { get; set; }
@@ -81,7 +83,8 @@ internal sealed class MuseDeviceTools
         MuseHeadController? headController = null,
         MuseRoutineStore? routineStore = null,
         MuseUrlSafetyFilter? urlSafetyFilter = null,
-        MuseImagePrinter? imagePrinter = null)
+        MuseImagePrinter? imagePrinter = null,
+        MuseChromecastClient? chromecastClient = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -97,6 +100,7 @@ internal sealed class MuseDeviceTools
         _routines = routineStore ?? new MuseRoutineStore(stateDir);
         _urlFilter = urlSafetyFilter ?? new MuseUrlSafetyFilter(stateDir);
         _printer = imagePrinter ?? new MuseImagePrinter();
+        _cast = chromecastClient ?? new MuseChromecastClient();
     }
 
     public bool IsUnoTableVisible
@@ -221,6 +225,15 @@ internal sealed class MuseDeviceTools
 
             case "printer.print_image":
                 return await HandlePrintImageAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "cast.list_devices":
+                return await HandleCastListDevicesAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "cast.show_image":
+                return await HandleCastShowImageAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "cast.stop":
+                return await HandleCastStopAsync(paramsEl, ct).ConfigureAwait(false);
 
             case "ui.show_video":
                 return await HandleUiShowVideoAsync(paramsEl, ct).ConfigureAwait(false);
@@ -707,6 +720,102 @@ internal sealed class MuseDeviceTools
             ["color"] = res.Color,
             ["orientation"] = res.Orientation,
             ["copies"] = res.Copies,
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleCastListDevicesAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        bool refresh = ReadBool(paramsEl, "refresh") ?? true;
+        IReadOnlyList<MuseCastDevice> devices = await _cast.DiscoverDevicesAsync(forceRefresh: refresh, ct).ConfigureAwait(false);
+        var list = devices.Select(d => new Dictionary<string, object?>
+        {
+            ["name"] = d.Name,
+            ["ip"] = d.IpAddress,
+            ["port"] = d.Port,
+            ["model"] = d.Model,
+        }).ToList();
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["count"] = list.Count,
+            ["devices"] = list,
+            ["message"] = list.Count == 0
+                ? "Aucune TV / Chromecast détectée sur le Wi-Fi."
+                : $"TV disponibles : {string.Join(", ", devices.Select(d => d.Name))}.",
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleCastShowImageAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? device = ReadString(paramsEl, "device") ?? ReadString(paramsEl, "tv") ?? ReadString(paramsEl, "target");
+        string? b64 = ReadString(paramsEl, "image_base64") ?? ReadString(paramsEl, "data_base64") ?? ReadString(paramsEl, "base64");
+        string? url = ReadString(paramsEl, "url") ?? ReadString(paramsEl, "image_url") ?? ReadString(paramsEl, "path");
+        string? title = ReadString(paramsEl, "title") ?? ReadString(paramsEl, "caption");
+
+        byte[]? bytes = null;
+        if (!string.IsNullOrWhiteSpace(b64))
+        {
+            bytes = TryDecodeBase64Image(b64);
+        }
+        else if (!string.IsNullOrWhiteSpace(url))
+        {
+            bytes = url.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+                ? TryDecodeBase64Image(url)
+                : await _imageFetcher(url, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            lock (_lastImageLock)
+            {
+                bytes = _lastDisplayedImageBytes;
+                title ??= _lastDisplayedImageCaption;
+            }
+        }
+
+        if (bytes is not { Length: > 0 } || bytes.Length > MaxImageBytes)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "Aucune image disponible à caster : affiche d'abord une image avec ui.show_image ou fournis url/image_base64.",
+            };
+        }
+
+        MuseCastResult res = await _cast.CastImageAsync(bytes, device, title, ct).ConfigureAwait(false);
+        if (!res.Ok)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = res.Message,
+                ["device"] = res.DeviceName,
+            };
+        }
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = res.Message,
+            ["device"] = res.DeviceName,
+            ["ip"] = res.DeviceIp,
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleCastStopAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? device = ReadString(paramsEl, "device") ?? ReadString(paramsEl, "tv") ?? ReadString(paramsEl, "target");
+        MuseCastResult res = await _cast.StopCastAsync(device, ct).ConfigureAwait(false);
+        if (!res.Ok)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = res.Message,
+            };
+        }
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = res.Message,
+            ["device"] = res.DeviceName,
         });
     }
 
