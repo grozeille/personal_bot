@@ -390,26 +390,28 @@ public sealed class MuseAudioSettingsTests
             var store = new MuseRoutineStore(dir);
             IReadOnlyList<MuseRoutine> initial = store.List();
             Assert.Equal(2, initial.Count);
-            Assert.Contains(initial, r => r.Id == "briefing-matin" && r.Time == "08:30" && r.ExpiresAt == "09:00");
+            Assert.Contains(initial, r => r.Id == "briefing-matin" && r.Time == "07:15" && r.ExpiresAt == "08:00");
             Assert.Contains(initial, r => r.Id == "dessins-animes-vf" && r.Time == "17:00" && r.ExpiresAt == "20:00");
             Assert.True(File.Exists(store.FilePath));
 
-            // Lundi 08:35 dans le noir -> bloqué par require_light=true
-            DateTime monday835 = new(2026, 12, 14, 8, 35, 0);
-            Assert.Null(store.FindNextDue(monday835, isAmbientDark: true));
+            // Lundi 07:20 dans le noir -> bloqué par require_light=true
+            DateTime monday720 = new(2026, 12, 14, 7, 20, 0);
+            Assert.Null(store.FindNextDue(monday720, isAmbientDark: true));
 
-            // Dès que la lumière s'allume dans la fenêtre (20 min) -> dû !
-            MuseRoutine? due = store.FindNextDue(monday835, isAmbientDark: false);
+            // Rattrapage complet jusqu'à expires_at (07:55 < 08:00 -> toujours dû, 08:00 -> expiré)
+            DateTime monday755 = new(2026, 12, 14, 7, 55, 0);
+            Assert.Null(store.FindNextDue(new DateTime(2026, 12, 14, 8, 0, 0), isAmbientDark: false));
+            MuseRoutine? due = store.FindNextDue(monday755, isAmbientDark: false);
             Assert.NotNull(due);
             Assert.Equal("briefing-matin", due!.Id);
 
             // Une fois marqué exécuté -> plus de doublon le même jour
-            store.MarkFired(due.Id, monday835);
-            Assert.Null(store.FindNextDue(monday835.AddMinutes(2), isAmbientDark: false));
+            store.MarkFired(due.Id, monday755);
+            Assert.Null(store.FindNextDue(monday755.AddMinutes(2), isAmbientDark: false));
 
-            // Samedi 08:35 -> hors jours de semaine
-            DateTime saturday835 = new(2026, 12, 19, 8, 35, 0);
-            Assert.Null(store.FindNextDue(saturday835, isAmbientDark: false));
+            // Samedi 07:20 -> hors jours de semaine
+            DateTime saturday720 = new(2026, 12, 19, 7, 20, 0);
+            Assert.Null(store.FindNextDue(saturday720, isAmbientDark: false));
 
             // Outils routine.set (once + expires_at) + routine.list + routine.delete
             var tools = new MuseDeviceTools(appsDirectory: Path.Combine(dir, "apps"), routineStore: store);

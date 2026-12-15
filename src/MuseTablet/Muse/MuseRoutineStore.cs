@@ -329,6 +329,17 @@ internal sealed class MuseRoutineStore
                 DateTime expiresAt = ComputeExpiration(r, localNow);
                 if (localNow >= expiresAt) continue;
 
+                // Si expires_at est explicitement défini (ex. 07:15 -> 08:00), la routine reste rattrapable
+                // jusqu'à son heure d'expiration (ex. dès qu'un jeu/conversation en cours se termine).
+                if (TryNormalizeTime(r.ExpiresAt, out _, out _))
+                {
+                    if (nowTime >= schedTime)
+                    {
+                        return r.Clone();
+                    }
+                    continue;
+                }
+
                 TimeSpan window = TimeSpan.FromMinutes(Math.Clamp(r.WindowMinutes, 1, 180));
                 if (nowTime >= schedTime && nowTime <= schedTime + window)
                 {
@@ -529,10 +540,10 @@ internal sealed class MuseRoutineStore
     {
         Id = MorningBriefingId,
         Label = "Briefing du matin",
-        Time = "08:30",
+        Time = "07:15",
         Days = new List<string>(Weekdays),
-        WindowMinutes = 20,
-        ExpiresAt = "09:00",
+        WindowMinutes = 45,
+        ExpiresAt = "08:00",
         RequireLight = true,
         Enabled = true,
         Prompt = "Appelle device.weather pour aujourd'hui et vérifie s'il y a un événement ou mail d'école ou service de garde aujourd'hui. Fais un bonjour joyeux en 2 phrases courtes avec la météo/habillage et l'info école s'il y en a une.",
