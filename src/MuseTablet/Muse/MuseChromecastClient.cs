@@ -263,9 +263,16 @@ internal sealed class MuseChromecastClient : IDisposable
                     await WriteCastMessageAsync(ssl, senderId, frame.SourceId, NsHeartbeat, """{"type":"PONG"}""", launchCts.Token).ConfigureAwait(false);
                     continue;
                 }
-                if (frame.Namespace == NsReceiver && TryExtractAppTransportId(frame.PayloadUtf8, DefaultMediaReceiverAppId, out transportId))
+                if (frame.Namespace == NsReceiver)
                 {
-                    break;
+                    if (frame.PayloadUtf8.Contains("\"LAUNCH_ERROR\"", StringComparison.Ordinal))
+                    {
+                        throw new IOException($"La TV a refusé le lancement Cast ({frame.PayloadUtf8}).");
+                    }
+                    if (TryExtractAppTransportId(frame.PayloadUtf8, DefaultMediaReceiverAppId, out transportId))
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -535,28 +542,66 @@ internal sealed class MuseChromecastClient : IDisposable
     {
         var byIp = new ConcurrentDictionary<string, MuseCastDevice>(StringComparer.OrdinalIgnoreCase);
 
-        // 1. Requête mDNS multicast standard (_googlecast._tcp.local -> réponse ~150-400 ms)
-        try
+        // 1 & 2 en parallèle : mDNS multicast (`_googlecast._tcp.local`, ~1,2 s) + ARP/`:8008/setup/eureka_info` (~0,9 s)
+        // Garantit la découverte même si un paquet mDNS se perd ou si une TV héberge aussi un Google Cast Group audio.
+        Task mdnsTask = Task.Run(async () =>
         {
-            await DiscoverViaMdnsAsync(byIp, ct).ConfigureAwait(false);
-        }
-        catch
+            try { await DiscoverViaMdnsAsync(byIp, ct).ConfigureAwait(false); }
+            catch { }
+        }, ct);
+        Task arpTask = Task.Run(async () =>
         {
-        }
+            try { await DiscoverViaArpEurekaAsync(byIp, ct).ConfigureAwait(false); }
+            catch { }
+        }, ct);
 
-        // 2. Complément / repli via table ARP + :8008/setup/eureka_info si mDNS bloqué ou partiel
-        if (byIp.IsEmpty)
-        {
-            try
-            {
-                await DiscoverViaArpEurekaAsync(byIp, ct).ConfigureAwait(false);
-            }
-            catch
-            {
-            }
-        }
-
+        await Task.WhenAll(mdnsTask, arpTask).ConfigureAwait(false);
         return byIp.Values.OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    internal static bool IsAudioOnlyCastTarget(string? model, int port, int? capabilitiesMask = null)
+    {
+        if (!string.IsNullOrWhiteSpace(model)
+            && model.Contains("Cast Group", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        // Bit 0 du champ TXT `ca=` = VIDEO_OUT (0 sur les groupes audio Cast et enceintes sans écran)
+        if (capabilitiesMask is int ca && (ca & 1) == 0)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    internal static void MergeDiscoveredDevice(ConcurrentDictionary<string, MuseCastDevice> byIp, MuseCastDevice incoming)
+    {
+        if (IsAudioOnlyCastTarget(incoming.Model, incoming.Port))
+        {
+            return;
+        }
+
+        byIp.AddOrUpdate(
+            incoming.IpAddress,
+            incoming,
+            (_, existing) =>
+            {
+                // Ne jamais laisser un port dynamique (ex. groupe Cast 32xxx) écraser le récepteur principal port 8009
+                if (existing.Port == 8009 && incoming.Port != 8009)
+                {
+                    return existing;
+                }
+                if (incoming.Port == 8009 && existing.Port != 8009)
+                {
+                    return incoming;
+                }
+                // Garder le nom mDNS/eureka le plus riche (avec Model renseigné en priorité)
+                if (!string.IsNullOrWhiteSpace(existing.Model) && string.IsNullOrWhiteSpace(incoming.Model))
+                {
+                    return existing;
+                }
+                return incoming;
+            });
     }
 
     private static async Task DiscoverViaMdnsAsync(ConcurrentDictionary<string, MuseCastDevice> byIp, CancellationToken ct)
@@ -586,7 +631,7 @@ internal sealed class MuseChromecastClient : IDisposable
 
             if (TryParseMdnsCastPacket(rx.Buffer, rx.RemoteEndPoint.Address.ToString(), out MuseCastDevice? dev) && dev is not null)
             {
-                byIp[dev.IpAddress] = dev;
+                MergeDiscoveredDevice(byIp, dev);
             }
         }
     }
@@ -627,6 +672,7 @@ internal sealed class MuseChromecastClient : IDisposable
         string? friendlyName = null;
         string? model = null;
         string? ipv4 = null;
+        int? capabilitiesMask = null;
         int port = 8009;
         int totalRecords = anCount + nsCount + arCount;
 
@@ -658,13 +704,20 @@ internal sealed class MuseChromecastClient : IDisposable
                     tPos += len;
                     if (kv.StartsWith("fn=", StringComparison.OrdinalIgnoreCase)) friendlyName = kv[3..].Trim();
                     else if (kv.StartsWith("md=", StringComparison.OrdinalIgnoreCase)) model = kv[3..].Trim();
+                    else if (kv.StartsWith("ca=", StringComparison.OrdinalIgnoreCase)
+                             && int.TryParse(kv[3..].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int caVal))
+                    {
+                        capabilitiesMask = caVal;
+                    }
                 }
             }
             pos += rdLen;
         }
 
         if (string.IsNullOrWhiteSpace(friendlyName)) return false;
-        device = new MuseCastDevice(friendlyName, ipv4 ?? fallbackIp, port is > 0 and <= 65535 ? port : 8009, model);
+        int resolvedPort = port is > 0 and <= 65535 ? port : 8009;
+        if (IsAudioOnlyCastTarget(model, resolvedPort, capabilitiesMask)) return false;
+        device = new MuseCastDevice(friendlyName, ipv4 ?? fallbackIp, resolvedPort, model);
         return true;
     }
 
@@ -736,7 +789,7 @@ internal sealed class MuseChromecastClient : IDisposable
                     string name = (nameEl.GetString() ?? "").Trim();
                     if (name.Length > 0)
                     {
-                        byIp[ip] = new MuseCastDevice(name, ip, 8009);
+                        MergeDiscoveredDevice(byIp, new MuseCastDevice(name, ip, 8009));
                     }
                 }
             }

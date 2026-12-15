@@ -1135,6 +1135,18 @@ public sealed class MuseAudioSettingsTests
         Assert.Equal("192.168.0.22", MuseChromecastClient.ResolveDevice(tvs, "bas")?.IpAddress);
         Assert.Null(MuseChromecastClient.ResolveDevice(tvs, null)); // ambigu -> Muse demande laquelle
 
+        // 3b. Un Google Cast Group audio (ex. "TV et Nest Hub", port 32077, ca=198692) ne doit JAMAIS écraser la TV (port 8009) sur la même IP
+        Assert.True(MuseChromecastClient.IsAudioOnlyCastTarget("Google Cast Group", 32077, 198692));
+        Assert.False(MuseChromecastClient.IsAudioOnlyCastTarget("Google TV Streamer", 8009, 464901));
+        var merged = new System.Collections.Concurrent.ConcurrentDictionary<string, MuseCastDevice>(StringComparer.OrdinalIgnoreCase);
+        MuseChromecastClient.MergeDiscoveredDevice(merged, new MuseCastDevice("Télé du haut", "192.168.0.16", 8009, "Google TV Streamer"));
+        MuseChromecastClient.MergeDiscoveredDevice(merged, new MuseCastDevice("TV et Nest Hub", "192.168.0.16", 32077, "Google Cast Group"));
+        MuseChromecastClient.MergeDiscoveredDevice(merged, new MuseCastDevice("Télé du haut", "192.168.0.16", 8009, null));
+        Assert.Single(merged);
+        Assert.Equal("Télé du haut", merged["192.168.0.16"].Name);
+        Assert.Equal(8009, merged["192.168.0.16"].Port);
+        Assert.Equal("Google TV Streamer", merged["192.168.0.16"].Model);
+
         // 4. Outils cast.list_devices / cast.show_image / cast.stop
         string? castedTv = null;
         string? stoppedTv = null;

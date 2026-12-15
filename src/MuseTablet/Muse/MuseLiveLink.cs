@@ -952,6 +952,18 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     ? TimeSpan.FromSeconds(45)
                     : (command is "camera.capture" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
                 result = await ExecuteCommandAsync(command, root, invokeCts.Token).ConfigureAwait(false);
+                if (command.StartsWith("cast.", StringComparison.Ordinal) || command.StartsWith("printer.", StringComparison.Ordinal))
+                {
+                    bool okFlag = result.TryGetValue("ok", out object? okObj) && okObj is true;
+                    string? detail = null;
+                    if (result.TryGetValue("error", out object? errObj) && errObj is string errStr) detail = errStr;
+                    else if (result.TryGetValue("payload", out object? pObj) && pObj is Dictionary<string, object?> pDict
+                             && pDict.TryGetValue("message", out object? mObj) && mObj is string msgStr)
+                    {
+                        detail = msgStr;
+                    }
+                    Log($"link.result command={command} ok={okFlag} {detail}");
+                }
             }
             catch (Exception ex)
             {
