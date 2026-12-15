@@ -590,6 +590,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             _deviceId = !string.IsNullOrWhiteSpace(pairing.NodeId) ? pairing.NodeId : _store.ResolveDeviceId();
             _sideChatSessionId = _rawSideChatId is null ? null : NormalizeSideChatUuid(_rawSideChatId, _deviceId);
 
+            bool vmWaking = false;
             try
             {
                 ConnectionChanged?.Invoke(false, false, "Connexion à Muse…");
@@ -636,8 +637,13 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                Log($"Session error: {ex.GetType().Name}: {ex.Message}");
-                ConnectionChanged?.Invoke(false, false, $"Reconnexion… ({ex.Message})");
+                vmWaking = IsVmWakingError(ex);
+                Log(vmWaking
+                    ? $"Muse VM waking up ({ex.Message}) -> fast retry in 3s"
+                    : $"Session error: {ex.GetType().Name}: {ex.Message}");
+                ConnectionChanged?.Invoke(false, false, vmWaking
+                    ? $"Réveil de {_displayName}…"
+                    : $"Reconnexion… ({ex.Message})");
             }
             finally
             {
@@ -648,14 +654,25 @@ internal sealed class MuseLiveLink : IAsyncDisposable
 
             try
             {
-                await Task.Delay(backoffMs, ct).ConfigureAwait(false);
+                await Task.Delay(vmWaking ? 3000 : backoffMs, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
                 break;
             }
-            backoffMs = Math.Min(backoffMs * 2, 15000);
+            backoffMs = vmWaking ? 3000 : Math.Min(backoffMs * 2, 15000);
         }
+    }
+
+    internal static bool IsVmWakingError(Exception ex)
+    {
+        string msg = ex.Message ?? "";
+        return msg.Contains("'502'", StringComparison.Ordinal)
+            || msg.Contains(" 502", StringComparison.Ordinal)
+            || msg.Contains("'503'", StringComparison.Ordinal)
+            || msg.Contains(" 503", StringComparison.Ordinal)
+            || msg.Contains("Bad Gateway", StringComparison.OrdinalIgnoreCase)
+            || msg.Contains("Service Unavailable", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task RunControlStreamAsync(IMuseNoiseSession session, string nodeId, CancellationToken ct)

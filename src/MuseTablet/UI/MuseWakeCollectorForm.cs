@@ -334,18 +334,15 @@ internal sealed class MuseWakeCollectorForm : Form
         }
 
         engine.Reset();
-        // Applique le même gain doux x2,4 que MuseWakeWordListener sur une copie (sans modifier le WAV brut archivé)
-        byte[] gained = new byte[rawPcm.Length];
-        Buffer.BlockCopy(rawPcm, 0, gained, 0, rawPcm.Length);
-        MuseWakeWordListener.ApplySoftGainInPlace(gained, 2.4f);
-
+        // Applique le même gain adaptatif sans saturation que MuseWakeWordListener sur chaque trame 80 ms
         float maxScore = 0f;
         int consec52 = 0, consec70 = 0;
         bool det52 = false, det70 = false;
-        for (int off = 0; off + frameBytes <= gained.Length; off += frameBytes)
+        for (int off = 0; off + frameBytes <= rawPcm.Length; off += frameBytes)
         {
             byte[] frame = new byte[frameBytes];
-            Buffer.BlockCopy(gained, off, frame, 0, frameBytes);
+            Buffer.BlockCopy(rawPcm, off, frame, 0, frameBytes);
+            MuseWakeWordListener.ApplyAdaptiveWakeGainInPlace(frame);
             var (_, score) = engine.FeedPcm16Bytes(frame);
             if (score > maxScore) maxScore = score;
             if (score >= 0.52f) { if (++consec52 >= 2) det52 = true; } else consec52 = 0;

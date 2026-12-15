@@ -112,6 +112,8 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
 {
     public const string RealtimeEndpoint = "wss://api.meta.ai/v1/asr/realtime";
     public const string ModelName = "muse-voice-transcribe-1.0";
+    internal static readonly string[] DefaultLanguageBias = { "French" };
+    internal static readonly string[] DefaultKeywords = { "Hey Patate", "Patate", "Demon Slayer", "Apothecary Diaries", "Uno" };
 
     private readonly ClientWebSocket _ws;
     private readonly Channel<byte[]> _sendQueue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(64)
@@ -184,13 +186,7 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
             connectCts.CancelAfter(Math.Clamp(connectTimeoutMs, 400, 5000));
             await ws.ConnectAsync(new Uri(RealtimeEndpoint), connectCts.Token).ConfigureAwait(false);
 
-            byte[] handshake = JsonSerializer.SerializeToUtf8Bytes(new
-            {
-                authorization = new { accessToken = $"Bearer {apiKey.Trim()}" },
-                model = ModelName,
-                audioEncoding = "PCM_16KHZ",
-                mode = "ENDPOINTING",
-            });
+            byte[] handshake = BuildHandshakeBytes(apiKey);
             await ws.SendAsync(handshake, WebSocketMessageType.Text, endOfMessage: true, connectCts.Token).ConfigureAwait(false);
 
             // Envoie en rafale le pré-buffer wake word (~2,56 s) pour que Meta le traite quasi instantanément
@@ -213,6 +209,17 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
             return null;
         }
     }
+
+    internal static byte[] BuildHandshakeBytes(string apiKey) =>
+        JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            authorization = new { accessToken = $"Bearer {apiKey.Trim()}" },
+            model = ModelName,
+            audioEncoding = "PCM_16KHZ",
+            mode = "ENDPOINTING",
+            languageBias = DefaultLanguageBias,
+            keywords = DefaultKeywords,
+        });
 
     public void EnqueuePcmFrame(byte[] pcm16k)
     {

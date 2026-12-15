@@ -802,6 +802,41 @@ public sealed class MuseAudioSettingsTests
         MuseAudioSelection.ResetForTests();
     }
 
+    [Fact]
+    public void AdaptiveWakeGain_MetaHandshakeKeywords_AndVm502WakeDetection()
+    {
+        // 1. Gain adaptatif : silence (<150) -> 1.0x, voix forte (>=6000) -> 1.0x sans saturation, voix douce (2000) -> boost <=2.4x
+        byte[] MakeConstFrame(short val)
+        {
+            byte[] b = new byte[256];
+            for (int i = 0; i < 128; i++)
+            {
+                b[i * 2] = (byte)(val & 0xFF);
+                b[i * 2 + 1] = (byte)((val >> 8) & 0xFF);
+            }
+            return b;
+        }
+
+        Assert.Equal(1.0f, MuseWakeWordListener.ApplyAdaptiveWakeGainInPlace(MakeConstFrame(40)));
+        Assert.Equal(1.0f, MuseWakeWordListener.ApplyAdaptiveWakeGainInPlace(MakeConstFrame(17000)));
+        byte[] quietVoice = MakeConstFrame(2000);
+        float boost = MuseWakeWordListener.ApplyAdaptiveWakeGainInPlace(quietVoice);
+        Assert.InRange(boost, 2.3f, 2.41f);
+        short boostedSample = (short)(quietVoice[0] | (quietVoice[1] << 8));
+        Assert.InRange(boostedSample, 4700, 4900);
+
+        // 2. Handshake Meta Voice Transcribe contient languageBias=French + keywords Hey Patate
+        string hsJson = Encoding.UTF8.GetString(MuseMetaAsrSession.BuildHandshakeBytes("fake-key"));
+        Assert.Contains("\"French\"", hsJson);
+        Assert.Contains("\"Hey Patate\"", hsJson);
+        Assert.Contains("\"PCM_16KHZ\"", hsJson);
+
+        // 3. Détection réveil VM sur 502 / 503
+        Assert.True(MuseLiveLink.IsVmWakingError(new System.Net.WebSockets.WebSocketException("The server returned status code '502' when status code '101' was expected.")));
+        Assert.True(MuseLiveLink.IsVmWakingError(new IOException("HTTP 503 Service Unavailable")));
+        Assert.False(MuseLiveLink.IsVmWakingError(new InvalidOperationException("Session Muse expirée")));
+    }
+
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "musetablet-audio-" + Guid.NewGuid().ToString("N"));
 

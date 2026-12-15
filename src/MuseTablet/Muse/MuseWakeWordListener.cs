@@ -16,7 +16,9 @@ internal sealed class MuseWakeWordListener : IDisposable
     private const int ModeWakeWord = 0;
     private const int ModeRecording = 1;
     private const int ModeMuted = 2;
-    private const float WakeInputGain = 2.4f;
+    internal const float MaxAdaptiveWakeGain = 2.4f;
+    private const int AdaptiveTargetPeak = 6000;
+    private const int AdaptiveMinSpeechPeak = 150;
     private const int DebugRingChunkCapacity = 32; // 32 * 80 ms = 2,56 s d'audio pré-déclenchement en RAM
     private const int MaxDebugWavFiles = 10;
     private static readonly TimeSpan Cooldown = TimeSpan.FromSeconds(3);
@@ -339,7 +341,7 @@ internal sealed class MuseWakeWordListener : IDisposable
                 }
                 UpdateAmbientPresence(chunk);
                 AppendRawWakeRing(chunk);
-                ApplySoftGainInPlace(chunk, WakeInputGain);
+                ApplyAdaptiveWakeGainInPlace(chunk);
                 AppendDebugRing(chunk);
                 long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 var (detected, score) = _engine.FeedPcm16Bytes(chunk);
@@ -606,7 +608,40 @@ internal sealed class MuseWakeWordListener : IDisposable
         }
     }
 
-    /// <summary>Amplification douce avec limiteur tanh pour compenser le gain faible du micro Dell.</summary>
+    /// <summary>
+    /// Gain adaptatif doux sans saturation pour openWakeWord :
+    /// - Voix proche/normale (peak >= 6000) -> 1.0x (zéro saturation tanh qui dégradait le score)
+    /// - Voix douce/lointaine (150..6000) -> boost linéaire doux jusqu'à x2,4 vers peak ~6000
+    /// - Silence / bruit de fond pur (peak &lt; 150) -> 1.0x (n'amplifie pas le bruit ambiant).
+    /// </summary>
+    internal static float ApplyAdaptiveWakeGainInPlace(byte[] pcm16)
+    {
+        int samples = pcm16.Length / 2;
+        if (samples == 0) return 1.0f;
+        int maxAbs = 0;
+        for (int i = 0; i < samples; i++)
+        {
+            short raw = (short)(pcm16[i * 2] | (pcm16[i * 2 + 1] << 8));
+            int abs = raw == short.MinValue ? 32768 : Math.Abs((int)raw);
+            if (abs > maxAbs) maxAbs = abs;
+        }
+        if (maxAbs < AdaptiveMinSpeechPeak || maxAbs >= AdaptiveTargetPeak)
+        {
+            return 1.0f;
+        }
+        float gain = Math.Clamp((float)AdaptiveTargetPeak / maxAbs, 1.0f, MaxAdaptiveWakeGain);
+        if (gain <= 1.02f) return 1.0f;
+        for (int i = 0; i < samples; i++)
+        {
+            short raw = (short)(pcm16[i * 2] | (pcm16[i * 2 + 1] << 8));
+            int clamped = Math.Clamp((int)MathF.Round(raw * gain), -32768, 32767);
+            pcm16[i * 2] = (byte)(clamped & 0xFF);
+            pcm16[i * 2 + 1] = (byte)((clamped >> 8) & 0xFF);
+        }
+        return gain;
+    }
+
+    /// <summary>Amplification douce avec limiteur tanh (conservée pour compatibilité tests).</summary>
     internal static void ApplySoftGainInPlace(byte[] pcm16, float gain)
     {
         if (gain <= 1.01f) return;
