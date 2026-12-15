@@ -848,6 +848,31 @@ public sealed class MuseAudioSettingsTests
         Assert.Equal(10000, d3);
     }
 
+    [Fact]
+    public void CaptionWrapText_HandlesNewlinesAndStripsControlChars()
+    {
+        using var font = new SKFont(SKTypeface.Default, 20f);
+        List<string> lines = MuseCanvasRenderer.WrapText(
+            "Salut !\r\n\nVoici la\tdeuxième ligne.\nEt une troisième.",
+            font,
+            maxWidth: 900f,
+            maxLines: 3);
+
+        Assert.Equal(3, lines.Count);
+        Assert.Equal("Salut !", lines[0]);
+        Assert.Equal("Voici la deuxième ligne.", lines[1]);
+        Assert.Equal("Et une troisième.", lines[2]);
+        foreach (string line in lines)
+        {
+            Assert.DoesNotContain('\n', line);
+            Assert.DoesNotContain('\r', line);
+            Assert.DoesNotContain('\t', line);
+            Assert.All(line, c => Assert.False(char.IsControl(c)));
+        }
+
+        Assert.Equal("Bonjour monde", MuseCanvasRenderer.SanitizeSingleLine("  Bonjour\r\n\t monde \u0007 "));
+    }
+
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "musetablet-audio-" + Guid.NewGuid().ToString("N"));
 

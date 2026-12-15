@@ -977,7 +977,7 @@ internal sealed class MuseSettingsPanel : IDisposable
 
     private static string Ellipsize(string text, SKFont font, float maxWidth)
     {
-        string clean = (text ?? "").Trim();
+        string clean = MuseCanvasRenderer.SanitizeSingleLine(text);
         if (string.IsNullOrEmpty(clean)) return "—";
         if (font.MeasureText(clean) <= maxWidth) return clean;
         const string dots = "…";

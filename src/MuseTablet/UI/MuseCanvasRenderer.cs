@@ -355,7 +355,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
         {
             // Barre de statut discrète quand actif, en connexion ou avec une annonce orange en attente
             SKPaint statusPaint = HasPendingAnnouncement && CallState == MuseCallState.Idle ? _orangeStatusPaint : _mutedPaint;
-            canvas.DrawText(StatusText, width * 0.5f, height - 26f, SKTextAlign.Center, _statusFont, statusPaint);
+            canvas.DrawText(SanitizeSingleLine(StatusText), width * 0.5f, height - 26f, SKTextAlign.Center, _statusFont, statusPaint);
         }
 
         DrawTopChrome(canvas, width);
@@ -683,10 +683,11 @@ internal sealed class MuseCanvasRenderer : IDisposable
 
     private void DrawCaptions(SKCanvas canvas, int width, int height, string text)
     {
-        string trimmed = text.Trim();
-        if (trimmed.Length > 190) trimmed = "…" + trimmed[^189..];
+        string trimmed = (text ?? "").Trim();
+        if (trimmed.Length > 260) trimmed = "…" + trimmed[^259..];
 
-        var lines = WrapText(trimmed, _captionFont, width - 110f, maxLines: 2);
+        var lines = WrapText(trimmed, _captionFont, width - 110f, maxLines: 3);
+        if (lines.Count == 0) return;
         float boxH = 22f + lines.Count * 26f;
         var rect = new SKRect(36f, height - boxH - 18f, width - 36f, height - 18f);
         canvas.DrawRoundRect(rect, 16f, 16f, _captionBgPaint);
@@ -853,26 +854,92 @@ internal sealed class MuseCanvasRenderer : IDisposable
         return true;
     }
 
-    private static List<string> WrapText(string text, SKFont font, float maxWidth, int maxLines)
+    internal static string SanitizeSingleLine(string? text)
     {
-        var result = new List<string>();
-        string[] words = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        string current = "";
-        foreach (string w in words)
+        if (string.IsNullOrEmpty(text)) return "";
+        var sb = new System.Text.StringBuilder(text.Length);
+        bool lastWasSpace = true;
+        foreach (char c in text)
         {
-            string candidate = current.Length == 0 ? w : $"{current} {w}";
-            if (font.MeasureText(candidate) <= maxWidth)
+            if (char.IsControl(c) || c == '\u2028' || c == '\u2029' || char.IsWhiteSpace(c))
             {
-                current = candidate;
+                if (!lastWasSpace)
+                {
+                    sb.Append(' ');
+                    lastWasSpace = true;
+                }
             }
             else
             {
-                if (current.Length > 0) result.Add(current);
-                current = w;
-                if (result.Count >= maxLines - 1) break;
+                sb.Append(c);
+                lastWasSpace = false;
             }
         }
-        if (current.Length > 0 && result.Count < maxLines) result.Add(current);
+        if (sb.Length > 0 && sb[^1] == ' ') sb.Length--;
+        return sb.ToString();
+    }
+
+    internal static List<string> WrapText(string text, SKFont font, float maxWidth, int maxLines)
+    {
+        var result = new List<string>();
+        if (string.IsNullOrWhiteSpace(text) || maxLines <= 0) return result;
+
+        string normalized = text.Replace("\r\n", "\n").Replace('\r', '\n').Replace('\u2028', '\n').Replace('\u2029', '\n');
+        string[] paragraphs = normalized.Split('\n');
+        bool truncated = false;
+
+        foreach (string rawPara in paragraphs)
+        {
+            string para = SanitizeSingleLine(rawPara);
+            if (para.Length == 0) continue;
+
+            if (result.Count >= maxLines)
+            {
+                truncated = true;
+                break;
+            }
+
+            string[] words = para.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            string current = "";
+            foreach (string w in words)
+            {
+                string candidate = current.Length == 0 ? w : $"{current} {w}";
+                if (font.MeasureText(candidate) <= maxWidth)
+                {
+                    current = candidate;
+                }
+                else
+                {
+                    if (result.Count >= maxLines - 1)
+                    {
+                        if (current.Length == 0) current = w;
+                        result.Add(current);
+                        current = "";
+                        truncated = true;
+                        break;
+                    }
+                    if (current.Length > 0) result.Add(current);
+                    current = w;
+                }
+            }
+
+            if (current.Length > 0)
+            {
+                if (result.Count < maxLines) result.Add(current);
+                else truncated = true;
+            }
+        }
+
+        if (truncated && result.Count > 0)
+        {
+            string last = result[^1].TrimEnd('…', ' ');
+            while (last.Length > 1 && font.MeasureText(last + "…") > maxWidth)
+            {
+                last = last[..^1].TrimEnd();
+            }
+            result[^1] = last + "…";
+        }
+
         return result;
     }
 
