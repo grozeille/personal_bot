@@ -1,3 +1,4 @@
+using System.Globalization;
 using MuseTablet.Muse;
 using SkiaSharp;
 
@@ -6,7 +7,8 @@ namespace MuseTablet.UI;
 internal enum SettingsTab
 {
     Audio = 0,
-    Routines = 1,
+    Stt = 1,
+    Routines = 2,
 }
 
 internal enum SettingsHitKind
@@ -14,6 +16,7 @@ internal enum SettingsHitKind
     None,
     Close,
     TabAudio,
+    TabStt,
     TabRoutines,
     Speaker,
     Mic,
@@ -27,16 +30,27 @@ internal enum SettingsHitKind
     RoutineToggle,
     RoutineTest,
     RoutineDelete,
+    SttPrimaryLocal,
+    SttPrimaryMeta,
+    SttLocalToggle,
+    SttLocalPaste,
+    SttLocalTest,
+    SttMetaToggle,
+    SttMetaPaste,
+    SttMetaToggleReveal,
+    SttMetaBudgetDown,
+    SttMetaBudgetUp,
+    SttWakeCollect,
 }
 
 internal readonly record struct SettingsHit(SettingsHitKind Kind, int DeviceNumber, string? TargetId = null);
 
 /// <summary>
 /// Panneau tactile natif « Paramètres » (SkiaSharp, zéro WebView) :
-/// - Onglet Audio : 2 colonnes scrollables au doigt (Speakers / Micros), bascule STT PC,
-///   Tester le son, Reset audio, Reconnecter, MAJ NAS.
-/// - Onglet Routines : bandeau orange si un message est en attente (Dire / Ignorer) +
-///   cartes scrollables au doigt (ON/OFF, Tester, Supprimer avec 2e tap de confirmation).
+/// - Onglet Audio : 2 colonnes scrollables au doigt (Speakers / Micros), accès STT, Tester le son, Reset audio, Reconnecter, MAJ NAS.
+/// - Onglet STT : choix principal Local vs Meta Voice Transcribe (avec fallback croisé + fallback final Muse WAV),
+///   IP locale (Coller / Tester), clé API Meta (Coller / Afficher-Masquer), budget max mensuel (5 $ par défaut), collecte 5× Hey Patate.
+/// - Onglet Routines : bandeau orange si un message est en attente + cartes scrollables au doigt (ON/OFF, Tester, Supprimer).
 /// </summary>
 internal sealed class MuseSettingsPanel : IDisposable
 {
@@ -70,6 +84,7 @@ internal sealed class MuseSettingsPanel : IDisposable
     private readonly SKPaint _activeBorderPaint = new() { Color = new SKColor(140, 200, 255), Style = SKPaintStyle.Stroke, StrokeWidth = 2.5f, IsAntialias = true };
     private readonly SKPaint _idleBgPaint = new() { Color = new SKColor(24, 32, 50), IsAntialias = true };
     private readonly SKPaint _idleBorderPaint = new() { Color = new SKColor(62, 74, 100), Style = SKPaintStyle.Stroke, StrokeWidth = 1.5f, IsAntialias = true };
+    private readonly SKPaint _fieldBgPaint = new() { Color = new SKColor(12, 18, 30), IsAntialias = true };
     private readonly SKPaint _resetBgPaint = new() { Color = new SKColor(64, 30, 26), IsAntialias = true };
     private readonly SKPaint _resetBorderPaint = new() { Color = new SKColor(235, 150, 90), Style = SKPaintStyle.Stroke, StrokeWidth = 2f, IsAntialias = true };
     private readonly SKPaint _onBgPaint = new() { Color = new SKColor(28, 118, 86), IsAntialias = true };
@@ -85,12 +100,13 @@ internal sealed class MuseSettingsPanel : IDisposable
     private readonly SKPaint _mutedPaint = new() { Color = new SKColor(175, 200, 230), IsAntialias = true };
     private readonly SKPaint _idleTextPaint = new() { Color = new SKColor(150, 165, 190), IsAntialias = true };
     private readonly SKPaint _warnPaint = new() { Color = new SKColor(255, 190, 90), IsAntialias = true };
+    private readonly SKPaint _okTextPaint = new() { Color = new SKColor(118, 238, 180), IsAntialias = true };
     private readonly SKPaint _scrollPaint = new() { Color = new SKColor(120, 150, 200, 130), IsAntialias = true };
     private readonly SKPaint _iconStroke = new()
     {
         Color = SKColors.White,
         Style = SKPaintStyle.Stroke,
-        StrokeWidth = 2.6f,
+        StrokeWidth = 2.4f,
         StrokeCap = SKStrokeCap.Round,
         StrokeJoin = SKStrokeJoin.Round,
         IsAntialias = true,
@@ -113,8 +129,19 @@ internal sealed class MuseSettingsPanel : IDisposable
     public bool MicFallback { get; private set; }
     public string UpdateLine { get; private set; } = "Mises à jour : vérification…";
     public bool UpdateActionAvailable { get; private set; }
+
+    // État STT (synchronisé depuis MuseAudioSelection dans Refresh)
     public bool PcSttEnabled { get; private set; } = true;
     public string PcSttHostLabel { get; private set; } = "";
+    public string LocalTestStatus { get; set; } = "Clique sur « Tester » pour vérifier le serveur LAN";
+    public bool LocalTestOk { get; set; }
+    public bool MetaAsrEnabled { get; private set; }
+    public string? MetaAsrApiKey { get; private set; }
+    public bool RevealMetaApiKey { get; set; }
+    public double MetaAsrMonthlyBudgetUsd { get; private set; } = MuseAudioSelection.DefaultMetaMonthlyBudgetUsd;
+    public double MetaAsrCurrentMonthUsd { get; private set; }
+    public SttProviderKind SttPrimary { get; private set; } = SttProviderKind.Local;
+    public string FallbackChainLabel { get; private set; } = "PC Local → Muse WAV";
 
     public void SetUpdateState(string line, bool actionAvailable)
     {
@@ -129,15 +156,14 @@ internal sealed class MuseSettingsPanel : IDisposable
         _routineScroll = ClampRoutineScroll(_routineScroll, Routines.Count, LastHeight, PendingRoutine is not null);
     }
 
-    /// <summary>Ré-énumère les périphériques WinMM (quelques ms) et recalcule l'actif + le repli auto.</summary>
+    /// <summary>Ré-énumère les périphériques WinMM (quelques ms) et synchronise l'état STT + routines.</summary>
     public void Refresh(Action<string>? log = null, MuseRoutineStore? routineStore = null)
     {
         Speakers = MuseAudioSelection.ListSpeakers(log);
         Mics = MuseAudioSelection.ListMics(log);
         SpeakerFallback = MuseAudioSelection.IsSpeakerFallbackActive();
         MicFallback = MuseAudioSelection.IsMicFallbackActive();
-        PcSttEnabled = MuseAudioSelection.PcSttEnabled;
-        PcSttHostLabel = MuseAudioSelection.PcSttHostLabel;
+        SyncSttState();
         if (routineStore is not null)
         {
             DateTime now = DateTime.Now;
@@ -147,6 +173,18 @@ internal sealed class MuseSettingsPanel : IDisposable
         _speakerScroll = ClampScroll(_speakerScroll, Speakers.Count, LastHeight);
         _micScroll = ClampScroll(_micScroll, Mics.Count, LastHeight);
         _routineScroll = ClampRoutineScroll(_routineScroll, Routines.Count, LastHeight, PendingRoutine is not null);
+    }
+
+    public void SyncSttState()
+    {
+        PcSttEnabled = MuseAudioSelection.PcSttEnabled;
+        PcSttHostLabel = MuseAudioSelection.PcSttHostLabel;
+        MetaAsrEnabled = MuseAudioSelection.MetaAsrEnabled;
+        MetaAsrApiKey = MuseAudioSelection.MetaAsrApiKey;
+        MetaAsrMonthlyBudgetUsd = MuseAudioSelection.MetaAsrMonthlyBudgetUsd;
+        MetaAsrCurrentMonthUsd = MuseAudioSelection.MetaAsrCurrentMonthUsd;
+        SttPrimary = MuseAudioSelection.SttPrimary;
+        FallbackChainLabel = MuseAudioSelection.DescribeFallbackChain();
     }
 
     internal void SetDevicesForTests(
@@ -167,10 +205,6 @@ internal sealed class MuseSettingsPanel : IDisposable
         _noticeUtc = DateTime.UtcNow;
     }
 
-    /// <summary>
-    /// Confirmation en 2 taps sur le bouton Supprimer :
-    /// 1er tap armé (retourne false + affiche « Confirmer ? » 4 s), 2e tap confirme (retourne true).
-    /// </summary>
     public bool ConsumeOrArmDeleteConfirm(string routineId)
     {
         DateTime now = DateTime.UtcNow;
@@ -200,15 +234,21 @@ internal sealed class MuseSettingsPanel : IDisposable
 
     public static SKRect TabRect(int width, SettingsTab tab)
     {
-        const float routinesW = 152f;
-        const float audioW = 112f;
-        const float gap = 8f;
+        const float routinesW = 136f;
+        const float sttW = 82f;
+        const float audioW = 92f;
+        const float gap = 6f;
         float right = width - Margin;
         if (tab == SettingsTab.Routines)
         {
             return new SKRect(right - routinesW, 16f, right, 68f);
         }
-        float audioRight = right - routinesW - gap;
+        float sttRight = right - routinesW - gap;
+        if (tab == SettingsTab.Stt)
+        {
+            return new SKRect(sttRight - sttW, 16f, sttRight, 68f);
+        }
+        float audioRight = sttRight - sttW - gap;
         return new SKRect(audioRight - audioW, 16f, audioRight, 68f);
     }
 
@@ -232,6 +272,90 @@ internal sealed class MuseSettingsPanel : IDisposable
         ColumnX(width, column, out float x0, out float x1);
         return new SKRect(x0, ListY0, x1, SttButtonRect(width, height).Top - RowGap);
     }
+
+    // --- Géométrie onglet STT ---
+
+    public static SKRect SttPrimaryRect(int width, SttProviderKind kind)
+    {
+        float total = width - 2 * Margin - ColumnGap;
+        float w = total * 0.5f;
+        float x0 = kind == SttProviderKind.Local ? Margin : Margin + w + ColumnGap;
+        return new SKRect(x0, HeaderY0, x0 + w, HeaderY0 + 50f);
+    }
+
+    public static SKRect SttLocalCardRect(int width) => new(Margin, 178f, width - Margin, 314f);
+
+    public static SKRect SttLocalToggleRect(int width)
+    {
+        SKRect card = SttLocalCardRect(width);
+        return new SKRect(card.Right - 134f, card.Top + 10f, card.Right - 14f, card.Top + 44f);
+    }
+
+    public static SKRect SttLocalTestRect(int width)
+    {
+        SKRect card = SttLocalCardRect(width);
+        return new SKRect(card.Right - 116f, card.Top + 54f, card.Right - 14f, card.Top + 98f);
+    }
+
+    public static SKRect SttLocalPasteRect(int width)
+    {
+        SKRect test = SttLocalTestRect(width);
+        return new SKRect(test.Left - 112f, test.Top, test.Left - 8f, test.Bottom);
+    }
+
+    public static SKRect SttLocalFieldRect(int width)
+    {
+        SKRect card = SttLocalCardRect(width);
+        SKRect paste = SttLocalPasteRect(width);
+        return new SKRect(card.Left + 14f, paste.Top, paste.Left - 10f, paste.Bottom);
+    }
+
+    public static SKRect SttMetaCardRect(int width) => new(Margin, 326f, width - Margin, 514f);
+
+    public static SKRect SttMetaToggleRect(int width)
+    {
+        SKRect card = SttMetaCardRect(width);
+        return new SKRect(card.Right - 134f, card.Top + 10f, card.Right - 14f, card.Top + 44f);
+    }
+
+    public static SKRect SttMetaRevealRect(int width)
+    {
+        SKRect card = SttMetaCardRect(width);
+        return new SKRect(card.Right - 120f, card.Top + 54f, card.Right - 14f, card.Top + 98f);
+    }
+
+    public static SKRect SttMetaPasteRect(int width)
+    {
+        SKRect rev = SttMetaRevealRect(width);
+        return new SKRect(rev.Left - 112f, rev.Top, rev.Left - 8f, rev.Bottom);
+    }
+
+    public static SKRect SttMetaKeyFieldRect(int width)
+    {
+        SKRect card = SttMetaCardRect(width);
+        SKRect paste = SttMetaPasteRect(width);
+        return new SKRect(card.Left + 14f, paste.Top, paste.Left - 10f, paste.Bottom);
+    }
+
+    public static SKRect SttMetaBudgetUpRect(int width)
+    {
+        SKRect card = SttMetaCardRect(width);
+        return new SKRect(card.Right - 78f, card.Top + 124f, card.Right - 14f, card.Top + 168f);
+    }
+
+    public static SKRect SttMetaBudgetDownRect(int width)
+    {
+        SKRect up = SttMetaBudgetUpRect(width);
+        return new SKRect(up.Left - 72f, up.Top, up.Left - 8f, up.Bottom);
+    }
+
+    public static SKRect SttWakeCollectRect(int width, int height)
+    {
+        float y0 = Math.Min(528f, height - Margin - FooterHeight - 66f);
+        return new SKRect(Margin, y0, width - Margin, y0 + 56f);
+    }
+
+    // --- Géométrie onglet Routines ---
 
     public static SKRect PendingBannerRect(int width) =>
         new(Margin, HeaderY0, width - Margin, HeaderY0 + PendingBannerHeight);
@@ -278,14 +402,14 @@ internal sealed class MuseSettingsPanel : IDisposable
         return new SKRect(x0, y1 - btnH, x0 + w, y1);
     }
 
-    /// <summary>Bouton bascule STT : PC local CUDA (avec repli auto Muse) ou Muse direct.</summary>
+    // --- Géométrie onglet Audio ---
+
     public static SKRect SttButtonRect(int width, int height)
     {
         float y1 = BonusButtonRect(width, height, 0).Top - RowGap;
         return new SKRect(Margin, y1 - SttHeight, width - Margin, y1);
     }
 
-    /// <summary>Ligne de 3 boutons : 0 = Tester le son, 1 = Reset audio, 2 = Reconnecter.</summary>
     public static SKRect BonusButtonRect(int width, int height, int index)
     {
         float y1 = UpdateButtonRect(width, height).Top - RowGap;
@@ -295,7 +419,6 @@ internal sealed class MuseSettingsPanel : IDisposable
         return new SKRect(x0, y1 - BonusHeight, x0 + w, y1);
     }
 
-    /// <summary>Bouton MAJ pleine largeur (état + action) juste au-dessus du pied de page.</summary>
     public static SKRect UpdateButtonRect(int width, int height)
     {
         float y1 = height - Margin - FooterHeight;
@@ -311,13 +434,14 @@ internal sealed class MuseSettingsPanel : IDisposable
         return new SKRect(x0, y, x1, y + ItemHeight);
     }
 
-    /// <returns>0 = colonne speakers, 1 = colonne micros, 2 = liste routines, -1 = hors listes.</returns>
+    /// <returns>0 = speakers, 1 = micros, 2 = routines, -1 = hors listes.</returns>
     public int HitTestListColumn(float x, float y, int width, int height)
     {
         if (ActiveTab == SettingsTab.Routines)
         {
             return RoutinesViewport(width, height).Contains(x, y) ? RoutinesScrollColumn : -1;
         }
+        if (ActiveTab == SettingsTab.Stt) return -1;
         for (int col = 0; col < 2; col++)
         {
             if (ListViewport(width, height, col).Contains(x, y))
@@ -330,44 +454,20 @@ internal sealed class MuseSettingsPanel : IDisposable
 
     public SettingsHit HitTest(float x, float y, int width, int height)
     {
-        if (CloseRect().Contains(x, y))
-        {
-            return new SettingsHit(SettingsHitKind.Close, -1);
-        }
-        if (TabRect(width, SettingsTab.Audio).Contains(x, y))
-        {
-            return new SettingsHit(SettingsHitKind.TabAudio, -1);
-        }
-        if (TabRect(width, SettingsTab.Routines).Contains(x, y))
-        {
-            return new SettingsHit(SettingsHitKind.TabRoutines, -1);
-        }
+        if (CloseRect().Contains(x, y)) return new SettingsHit(SettingsHitKind.Close, -1);
+        if (TabRect(width, SettingsTab.Audio).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabAudio, -1);
+        if (TabRect(width, SettingsTab.Stt).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabStt, -1);
+        if (TabRect(width, SettingsTab.Routines).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabRoutines, -1);
 
-        if (ActiveTab == SettingsTab.Routines)
-        {
-            return HitTestRoutinesTab(x, y, width, height);
-        }
+        if (ActiveTab == SettingsTab.Routines) return HitTestRoutinesTab(x, y, width, height);
+        if (ActiveTab == SettingsTab.Stt) return HitTestSttTab(x, y, width, height);
 
-        if (SttButtonRect(width, height).Contains(x, y))
-        {
-            return new SettingsHit(SettingsHitKind.SttToggle, -1);
-        }
-        if (BonusButtonRect(width, height, 0).Contains(x, y))
-        {
-            return new SettingsHit(SettingsHitKind.TestSound, -1);
-        }
-        if (BonusButtonRect(width, height, 1).Contains(x, y))
-        {
-            return new SettingsHit(SettingsHitKind.ResetAudio, -1);
-        }
-        if (BonusButtonRect(width, height, 2).Contains(x, y))
-        {
-            return new SettingsHit(SettingsHitKind.Reconnect, -1);
-        }
-        if (UpdateButtonRect(width, height).Contains(x, y))
-        {
-            return new SettingsHit(SettingsHitKind.Update, -1);
-        }
+        if (SttButtonRect(width, height).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttToggle, -1);
+        if (BonusButtonRect(width, height, 0).Contains(x, y)) return new SettingsHit(SettingsHitKind.TestSound, -1);
+        if (BonusButtonRect(width, height, 1).Contains(x, y)) return new SettingsHit(SettingsHitKind.ResetAudio, -1);
+        if (BonusButtonRect(width, height, 2).Contains(x, y)) return new SettingsHit(SettingsHitKind.Reconnect, -1);
+        if (UpdateButtonRect(width, height).Contains(x, y)) return new SettingsHit(SettingsHitKind.Update, -1);
+
         for (int col = 0; col < 2; col++)
         {
             SKRect view = ListViewport(width, height, col);
@@ -383,18 +483,30 @@ internal sealed class MuseSettingsPanel : IDisposable
         return new SettingsHit(SettingsHitKind.None, -1);
     }
 
+    private static SettingsHit HitTestSttTab(float x, float y, int width, int height)
+    {
+        if (SttPrimaryRect(width, SttProviderKind.Local).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttPrimaryLocal, -1);
+        if (SttPrimaryRect(width, SttProviderKind.Meta).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttPrimaryMeta, -1);
+        if (SttLocalToggleRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttLocalToggle, -1);
+        if (SttLocalPasteRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttLocalPaste, -1);
+        if (SttLocalTestRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttLocalTest, -1);
+        if (SttMetaToggleRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttMetaToggle, -1);
+        if (SttMetaPasteRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttMetaPaste, -1);
+        if (SttMetaRevealRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttMetaToggleReveal, -1);
+        if (SttMetaBudgetDownRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttMetaBudgetDown, -1);
+        if (SttMetaBudgetUpRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttMetaBudgetUp, -1);
+        if (SttWakeCollectRect(width, height).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttWakeCollect, -1);
+        return new SettingsHit(SettingsHitKind.None, -1);
+    }
+
     private SettingsHit HitTestRoutinesTab(float x, float y, int width, int height)
     {
         if (PendingRoutine is not null)
         {
             if (PendingDeliverRect(width).Contains(x, y))
-            {
                 return new SettingsHit(SettingsHitKind.PendingDeliver, -1, PendingRoutine.RoutineId);
-            }
             if (PendingDismissRect(width).Contains(x, y))
-            {
                 return new SettingsHit(SettingsHitKind.PendingDismiss, -1, PendingRoutine.RoutineId);
-            }
         }
 
         SKRect view = RoutinesViewport(width, height);
@@ -407,22 +519,12 @@ internal sealed class MuseSettingsPanel : IDisposable
         if (!card.Contains(x, y)) return new SettingsHit(SettingsHitKind.None, -1);
 
         MuseRoutine r = Routines[index];
-        if (RoutineActionRect(card, 0).Contains(x, y))
-        {
-            return new SettingsHit(SettingsHitKind.RoutineToggle, index, r.Id);
-        }
-        if (RoutineActionRect(card, 1).Contains(x, y))
-        {
-            return new SettingsHit(SettingsHitKind.RoutineTest, index, r.Id);
-        }
-        if (RoutineActionRect(card, 2).Contains(x, y))
-        {
-            return new SettingsHit(SettingsHitKind.RoutineDelete, index, r.Id);
-        }
+        if (RoutineActionRect(card, 0).Contains(x, y)) return new SettingsHit(SettingsHitKind.RoutineToggle, index, r.Id);
+        if (RoutineActionRect(card, 1).Contains(x, y)) return new SettingsHit(SettingsHitKind.RoutineTest, index, r.Id);
+        if (RoutineActionRect(card, 2).Contains(x, y)) return new SettingsHit(SettingsHitKind.RoutineDelete, index, r.Id);
         return new SettingsHit(SettingsHitKind.None, -1);
     }
 
-    /// <param name="dy">Déplacement tactile vertical en px (doigt vers le bas = positif).</param>
     public void ScrollBy(int column, float dy, int height)
     {
         LastHeight = height;
@@ -467,10 +569,13 @@ internal sealed class MuseSettingsPanel : IDisposable
         canvas.DrawLine(qx + qr, qy - qr, qx - qr, qy + qr, _iconStroke);
 
         canvas.DrawText("Paramètres", 84f, 44f, SKTextAlign.Left, _titleFont, _whitePaint);
-        string subtitle = ActiveTab == SettingsTab.Routines
-            ? "Active, teste ou supprime les routines de Patate"
-            : "Touche un appareil pour basculer sans redémarrer";
-        float subMaxW = Math.Max(120f, TabRect(width, SettingsTab.Audio).Left - 96f);
+        string subtitle = ActiveTab switch
+        {
+            SettingsTab.Routines => "Active, teste ou supprime les routines de Patate",
+            SettingsTab.Stt => "Reconnaissance vocale : Local, Meta Voice et repli Muse WAV",
+            _ => "Touche un appareil pour basculer sans redémarrer",
+        };
+        float subMaxW = Math.Max(100f, TabRect(width, SettingsTab.Audio).Left - 96f);
         canvas.DrawText(Ellipsize(subtitle, _subtitleFont, subMaxW), 84f, 66f, SKTextAlign.Left, _subtitleFont, _mutedPaint);
 
         DrawTabs(canvas, width);
@@ -480,18 +585,22 @@ internal sealed class MuseSettingsPanel : IDisposable
             DrawRoutinesTab(canvas, width, height);
             return;
         }
+        if (ActiveTab == SettingsTab.Stt)
+        {
+            DrawSttTab(canvas, width, height);
+            return;
+        }
 
         DrawColumn(canvas, width, height, column: 0, title: "HAUT-PARLEURS", Speakers, _speakerScroll, SpeakerFallback);
         DrawColumn(canvas, width, height, column: 1, title: "MICROS", Mics, _micScroll, MicFallback);
 
         SKRect sttBtn = SttButtonRect(width, height);
-        canvas.DrawRoundRect(sttBtn, 16f, 16f, PcSttEnabled ? _activeBgPaint : _idleBgPaint);
-        canvas.DrawRoundRect(sttBtn, 16f, 16f, PcSttEnabled ? _activeBorderPaint : _idleBorderPaint);
-        string sttLabel = PcSttEnabled
-            ? (string.IsNullOrWhiteSpace(PcSttHostLabel) ? "STT : PC local (auto → Muse)" : $"STT : PC local ({PcSttHostLabel}) → repli Muse")
-            : "STT : Muse direct (cloud seul)";
+        bool anyExt = PcSttEnabled || (MetaAsrEnabled && !string.IsNullOrWhiteSpace(MetaAsrApiKey));
+        canvas.DrawRoundRect(sttBtn, 16f, 16f, anyExt ? _activeBgPaint : _idleBgPaint);
+        canvas.DrawRoundRect(sttBtn, 16f, 16f, anyExt ? _activeBorderPaint : _idleBorderPaint);
+        string sttLabel = $"STT : {FallbackChainLabel}  (configurer →)";
         canvas.DrawText(Ellipsize(sttLabel, _bonusFont, sttBtn.Width - 36f), sttBtn.MidX, sttBtn.MidY + 6f,
-            SKTextAlign.Center, _bonusFont, PcSttEnabled ? _whitePaint : _idleTextPaint);
+            SKTextAlign.Center, _bonusFont, anyExt ? _whitePaint : _idleTextPaint);
 
         SKRect testBtn = BonusButtonRect(width, height, 0);
         SKRect resetBtn = BonusButtonRect(width, height, 1);
@@ -521,25 +630,163 @@ internal sealed class MuseSettingsPanel : IDisposable
 
     private void DrawTabs(SKCanvas canvas, int width)
     {
-        SKRect audioTab = TabRect(width, SettingsTab.Audio);
-        bool audioActive = ActiveTab == SettingsTab.Audio;
-        canvas.DrawRoundRect(audioTab, 14f, 14f, audioActive ? _activeBgPaint : _idleBgPaint);
-        canvas.DrawRoundRect(audioTab, 14f, 14f, audioActive ? _activeBorderPaint : _idleBorderPaint);
-        canvas.DrawText("Audio", audioTab.MidX, audioTab.MidY + 6f, SKTextAlign.Center, _itemFont,
-            audioActive ? _whitePaint : _idleTextPaint);
-
-        SKRect routTab = TabRect(width, SettingsTab.Routines);
-        bool routActive = ActiveTab == SettingsTab.Routines;
-        canvas.DrawRoundRect(routTab, 14f, 14f, routActive ? _activeBgPaint : _idleBgPaint);
-        canvas.DrawRoundRect(routTab, 14f, 14f, routActive ? _activeBorderPaint : _idleBorderPaint);
+        DrawSingleTab(canvas, TabRect(width, SettingsTab.Audio), "Audio", ActiveTab == SettingsTab.Audio, orangeDot: false);
+        DrawSingleTab(canvas, TabRect(width, SettingsTab.Stt), "STT", ActiveTab == SettingsTab.Stt, orangeDot: false);
         string routLabel = Routines.Count > 0 ? $"Routines ({Routines.Count})" : "Routines";
-        canvas.DrawText(routLabel, routTab.MidX, routTab.MidY + 6f, SKTextAlign.Center, _itemFont,
-            routActive ? _whitePaint : _idleTextPaint);
+        DrawSingleTab(canvas, TabRect(width, SettingsTab.Routines), routLabel, ActiveTab == SettingsTab.Routines, orangeDot: PendingRoutine is not null);
+    }
 
-        if (PendingRoutine is not null)
+    private void DrawSingleTab(SKCanvas canvas, SKRect rect, string label, bool active, bool orangeDot)
+    {
+        canvas.DrawRoundRect(rect, 14f, 14f, active ? _activeBgPaint : _idleBgPaint);
+        canvas.DrawRoundRect(rect, 14f, 14f, active ? _activeBorderPaint : _idleBorderPaint);
+        canvas.DrawText(label, rect.MidX, rect.MidY + 6f, SKTextAlign.Center, _cardActionFont,
+            active ? _whitePaint : _idleTextPaint);
+        if (orangeDot)
         {
-            canvas.DrawCircle(routTab.Right - 10f, routTab.Top + 10f, 6.5f, _orangeDotPaint);
+            canvas.DrawCircle(rect.Right - 10f, rect.Top + 10f, 6f, _orangeDotPaint);
         }
+    }
+
+    private void DrawSttTab(SKCanvas canvas, int width, int height)
+    {
+        // 1. Sélecteur de priorité principal
+        SKRect pLocal = SttPrimaryRect(width, SttProviderKind.Local);
+        SKRect pMeta = SttPrimaryRect(width, SttProviderKind.Meta);
+        bool localFirst = SttPrimary == SttProviderKind.Local;
+
+        canvas.DrawRoundRect(pLocal, 14f, 14f, localFirst ? _activeBgPaint : _idleBgPaint);
+        canvas.DrawRoundRect(pLocal, 14f, 14f, localFirst ? _activeBorderPaint : _idleBorderPaint);
+        canvas.DrawText("1er choix : PC Local", pLocal.MidX, pLocal.MidY + 6f, SKTextAlign.Center, _itemFont,
+            localFirst ? _whitePaint : _idleTextPaint);
+
+        canvas.DrawRoundRect(pMeta, 14f, 14f, !localFirst ? _activeBgPaint : _idleBgPaint);
+        canvas.DrawRoundRect(pMeta, 14f, 14f, !localFirst ? _activeBorderPaint : _idleBorderPaint);
+        canvas.DrawText("1er choix : Meta Voice", pMeta.MidX, pMeta.MidY + 6f, SKTextAlign.Center, _itemFont,
+            !localFirst ? _whitePaint : _idleTextPaint);
+
+        canvas.DrawText($"Chaîne active : {FallbackChainLabel}", width * 0.5f, 168f, SKTextAlign.Center, _subtitleFont, _mutedPaint);
+
+        // 2. Carte Serveur Local
+        SKRect lCard = SttLocalCardRect(width);
+        canvas.DrawRoundRect(lCard, 16f, 16f, _idleBgPaint);
+        canvas.DrawRoundRect(lCard, 16f, 16f, PcSttEnabled ? _activeBorderPaint : _idleBorderPaint);
+        canvas.DrawText("Serveur Local (MuseSttServer LAN)", lCard.Left + 16f, lCard.Top + 34f, SKTextAlign.Left, _cardTitleFont,
+            PcSttEnabled ? _whitePaint : _idleTextPaint);
+
+        SKRect lToggle = SttLocalToggleRect(width);
+        canvas.DrawRoundRect(lToggle, 12f, 12f, PcSttEnabled ? _onBgPaint : _chipBgPaint);
+        canvas.DrawRoundRect(lToggle, 12f, 12f, PcSttEnabled ? _onBorderPaint : _idleBorderPaint);
+        canvas.DrawText(PcSttEnabled ? "Activé (ON)" : "Inactif", lToggle.MidX, lToggle.MidY + 5f,
+            SKTextAlign.Center, _cardActionFont, PcSttEnabled ? _whitePaint : _idleTextPaint);
+
+        SKRect lField = SttLocalFieldRect(width);
+        canvas.DrawRoundRect(lField, 10f, 10f, _fieldBgPaint);
+        canvas.DrawRoundRect(lField, 10f, 10f, _idleBorderPaint);
+        canvas.DrawText(Ellipsize($"IP : {PcSttHostLabel}", _itemFont, lField.Width - 22f),
+            lField.Left + 12f, lField.MidY + 6f, SKTextAlign.Left, _itemFont, _whitePaint);
+
+        SKRect lPaste = SttLocalPasteRect(width);
+        DrawClipboardButton(canvas, lPaste, "Coller");
+
+        SKRect lTest = SttLocalTestRect(width);
+        canvas.DrawRoundRect(lTest, 10f, 10f, _activeBgPaint);
+        canvas.DrawText("Tester", lTest.MidX, lTest.MidY + 6f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+
+        canvas.DrawText(Ellipsize(LocalTestStatus, _footerFont, lCard.Width - 32f),
+            lCard.Left + 16f, lCard.Bottom - 12f, SKTextAlign.Left, _footerFont, LocalTestOk ? _okTextPaint : _mutedPaint);
+
+        // 3. Carte Meta Voice Transcribe
+        SKRect mCard = SttMetaCardRect(width);
+        canvas.DrawRoundRect(mCard, 16f, 16f, _idleBgPaint);
+        canvas.DrawRoundRect(mCard, 16f, 16f, MetaAsrEnabled ? _activeBorderPaint : _idleBorderPaint);
+        canvas.DrawText("Meta Voice Transcribe (muse-voice-transcribe-1.0)", mCard.Left + 16f, mCard.Top + 34f, SKTextAlign.Left, _cardTitleFont,
+            MetaAsrEnabled ? _whitePaint : _idleTextPaint);
+
+        SKRect mToggle = SttMetaToggleRect(width);
+        canvas.DrawRoundRect(mToggle, 12f, 12f, MetaAsrEnabled ? _onBgPaint : _chipBgPaint);
+        canvas.DrawRoundRect(mToggle, 12f, 12f, MetaAsrEnabled ? _onBorderPaint : _idleBorderPaint);
+        canvas.DrawText(MetaAsrEnabled ? "Activé (ON)" : "Inactif", mToggle.MidX, mToggle.MidY + 5f,
+            SKTextAlign.Center, _cardActionFont, MetaAsrEnabled ? _whitePaint : _idleTextPaint);
+
+        SKRect mField = SttMetaKeyFieldRect(width);
+        canvas.DrawRoundRect(mField, 10f, 10f, _fieldBgPaint);
+        canvas.DrawRoundRect(mField, 10f, 10f, _idleBorderPaint);
+        string keyDisplay = RevealMetaApiKey
+            ? (string.IsNullOrWhiteSpace(MetaAsrApiKey) ? "(aucune clé)" : MetaAsrApiKey)
+            : MuseAudioSelection.MaskApiKey(MetaAsrApiKey);
+        canvas.DrawText(Ellipsize($"Clé : {keyDisplay}", _itemFont, mField.Width - 22f),
+            mField.Left + 12f, mField.MidY + 6f, SKTextAlign.Left, _itemFont,
+            string.IsNullOrWhiteSpace(MetaAsrApiKey) ? _idleTextPaint : _whitePaint);
+
+        DrawClipboardButton(canvas, SttMetaPasteRect(width), "Coller");
+        DrawEyeButton(canvas, SttMetaRevealRect(width), RevealMetaApiKey);
+
+        // Ligne budget mensuel
+        SKRect bDown = SttMetaBudgetDownRect(width);
+        SKRect bUp = SttMetaBudgetUpRect(width);
+        bool overBudget = MetaAsrCurrentMonthUsd >= MetaAsrMonthlyBudgetUsd;
+        string budgetLine = string.Format(
+            CultureInfo.InvariantCulture,
+            "Budget max / mois : {0:F0} $   (utilisé : {1:F2} $)",
+            MetaAsrMonthlyBudgetUsd,
+            MetaAsrCurrentMonthUsd);
+        canvas.DrawText(Ellipsize(budgetLine, _itemFont, bDown.Left - mCard.Left - 24f),
+            mCard.Left + 16f, bDown.MidY + 6f, SKTextAlign.Left, _itemFont, overBudget ? _warnPaint : _whitePaint);
+
+        canvas.DrawRoundRect(bDown, 10f, 10f, _chipBgPaint);
+        canvas.DrawRoundRect(bDown, 10f, 10f, _idleBorderPaint);
+        canvas.DrawText("-1 $", bDown.MidX, bDown.MidY + 6f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+
+        canvas.DrawRoundRect(bUp, 10f, 10f, _chipBgPaint);
+        canvas.DrawRoundRect(bUp, 10f, 10f, _idleBorderPaint);
+        canvas.DrawText("+1 $", bUp.MidX, bUp.MidY + 6f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+
+        // 4. Bouton collecte 5x « Hey Patate »
+        SKRect collect = SttWakeCollectRect(width, height);
+        canvas.DrawRoundRect(collect, 14f, 14f, _orangeBannerBgPaint);
+        canvas.DrawRoundRect(collect, 14f, 14f, _orangeBorderPaint);
+        canvas.DrawText("Collecter 5× « Hey Patate » (enregistrer WAV pour analyse)",
+            collect.MidX, collect.MidY + 6f, SKTextAlign.Center, _itemFont, _whitePaint);
+
+        string footer = _notice is not null && (DateTime.UtcNow - _noticeUtc).TotalSeconds < 5.0
+            ? _notice
+            : "Si les 2 sont actifs, le 2e sert de fallback — sinon repli final WAV vers Muse";
+        canvas.DrawText(footer, width * 0.5f, height - Margin - 8f, SKTextAlign.Center, _footerFont, _mutedPaint);
+    }
+
+    private void DrawClipboardButton(SKCanvas canvas, SKRect rect, string label)
+    {
+        canvas.DrawRoundRect(rect, 10f, 10f, _chipBgPaint);
+        canvas.DrawRoundRect(rect, 10f, 10f, _idleBorderPaint);
+        // Icône vectorielle presse-papiers (pas d'émoji)
+        float ix = rect.Left + 13f;
+        float iy = rect.MidY - 8f;
+        canvas.DrawRoundRect(new SKRect(ix, iy + 2f, ix + 13f, iy + 17f), 2.5f, 2.5f, _iconStroke);
+        canvas.DrawRoundRect(new SKRect(ix + 3f, iy - 1f, ix + 10f, iy + 4f), 1.5f, 1.5f, _iconStroke);
+        canvas.DrawText(label, ix + 20f, rect.MidY + 6f, SKTextAlign.Left, _cardActionFont, _whitePaint);
+    }
+
+    private void DrawEyeButton(SKCanvas canvas, SKRect rect, bool revealed)
+    {
+        canvas.DrawRoundRect(rect, 10f, 10f, revealed ? _activeBgPaint : _chipBgPaint);
+        canvas.DrawRoundRect(rect, 10f, 10f, revealed ? _activeBorderPaint : _idleBorderPaint);
+        float cx = rect.Left + 20f;
+        float cy = rect.MidY;
+        // Icône vectorielle œil (barré si affiché en clair pour indiquer « masquer »)
+        using (var path = new SKPath())
+        {
+            path.MoveTo(cx - 10f, cy);
+            path.QuadTo(cx, cy - 8f, cx + 10f, cy);
+            path.QuadTo(cx, cy + 8f, cx - 10f, cy);
+            canvas.DrawPath(path, _iconStroke);
+        }
+        canvas.DrawCircle(cx, cy, 3f, _whitePaint);
+        if (revealed)
+        {
+            canvas.DrawLine(cx - 9f, cy + 7f, cx + 9f, cy - 7f, _iconStroke);
+        }
+        canvas.DrawText(revealed ? "Masquer" : "Voir", rect.Left + 36f, rect.MidY + 6f, SKTextAlign.Left, _cardActionFont, _whitePaint);
     }
 
     private void DrawRoutinesTab(SKCanvas canvas, int width, int height)
@@ -612,9 +859,7 @@ internal sealed class MuseSettingsPanel : IDisposable
         canvas.DrawRoundRect(card, 16f, 16f, _idleBgPaint);
         canvas.DrawRoundRect(card, 16f, 16f, r.Enabled ? _activeBorderPaint : _idleBorderPaint);
 
-        string timePill = string.IsNullOrWhiteSpace(r.ExpiresAt)
-            ? r.Time
-            : $"{r.Time}  ·  exp. {r.ExpiresAt}";
+        string timePill = string.IsNullOrWhiteSpace(r.ExpiresAt) ? r.Time : $"{r.Time}  ·  exp. {r.ExpiresAt}";
         float pillW = _subtitleFont.MeasureText(timePill) + 22f;
         var pillRect = new SKRect(card.Right - 14f - pillW, card.Top + 12f, card.Right - 14f, card.Top + 40f);
         canvas.DrawRoundRect(pillRect, 10f, 10f, _pillBgPaint);
@@ -763,6 +1008,7 @@ internal sealed class MuseSettingsPanel : IDisposable
         _activeBorderPaint.Dispose();
         _idleBgPaint.Dispose();
         _idleBorderPaint.Dispose();
+        _fieldBgPaint.Dispose();
         _resetBgPaint.Dispose();
         _resetBorderPaint.Dispose();
         _onBgPaint.Dispose();
@@ -778,6 +1024,7 @@ internal sealed class MuseSettingsPanel : IDisposable
         _mutedPaint.Dispose();
         _idleTextPaint.Dispose();
         _warnPaint.Dispose();
+        _okTextPaint.Dispose();
         _scrollPaint.Dispose();
         _iconStroke.Dispose();
     }

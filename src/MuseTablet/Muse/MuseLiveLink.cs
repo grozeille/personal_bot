@@ -1519,11 +1519,11 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["ui.show_settings"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Open the native touch 'Settings' panel on the tablet screen (two tabs: 'audio' for speakers/mics/STT/updates, and 'routines' to view/toggle/test/delete proactive routines). Call this when the user asks to see settings ('montre-moi les paramètres', 'paramètres de son', 'montre-moi les routines').",
+                        ["description"] = "Open the native touch 'Settings' panel on the tablet screen (three tabs: 'audio' for speakers/mics/updates, 'stt' for Local/Meta Voice Transcribe & API key, and 'routines' to manage proactive routines).",
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>
                         {
-                            ["tab"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Initial tab to display: 'audio' (default) or 'routines'." },
+                            ["tab"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Initial tab to display: 'audio' (default), 'stt', or 'routines'." },
                         },
                         ["timeout_ms"] = 5000,
                     },

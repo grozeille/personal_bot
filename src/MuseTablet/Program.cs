@@ -71,6 +71,15 @@ internal static class Program
             return;
         }
 
+        if (args.Contains("--wake-collect"))
+        {
+            MuseAudioSelection.Load(store.StateDirectory, sttUrl);
+            int count = (int)Math.Round(ParseRange(ReadOption(args, "--wake-collect"), 1f, 15f, 5f));
+            ApplicationConfiguration.Initialize();
+            Application.Run(new MuseWakeCollectorForm(store.StateDirectory, count, sharedMic: null, windowSize: windowSize));
+            return;
+        }
+
         ApplicationConfiguration.Initialize();
         Application.Run(new MuseTabletForm(
             store, windowSize, vmId, sideChatSessionId,

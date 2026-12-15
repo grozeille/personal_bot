@@ -227,11 +227,14 @@ internal sealed class MuseDeviceTools
             case "ui.show_settings":
             {
                 string? tab = ReadString(paramsEl, "tab")?.Trim().ToLowerInvariant();
-                if (tab is not ("audio" or "routines")) tab = null;
+                if (tab is not ("audio" or "stt" or "routines")) tab = null;
                 SettingsRequested?.Invoke(tab);
-                string desc = tab == "routines"
-                    ? "Panneau « Paramètres > Routines » ouvert sur la tablette : liste des routines avec boutons ON/OFF, Tester et Supprimer."
-                    : "Panneau « Paramètres » ouvert sur la tablette (onglets Audio et Routines).";
+                string desc = tab switch
+                {
+                    "routines" => "Panneau « Paramètres > Routines » ouvert sur la tablette : liste des routines avec boutons ON/OFF, Tester et Supprimer.",
+                    "stt" => "Panneau « Paramètres > STT » ouvert sur la tablette : choix Local / Meta Voice Transcribe, clé API, IP et budget.",
+                    _ => "Panneau « Paramètres » ouvert sur la tablette (onglets Audio, STT et Routines).",
+                };
                 return Ok(new Dictionary<string, object?>
                 {
                     ["tab"] = tab ?? "audio",

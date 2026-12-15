@@ -326,10 +326,11 @@ internal sealed class MuseTabletForm : Form
         if (!_wakeWordEnabled || _wakeListener is not null) return;
         try
         {
-            // Quand le serveur STT PC valide le wake word en début de stream (~200 ms), on peut abaisser le seuil
-            // openWakeWord pour mieux capter les voix d'enfants ; si le PC est éteint, le seuil strict (_wakeThreshold) filtre en local.
-            float engineThreshold = MuseAudioSelection.PcSttEnabled ? Math.Min(_wakeThreshold, 0.52f) : _wakeThreshold;
-            int wakePatience = MuseAudioSelection.PcSttEnabled ? 2 : 3;
+            // Quand un STT externe (PC Local ou Meta Voice) valide le wake word en début de stream, on peut abaisser le seuil
+            // openWakeWord pour mieux capter les voix d'enfants ; si hors-ligne, le seuil strict (_wakeThreshold) filtre en local.
+            bool extStt = MuseAudioSelection.AnyExternalSttEnabled;
+            float engineThreshold = extStt ? Math.Min(_wakeThreshold, 0.52f) : _wakeThreshold;
+            int wakePatience = extStt ? 2 : 3;
             var engine = OpenWakeWordEngine.CreateDefault(_store.StateDirectory, threshold: engineThreshold, patience: wakePatience);
             string wakeDebugDir = Path.Combine(_store.StateDirectory, "wake-debug");
             var listener = new MuseWakeWordListener(engine, wakeDebugDir);
@@ -537,9 +538,12 @@ internal sealed class MuseTabletForm : Form
 
         link.DeviceTools.SettingsRequested += tab => Ui(() =>
         {
-            SettingsTab initialTab = string.Equals(tab, "routines", StringComparison.OrdinalIgnoreCase)
-                ? SettingsTab.Routines
-                : SettingsTab.Audio;
+            SettingsTab initialTab = (tab ?? "").ToLowerInvariant() switch
+            {
+                "routines" => SettingsTab.Routines,
+                "stt" => SettingsTab.Stt,
+                _ => SettingsTab.Audio,
+            };
             OpenSettings(initialTab);
             AppendLog($"Settings opened by Muse (ui.show_settings tab={initialTab})");
         });
@@ -1025,6 +1029,7 @@ internal sealed class MuseTabletForm : Form
             _renderer.SettingsPanel.ActiveTab = tab.Value;
         }
         _renderer.SettingsPanel.ClearDeleteConfirm();
+        _renderer.SettingsPanel.RevealMetaApiKey = false;
         _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines);
         _renderer.SettingsOpen = true;
         AppendLog($"Settings opened (tab={_renderer.SettingsPanel.ActiveTab})");
@@ -1041,13 +1046,21 @@ internal sealed class MuseTabletForm : Form
         switch (hit.Kind)
         {
             case SettingsHitKind.Close:
+                _renderer.SettingsPanel.RevealMetaApiKey = false;
                 _renderer.SettingsOpen = false;
                 break;
             case SettingsHitKind.TabAudio:
+                _renderer.SettingsPanel.RevealMetaApiKey = false;
                 _renderer.SettingsPanel.ActiveTab = SettingsTab.Audio;
                 _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines);
                 break;
+            case SettingsHitKind.TabStt:
+            case SettingsHitKind.SttToggle:
+                _renderer.SettingsPanel.ActiveTab = SettingsTab.Stt;
+                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines);
+                break;
             case SettingsHitKind.TabRoutines:
+                _renderer.SettingsPanel.RevealMetaApiKey = false;
                 _renderer.SettingsPanel.ActiveTab = SettingsTab.Routines;
                 _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines);
                 break;
@@ -1056,9 +1069,6 @@ internal sealed class MuseTabletForm : Form
                 break;
             case SettingsHitKind.Mic:
                 SwitchPanelMic(hit.DeviceNumber);
-                break;
-            case SettingsHitKind.SttToggle:
-                TogglePcSttFromPanel();
                 break;
             case SettingsHitKind.TestSound:
                 TestPanelSound();
@@ -1088,10 +1098,200 @@ internal sealed class MuseTabletForm : Form
             case SettingsHitKind.RoutineDelete:
                 DeleteRoutineFromPanel(hit.TargetId);
                 break;
+            case SettingsHitKind.SttPrimaryLocal:
+                MuseAudioSelection.SetSttPrimary(SttProviderKind.Local);
+                _renderer.SettingsPanel.SyncSttState();
+                _renderer.SettingsPanel.ShowNotice($"Priorité : {MuseAudioSelection.DescribeFallbackChain()}");
+                AppendLog($"Settings: sttPrimary -> Local ({MuseAudioSelection.DescribeFallbackChain()})");
+                break;
+            case SettingsHitKind.SttPrimaryMeta:
+                MuseAudioSelection.SetSttPrimary(SttProviderKind.Meta);
+                _renderer.SettingsPanel.SyncSttState();
+                _renderer.SettingsPanel.ShowNotice($"Priorité : {MuseAudioSelection.DescribeFallbackChain()}");
+                AppendLog($"Settings: sttPrimary -> Meta ({MuseAudioSelection.DescribeFallbackChain()})");
+                break;
+            case SettingsHitKind.SttLocalToggle:
+                TogglePcSttFromPanel();
+                break;
+            case SettingsHitKind.SttLocalPaste:
+                PasteLocalSttIpFromClipboard();
+                break;
+            case SettingsHitKind.SttLocalTest:
+                TestLocalSttServerInBackground();
+                break;
+            case SettingsHitKind.SttMetaToggle:
+                ToggleMetaAsrFromPanel();
+                break;
+            case SettingsHitKind.SttMetaPaste:
+                PasteMetaApiKeyFromClipboard();
+                break;
+            case SettingsHitKind.SttMetaToggleReveal:
+                _renderer.SettingsPanel.RevealMetaApiKey = !_renderer.SettingsPanel.RevealMetaApiKey;
+                break;
+            case SettingsHitKind.SttMetaBudgetDown:
+                MuseAudioSelection.SetMetaAsrMonthlyBudgetUsd(MuseAudioSelection.MetaAsrMonthlyBudgetUsd - 1.0);
+                _renderer.SettingsPanel.SyncSttState();
+                _renderer.SettingsPanel.ShowNotice($"Budget max Meta : {MuseAudioSelection.MetaAsrMonthlyBudgetUsd:F0} $ / mois");
+                break;
+            case SettingsHitKind.SttMetaBudgetUp:
+                MuseAudioSelection.SetMetaAsrMonthlyBudgetUsd(MuseAudioSelection.MetaAsrMonthlyBudgetUsd + 1.0);
+                _renderer.SettingsPanel.SyncSttState();
+                _renderer.SettingsPanel.ShowNotice($"Budget max Meta : {MuseAudioSelection.MetaAsrMonthlyBudgetUsd:F0} $ / mois");
+                break;
+            case SettingsHitKind.SttWakeCollect:
+                LaunchWakeCollectorFromPanel();
+                break;
             default:
                 return;
         }
         _canvas.Invalidate();
+    }
+
+    private void PasteLocalSttIpFromClipboard()
+    {
+        try
+        {
+            string clip = Clipboard.ContainsText() ? Clipboard.GetText().Trim() : "";
+            if (string.IsNullOrWhiteSpace(clip))
+            {
+                _renderer.SettingsPanel.ShowNotice("Presse-papiers vide");
+                return;
+            }
+            if (!MuseAudioSelection.SetPcSttUrl(clip))
+            {
+                _renderer.SettingsPanel.ShowNotice("IP / URL invalide dans le presse-papiers");
+                return;
+            }
+            _renderer.SettingsPanel.SyncSttState();
+            _renderer.SettingsPanel.LocalTestStatus = "IP collée — clique sur « Tester »";
+            _renderer.SettingsPanel.LocalTestOk = false;
+            _renderer.SettingsPanel.ShowNotice($"Serveur local : {MuseAudioSelection.PcSttHostLabel}");
+            AppendLog($"Settings: pcSttUrl pasted -> {MuseAudioSelection.PcSttUrl}");
+        }
+        catch (Exception ex)
+        {
+            _renderer.SettingsPanel.ShowNotice($"Erreur collage : {ex.Message}");
+        }
+    }
+
+    private void TestLocalSttServerInBackground()
+    {
+        string healthUrl = MuseAudioSelection.PcSttHealthUrl;
+        _renderer.SettingsPanel.LocalTestStatus = $"Test de {MuseAudioSelection.PcSttHostLabel}…";
+        _renderer.SettingsPanel.LocalTestOk = false;
+        _renderer.SettingsPanel.ShowNotice("Test du serveur local…");
+        _ = Task.Run(async () =>
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromMilliseconds(2500) };
+                using var resp = await http.GetAsync(healthUrl, _appCts.Token).ConfigureAwait(false);
+                string body = await resp.Content.ReadAsStringAsync(_appCts.Token).ConfigureAwait(false);
+                sw.Stop();
+                if (!resp.IsSuccessStatusCode)
+                {
+                    Ui(() =>
+                    {
+                        _renderer.SettingsPanel.LocalTestOk = false;
+                        _renderer.SettingsPanel.LocalTestStatus = $"Erreur HTTP {(int)resp.StatusCode} ({sw.ElapsedMilliseconds} ms)";
+                        _renderer.SettingsPanel.ShowNotice("Serveur local en erreur");
+                        if (_renderer.SettingsOpen) _canvas.Invalidate();
+                    });
+                    return;
+                }
+                string model = "";
+                string runtime = "";
+                try
+                {
+                    using var doc = System.Text.Json.JsonDocument.Parse(body);
+                    model = doc.RootElement.TryGetProperty("model", out var m) ? (m.GetString() ?? "") : "";
+                    runtime = doc.RootElement.TryGetProperty("runtime", out var r) ? (r.GetString() ?? "") : "";
+                }
+                catch { }
+                string okMsg = $"OK ({sw.ElapsedMilliseconds} ms) — {runtime} · {model}".Trim();
+                AppendLog($"Settings: local STT test {okMsg}");
+                Ui(() =>
+                {
+                    _renderer.SettingsPanel.LocalTestOk = true;
+                    _renderer.SettingsPanel.LocalTestStatus = okMsg;
+                    _renderer.SettingsPanel.ShowNotice("Serveur local OK !");
+                    if (_renderer.SettingsOpen) _canvas.Invalidate();
+                });
+            }
+            catch (Exception ex)
+            {
+                sw.Stop();
+                AppendLog($"Settings: local STT test failed ({healthUrl}): {ex.Message}");
+                Ui(() =>
+                {
+                    _renderer.SettingsPanel.LocalTestOk = false;
+                    _renderer.SettingsPanel.LocalTestStatus = $"Injoignable ({sw.ElapsedMilliseconds} ms) — PC éteint ou pare-feu ?";
+                    _renderer.SettingsPanel.ShowNotice("Serveur local injoignable");
+                    if (_renderer.SettingsOpen) _canvas.Invalidate();
+                });
+            }
+        });
+    }
+
+    private void ToggleMetaAsrFromPanel()
+    {
+        bool next = !MuseAudioSelection.MetaAsrEnabled;
+        if (next && !MuseAudioSelection.HasMetaAsrApiKey)
+        {
+            _renderer.SettingsPanel.ShowNotice("Colle d'abord ta clé API Meta pour l'activer");
+            return;
+        }
+        MuseAudioSelection.SetMetaAsrEnabled(next);
+        _renderer.SettingsPanel.SyncSttState();
+        _renderer.SettingsPanel.ShowNotice(next
+            ? $"Meta Voice activé ({MuseAudioSelection.DescribeFallbackChain()})"
+            : $"Meta Voice désactivé ({MuseAudioSelection.DescribeFallbackChain()})");
+        AppendLog($"Settings: metaAsrEnabled -> {next} (chain={MuseAudioSelection.DescribeFallbackChain()})");
+    }
+
+    private void PasteMetaApiKeyFromClipboard()
+    {
+        try
+        {
+            string clip = Clipboard.ContainsText() ? Clipboard.GetText().Trim() : "";
+            if (string.IsNullOrWhiteSpace(clip))
+            {
+                _renderer.SettingsPanel.ShowNotice("Presse-papiers vide");
+                return;
+            }
+            // Nettoie si l'utilisateur a copié toute la ligne "MODEL_API_KEY=..."
+            if (clip.StartsWith("MODEL_API_KEY=", StringComparison.OrdinalIgnoreCase))
+            {
+                clip = clip["MODEL_API_KEY=".Length..].Trim().Trim('"', '\'');
+            }
+            MuseAudioSelection.SetMetaAsrApiKey(clip, autoEnableIfPresent: true);
+            _renderer.SettingsPanel.SyncSttState();
+            _renderer.SettingsPanel.ShowNotice($"Clé Meta enregistrée ({MuseAudioSelection.MaskApiKey(clip)})");
+            AppendLog($"Settings: metaAsrApiKey updated (len={clip.Length}, chain={MuseAudioSelection.DescribeFallbackChain()})");
+        }
+        catch (Exception ex)
+        {
+            _renderer.SettingsPanel.ShowNotice($"Erreur collage : {ex.Message}");
+        }
+    }
+
+    private void LaunchWakeCollectorFromPanel()
+    {
+        _renderer.SettingsPanel.RevealMetaApiKey = false;
+        _renderer.SettingsOpen = false;
+        _wakeListener?.Pause();
+        AppendLog("WakeCollect: launching 5-trial collector from Settings");
+        try
+        {
+            using var form = new MuseWakeCollectorForm(_store.StateDirectory, trialCount: 5, sharedMic: _wakeListener, log: AppendLog);
+            form.ShowDialog(this);
+        }
+        finally
+        {
+            ResumeWakeWordIfIdle();
+            _canvas.Invalidate();
+        }
     }
 
     private void DismissPendingFromPanel()
@@ -1393,11 +1593,11 @@ internal sealed class MuseTabletForm : Form
     {
         bool next = !MuseAudioSelection.PcSttEnabled;
         MuseAudioSelection.SetPcSttEnabled(next);
-        _renderer.SettingsPanel.Refresh(AppendLog);
+        _renderer.SettingsPanel.SyncSttState();
         _renderer.SettingsPanel.ShowNotice(next
-            ? $"STT PC activé ({MuseAudioSelection.PcSttHostLabel})"
-            : "STT Muse direct activé");
-        AppendLog($"Settings: pcSttEnabled -> {next} (url={MuseAudioSelection.PcSttUrl})");
+            ? $"STT local activé ({MuseAudioSelection.DescribeFallbackChain()})"
+            : $"STT local désactivé ({MuseAudioSelection.DescribeFallbackChain()})");
+        AppendLog($"Settings: pcSttEnabled -> {next} (chain={MuseAudioSelection.DescribeFallbackChain()})");
     }
 
     private void UpdateButtonTapped()
@@ -1731,12 +1931,13 @@ internal sealed class MuseTabletForm : Form
 
         bool fromWakeWord = wakePrefixPcm16k is { Length: > 0 };
         int captureSampleRate = _wakeListener is not null ? OpenWakeWordEngine.SampleRate : MuseVoiceCall.SampleRate;
-        bool expectPcWakeVerify = fromWakeWord && MuseAudioSelection.PcSttEnabled && captureSampleRate == OpenWakeWordEngine.SampleRate;
+        bool hasExternalStt = MuseAudioSelection.GetOrderedSttProviders().Count > 0;
+        bool expectPcWakeVerify = fromWakeWord && hasExternalStt && captureSampleRate == OpenWakeWordEngine.SampleRate;
 
-        // Si le wake word vient du mode PC désactivé avec un score trop faible (hors seuil strict), on rejette sans bruit
-        if (fromWakeWord && !MuseAudioSelection.PcSttEnabled && wakeScore < _wakeThreshold)
+        // Si le wake word arrive sans aucun STT externe actif avec un score trop faible (hors seuil strict), on rejette sans bruit
+        if (fromWakeWord && !hasExternalStt && wakeScore < _wakeThreshold)
         {
-            AppendLog($"WakeWord weak score={wakeScore:F3} < threshold={_wakeThreshold:F2} (PC STT disabled) -> ignored");
+            AppendLog($"WakeWord weak score={wakeScore:F3} < threshold={_wakeThreshold:F2} (no external STT) -> ignored");
             ResumeWakeWordIfIdle();
             return;
         }
@@ -1792,7 +1993,7 @@ internal sealed class MuseTabletForm : Form
             : (_wakeListener is not null ? 2 : 3);
         double speechRmsThreshold = isFollowUp ? 480.0 : 320.0;
 
-        MusePcSttSession? pcStt = null;
+        IMuseSttSession? pcStt = null;
         string lastLiveTranscript = "";
 
         void OnMicFrame(byte[] pcm)
@@ -1836,19 +2037,16 @@ internal sealed class MuseTabletForm : Form
 
         try
         {
-            // Tente la connexion WebSocket rapide (< 350 ms) au serveur STT PC CUDA (avec verify_wake si déclenché par Hey Patate)
-            Task<MusePcSttSession?> pcSttConnectTask = (MuseAudioSelection.PcSttEnabled && captureSampleRate == OpenWakeWordEngine.SampleRate)
-                ? MusePcSttSession.TryConnectAsync(
-                    MuseAudioSelection.PcSttUrl,
+            // Tente les moteurs STT externes dans l'ordre choisi (ex. PC Local -> Meta Voice, ou Meta Voice -> PC Local)
+            Task<IMuseSttSession?> pcSttConnectTask = (hasExternalStt && captureSampleRate == OpenWakeWordEngine.SampleRate)
+                ? MuseSttConnector.TryConnectOrderedAsync(
                     isFollowUp,
                     speechRmsThreshold,
                     noSpeechTimeoutSeconds,
-                    silenceEndMs: 950.0,
-                    connectTimeoutMs: 350,
-                    log: AppendLog,
-                    ct: recCts.Token,
-                    wakePrefixPcm16k: expectPcWakeVerify ? wakePrefixPcm16k : null)
-                : Task.FromResult<MusePcSttSession?>(null);
+                    expectPcWakeVerify ? wakePrefixPcm16k : null,
+                    AppendLog,
+                    recCts.Token)
+                : Task.FromResult<IMuseSttSession?>(null);
 
             if (delayBeforeMicMs > 0)
             {
@@ -2103,7 +2301,7 @@ internal sealed class MuseTabletForm : Form
                         return;
                     }
 
-                    AppendLog($"PcStt final ({finalStt.Reason}, {finalStt.ElapsedMs}ms, dur={finalStt.DurationSec:F1}s): \"{finalStt.Text}\"");
+                    AppendLog($"{pcStt.ProviderName} final ({finalStt.Reason}, {finalStt.ElapsedMs}ms, dur={finalStt.DurationSec:F1}s): \"{finalStt.Text}\"");
                     Ui(() =>
                     {
                         _lastAgentActivityUtc = DateTime.UtcNow;

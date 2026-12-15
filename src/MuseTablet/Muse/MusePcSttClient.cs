@@ -8,15 +8,35 @@ namespace MuseTablet.Muse;
 internal sealed record MusePcSttFinalResult(string Text, long ElapsedMs, double DurationSec, string Reason);
 
 /// <summary>
+/// Contrat commun aux sessions STT streaming temps réel (PC local `MuseSttServer` ou Meta `muse-voice-transcribe-1.0`).
+/// </summary>
+internal interface IMuseSttSession : IAsyncDisposable
+{
+    string ProviderName { get; }
+    event Action<string>? PartialReceived;
+    event Action<string>? WakeConfirmed;
+    event Action<string>? WakeRejected;
+    Task<MusePcSttFinalResult?> FinalResultTask { get; }
+    bool IsFinished { get; }
+    bool IsWakeVerificationPending { get; }
+    bool WasWakeConfirmed { get; }
+    bool WasWakeRejected { get; }
+    string WakeVerificationText { get; }
+    void EnqueuePcmFrame(byte[] pcm16k);
+    Task<MusePcSttFinalResult?> FinishAndWaitFinalAsync(CancellationToken ct);
+}
+
+/// <summary>
 /// Client WebSocket léger vers `MuseSttServer` (PC LAN avec GPU CUDA) :
 /// - Connexion rapide (&lt; 300 ms) : si le PC est éteint, retourne null pour basculer
-///   immédiatement sur l'envoi WAV direct à Muse sans latence perceptible.
+///   immédiatement sur le fallback configuré (Meta Voice Transcribe ou WAV direct à Muse).
 /// - Streame les trames PCM16 16 kHz (80 ms) sans bloquer le thread WinMM.
 /// - Remonte les transcripts partiels en direct (`PartialReceived`) façon Nest Hub.
 /// - Reçoit le transcript final dès la détection de fin de parole serveur (~950 ms) ou sur `SendEndAsync()`.
 /// </summary>
-internal sealed class MusePcSttSession : IAsyncDisposable
+internal sealed class MusePcSttSession : IMuseSttSession
 {
+    public string ProviderName => "PcStt";
     private readonly ClientWebSocket _ws;
     private readonly Channel<byte[]> _sendQueue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(48)
     {

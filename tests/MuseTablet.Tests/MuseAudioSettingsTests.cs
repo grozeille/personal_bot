@@ -695,6 +695,113 @@ public sealed class MuseAudioSettingsTests
         Assert.Contains("\"silent\"", regJson);
     }
 
+    [Fact]
+    public void SttSelection_Priority_CrossFallback_BudgetCap_AndPersistence()
+    {
+        string dir = NewTempDir();
+        try
+        {
+            MuseAudioSelection.ResetForTests();
+            MuseAudioSelection.Load(dir);
+
+            // Défauts : Local actif, Meta inactif, budget 5 $/mois
+            Assert.True(MuseAudioSelection.PcSttEnabled);
+            Assert.False(MuseAudioSelection.MetaAsrEnabled);
+            Assert.Equal(5.0, MuseAudioSelection.MetaAsrMonthlyBudgetUsd);
+            Assert.Equal(new[] { SttProviderKind.Local }, MuseAudioSelection.GetOrderedSttProviders());
+            Assert.Equal("PC Local → Muse WAV", MuseAudioSelection.DescribeFallbackChain());
+
+            // Normalisation IP -> ws://.../stt
+            Assert.Equal("ws://192.168.0.99:8766/stt", MuseAudioSelection.NormalizePcSttUrl("192.168.0.99"));
+            Assert.Equal("ws://192.168.0.99:9000/stt", MuseAudioSelection.NormalizePcSttUrl("192.168.0.99:9000"));
+            Assert.True(MuseAudioSelection.SetPcSttUrl("192.168.0.99"));
+            Assert.Equal("192.168.0.99:8766", MuseAudioSelection.PcSttHostLabel);
+            Assert.Equal("http://192.168.0.99:8766/health", MuseAudioSelection.PcSttHealthUrl);
+
+            // Collage clé API Meta -> active Meta + fallback croisé Local -> Meta -> Muse WAV
+            MuseAudioSelection.SetMetaAsrApiKey("meta_secret_key_9876", autoEnableIfPresent: true);
+            Assert.EndsWith("9876", MuseAudioSelection.MaskApiKey(MuseAudioSelection.MetaAsrApiKey));
+            Assert.DoesNotContain("secret", MuseAudioSelection.MaskApiKey(MuseAudioSelection.MetaAsrApiKey));
+            Assert.Equal(new[] { SttProviderKind.Local, SttProviderKind.Meta }, MuseAudioSelection.GetOrderedSttProviders());
+            Assert.Equal("PC Local → Meta Voice → Muse WAV", MuseAudioSelection.DescribeFallbackChain());
+
+            // Bascule priorité vers Meta -> Meta -> Local -> Muse WAV
+            MuseAudioSelection.SetSttPrimary(SttProviderKind.Meta);
+            Assert.Equal(new[] { SttProviderKind.Meta, SttProviderKind.Local }, MuseAudioSelection.GetOrderedSttProviders());
+            Assert.Equal("Meta Voice → PC Local → Muse WAV", MuseAudioSelection.DescribeFallbackChain());
+
+            // Désactive Local -> Meta -> Muse WAV
+            MuseAudioSelection.SetPcSttEnabled(false);
+            Assert.Equal(new[] { SttProviderKind.Meta }, MuseAudioSelection.GetOrderedSttProviders());
+
+            // Plafond budget mensuel : à 1 $/mois (20 000 s à 0,003 $/min), le budget coupe Meta automatiquement
+            MuseAudioSelection.SetMetaAsrMonthlyBudgetUsd(1.0);
+            DateTime dec = new(2026, 12, 14, 12, 0, 0);
+            for (int i = 0; i < 170; i++) MuseAudioSelection.RecordMetaAsrUsage(120.0, dec); // 20 400 s = 340 min = 1,02 $
+            Assert.Empty(MuseAudioSelection.GetOrderedSttProviders(dec));
+
+            // Mois suivant (janvier) -> compteur remis à 0 automatiquement !
+            DateTime jan = new(2027, 1, 2, 9, 0, 0);
+            Assert.Equal(new[] { SttProviderKind.Meta }, MuseAudioSelection.GetOrderedSttProviders(jan));
+
+            // Persistance sur disque
+            MuseAudioSelection.Load(dir);
+            Assert.Equal("192.168.0.99:8766", MuseAudioSelection.PcSttHostLabel);
+            Assert.Equal(SttProviderKind.Meta, MuseAudioSelection.SttPrimary);
+            Assert.Equal(1.0, MuseAudioSelection.MetaAsrMonthlyBudgetUsd);
+            Assert.Equal("meta_secret_key_9876", MuseAudioSelection.MetaAsrApiKey);
+        }
+        finally
+        {
+            MuseAudioSelection.ResetForTests();
+            DeleteTempDir(dir);
+        }
+    }
+
+    [Fact]
+    public void Panel_SttTab_HitTests_WakeMatcher_AndRender()
+    {
+        MuseAudioSelection.ResetForTests();
+        MuseAudioSelection.SetMetaAsrApiKey("meta_test_1234", autoEnableIfPresent: true);
+
+        using var panel = new MuseSettingsPanel();
+        panel.SyncSttState();
+
+        SKRect sttTab = MuseSettingsPanel.TabRect(W, SettingsTab.Stt);
+        Assert.Equal(SettingsHitKind.TabStt, panel.HitTest(sttTab.MidX, sttTab.MidY, W, H).Kind);
+        panel.ActiveTab = SettingsTab.Stt;
+
+        Assert.Equal(SettingsHitKind.SttPrimaryLocal, panel.HitTest(MuseSettingsPanel.SttPrimaryRect(W, SttProviderKind.Local).MidX, MuseSettingsPanel.SttPrimaryRect(W, SttProviderKind.Local).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.SttPrimaryMeta, panel.HitTest(MuseSettingsPanel.SttPrimaryRect(W, SttProviderKind.Meta).MidX, MuseSettingsPanel.SttPrimaryRect(W, SttProviderKind.Meta).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.SttLocalToggle, panel.HitTest(MuseSettingsPanel.SttLocalToggleRect(W).MidX, MuseSettingsPanel.SttLocalToggleRect(W).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.SttLocalPaste, panel.HitTest(MuseSettingsPanel.SttLocalPasteRect(W).MidX, MuseSettingsPanel.SttLocalPasteRect(W).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.SttLocalTest, panel.HitTest(MuseSettingsPanel.SttLocalTestRect(W).MidX, MuseSettingsPanel.SttLocalTestRect(W).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.SttMetaToggle, panel.HitTest(MuseSettingsPanel.SttMetaToggleRect(W).MidX, MuseSettingsPanel.SttMetaToggleRect(W).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.SttMetaPaste, panel.HitTest(MuseSettingsPanel.SttMetaPasteRect(W).MidX, MuseSettingsPanel.SttMetaPasteRect(W).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.SttMetaToggleReveal, panel.HitTest(MuseSettingsPanel.SttMetaRevealRect(W).MidX, MuseSettingsPanel.SttMetaRevealRect(W).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.SttMetaBudgetDown, panel.HitTest(MuseSettingsPanel.SttMetaBudgetDownRect(W).MidX, MuseSettingsPanel.SttMetaBudgetDownRect(W).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.SttMetaBudgetUp, panel.HitTest(MuseSettingsPanel.SttMetaBudgetUpRect(W).MidX, MuseSettingsPanel.SttMetaBudgetUpRect(W).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.SttWakeCollect, panel.HitTest(MuseSettingsPanel.SttWakeCollectRect(W, H).MidX, MuseSettingsPanel.SttWakeCollectRect(W, H).MidY, W, H).Kind);
+
+        // Rendu Skia portrait (800x1280) et paysage (1280x800) avec clé masquée puis en clair
+        foreach (var (rw, rh) in new[] { (800, 1280), (1280, 800) })
+        {
+            using var surface = SKSurface.Create(new SKImageInfo(rw, rh));
+            Assert.NotNull(surface);
+            panel.RevealMetaApiKey = false;
+            panel.Draw(surface.Canvas, rw, rh);
+            panel.RevealMetaApiKey = true;
+            panel.Draw(surface.Canvas, rw, rh);
+        }
+
+        // WakePhraseMatcher côté tablette
+        Assert.True(MuseWakePhraseMatcher.MatchesPatate("Hey patate !"));
+        Assert.True(MuseWakePhraseMatcher.MatchesPatate("et patate, quelle heure il est ?"));
+        Assert.False(MuseWakePhraseMatcher.MatchesPatate("Merci Julie au revoir"));
+        Assert.Equal("quelle heure il est ?", MuseWakePhraseMatcher.StripWakePrefix("Hey Patate, quelle heure il est ?"));
+        MuseAudioSelection.ResetForTests();
+    }
+
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "musetablet-audio-" + Guid.NewGuid().ToString("N"));
 
