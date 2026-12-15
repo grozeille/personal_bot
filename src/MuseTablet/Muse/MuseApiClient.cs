@@ -9,7 +9,8 @@ internal sealed record MuseVmInfo(
     string VmName,
     string VmUrl,
     string VmAuthToken,
-    bool IsDefault);
+    bool IsDefault,
+    string VmState = "");
 
 /// <summary>
 /// Client HTTP vers l'API officielle Muse (https://api.muse.ai) :
@@ -90,11 +91,12 @@ internal sealed class MuseApiClient : IDisposable
                 string vmToken = GetString(entry, "vm_auth_token") ?? "";
                 string vmId = GetString(entry, "vm_id") ?? "";
                 string vmName = GetString(entry, "vm_name") ?? "";
+                string vmState = GetString(entry, "vm_state") ?? "";
                 bool isDefault = entry.TryGetProperty("default", out JsonElement defEl) && defEl.ValueKind == JsonValueKind.True;
 
                 if (!string.IsNullOrEmpty(vmUrl) && !string.IsNullOrEmpty(vmToken))
                 {
-                    vms.Add(new MuseVmInfo(vmId, vmName, vmUrl, vmToken, isDefault));
+                    vms.Add(new MuseVmInfo(vmId, vmName, vmUrl, vmToken, isDefault, vmState));
                 }
             }
             return (vms, resp.StatusCode);

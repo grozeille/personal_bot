@@ -575,6 +575,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
     private async Task RunForeverAsync(CancellationToken ct)
     {
         int backoffMs = 2000;
+        int consecutiveWakeErrors = 0;
         while (!ct.IsCancellationRequested)
         {
             MusePairingRecord? pairing = _store.LoadPairing();
@@ -582,6 +583,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             {
                 _isConnected = false;
                 _isRegistered = false;
+                consecutiveWakeErrors = 0;
                 ConnectionChanged?.Invoke(false, false, "En attente d'appairage");
                 try { await Task.Delay(3000, ct).ConfigureAwait(false); } catch (OperationCanceledException) { break; }
                 continue;
@@ -591,18 +593,22 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             _sideChatSessionId = _rawSideChatId is null ? null : NormalizeSideChatUuid(_rawSideChatId, _deviceId);
 
             bool vmWaking = false;
+            string? lastVmState = null;
+            int retryDelayMs = backoffMs;
             try
             {
                 ConnectionChanged?.Invoke(false, false, "Connexion à Muse…");
                 MuseVmInfo vm = await _api.ResolveActiveVmAsync(_store, _requestedVmId, ct).ConfigureAwait(false);
+                lastVmState = vm.VmState;
                 string noiseHost = MuseApiClient.ResolveNoiseHost(pairing.NoiseHost);
 
                 await using var session = new MuseNoiseSession();
-                Log($"ConnectAsync noiseHost={noiseHost} vm={vm.VmId} nodeId={_deviceId} sideChat={_sideChatSessionId ?? "(main)"}");
+                Log($"ConnectAsync noiseHost={noiseHost} vm={vm.VmId} state={vm.VmState} nodeId={_deviceId} sideChat={_sideChatSessionId ?? "(main)"}");
                 await session.ConnectAsync(noiseHost, vm.VmId, vm.VmAuthToken, appId: null, ct).ConfigureAwait(false);
                 _session = session;
                 _isConnected = true;
                 backoffMs = 2000;
+                consecutiveWakeErrors = 0;
                 Log("Noise_XX connected.");
 
                 // Synchroniser le nom + avatar de Bob en tâche de fond sans bloquer l'enregistrement
@@ -638,12 +644,21 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             catch (Exception ex)
             {
                 vmWaking = IsVmWakingError(ex);
-                Log(vmWaking
-                    ? $"Muse VM waking up ({ex.Message}) -> fast retry in 3s"
-                    : $"Session error: {ex.GetType().Name}: {ex.Message}");
-                ConnectionChanged?.Invoke(false, false, vmWaking
-                    ? $"Réveil de {_displayName}…"
-                    : $"Reconnexion… ({ex.Message})");
+                if (vmWaking)
+                {
+                    consecutiveWakeErrors++;
+                    var (delayMs, statusText) = ComputeVmWakeRetry(lastVmState, consecutiveWakeErrors);
+                    retryDelayMs = delayMs;
+                    Log($"Muse VM unavailable (state={lastVmState ?? "?"}, attempt={consecutiveWakeErrors}, {ex.Message}) -> retry in {delayMs / 1000}s");
+                    ConnectionChanged?.Invoke(false, false, statusText);
+                }
+                else
+                {
+                    consecutiveWakeErrors = 0;
+                    retryDelayMs = backoffMs;
+                    Log($"Session error: {ex.GetType().Name}: {ex.Message}");
+                    ConnectionChanged?.Invoke(false, false, $"Reconnexion… ({ex.Message})");
+                }
             }
             finally
             {
@@ -654,7 +669,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
 
             try
             {
-                await Task.Delay(vmWaking ? 3000 : backoffMs, ct).ConfigureAwait(false);
+                await Task.Delay(retryDelayMs, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -662,6 +677,20 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             }
             backoffMs = vmWaking ? 3000 : Math.Min(backoffMs * 2, 15000);
         }
+    }
+
+    internal static (int DelayMs, string StatusText) ComputeVmWakeRetry(string? vmState, int consecutiveWakeErrors)
+    {
+        bool suspended = string.Equals(vmState?.Trim(), "SUSPENDED", StringComparison.OrdinalIgnoreCase);
+        if (suspended && consecutiveWakeErrors >= 2)
+        {
+            return (15000, "VM Muse en veille — ouvre l'app Muse pour réveiller");
+        }
+        if (consecutiveWakeErrors <= 5)
+        {
+            return (3000, "Réveil de Patate…");
+        }
+        return (10000, "Réveil de Patate… (attente VM Muse)");
     }
 
     internal static bool IsVmWakingError(Exception ex)

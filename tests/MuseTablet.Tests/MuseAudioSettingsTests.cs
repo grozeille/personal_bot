@@ -831,10 +831,21 @@ public sealed class MuseAudioSettingsTests
         Assert.Contains("\"Hey Patate\"", hsJson);
         Assert.Contains("\"PCM_16KHZ\"", hsJson);
 
-        // 3. Détection réveil VM sur 502 / 503
+        // 3. Détection réveil VM sur 502 / 503 + gestion SUSPENDED (issue muse-gadget-sdk#701)
         Assert.True(MuseLiveLink.IsVmWakingError(new System.Net.WebSockets.WebSocketException("The server returned status code '502' when status code '101' was expected.")));
         Assert.True(MuseLiveLink.IsVmWakingError(new IOException("HTTP 503 Service Unavailable")));
         Assert.False(MuseLiveLink.IsVmWakingError(new InvalidOperationException("Session Muse expirée")));
+
+        var (d1, s1) = MuseLiveLink.ComputeVmWakeRetry("STARTING", 1);
+        Assert.Equal(3000, d1);
+        Assert.Contains("Réveil", s1);
+
+        var (d2, s2) = MuseLiveLink.ComputeVmWakeRetry("SUSPENDED", 2);
+        Assert.Equal(15000, d2);
+        Assert.Contains("app Muse", s2);
+
+        var (d3, _) = MuseLiveLink.ComputeVmWakeRetry("RUNNING", 6);
+        Assert.Equal(10000, d3);
     }
 
     private static string NewTempDir() =>
