@@ -1539,7 +1539,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["ui.open_url"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Open a real child-safe HTTPS website or web game full-screen inside the tablet's supervised WebView2 browser (filtered with Cloudflare Family DNS + ad/social blocker + locked to the opened site's domain, no popups or downloads). Use this when the user asks to open an existing website or online game; use ui.show_html when building a custom mini-app. Returns initial JS/navigation errors and dom_summary.",
+                        ["description"] = "Open a real child-safe HTTPS website or web game full-screen inside the tablet's supervised WebView2 browser (filtered with Cloudflare Family DNS + ad/social/video-streaming blocker: YouTube, Netflix, Crunchyroll, Disney+, Twitch, etc. are blocked + locked to the opened site's domain, no popups or downloads). Use this when the user asks to open an existing website or online game; use ui.show_html when building a custom mini-app. Returns initial JS/navigation errors and dom_summary.",
                         ["required"] = new Dictionary<string, object?>
                         {
                             ["url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Child-safe HTTPS URL to open (e.g. https://...)." },

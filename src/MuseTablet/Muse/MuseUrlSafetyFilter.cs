@@ -50,6 +50,21 @@ internal sealed class MuseUrlSafetyFilter
         "sharethrough.com", "33across.com", "indexww.com", "bidswitch.net",
     };
 
+    private static readonly HashSet<string> BlockedVideoStreamingDomains = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // YouTube & variantes / lecteurs intégrés
+        "youtube.com", "youtu.be", "youtube-nocookie.com", "youtubekids.com", "ytimg.com", "googlevideo.com",
+        // SVOD / plateformes de streaming films, séries, animés, TV
+        "netflix.com", "disneyplus.com", "primevideo.com", "crunchyroll.com", "funimation.com", "wakanim.tv", "adn.fr", "animationdigitalnetwork.com",
+        "max.com", "hbomax.com", "hulu.com", "paramountplus.com", "peacocktv.com", "tv.apple.com",
+        "crave.ca", "tou.tv", "clubillico.com", "illicoplus.ca", "noovo.ca", "telequebec.tv", "gem.cbc.ca",
+        "canalplus.com", "mycanal.fr", "molotov.tv", "tf1.fr", "6play.fr", "m6plus.fr", "france.tv", "arte.tv",
+        "rakuten.tv", "pluto.tv", "tubi.tv", "tubitv.com", "plex.tv", "fubo.tv", "starz.com", "mgmplus.com",
+        // Plateformes vidéo UGC / replay / live
+        "dailymotion.com", "dai.ly", "vimeo.com", "rumble.com", "odysee.com", "bitchute.com",
+        "bilibili.com", "nicovideo.jp", "twitch.tv", "kick.com", "tiktok.com",
+    };
+
     private static readonly HashSet<string> BlockedNavigationDomains = new(StringComparer.OrdinalIgnoreCase)
     {
         // Contenu adulte / explicite
@@ -174,6 +189,11 @@ internal sealed class MuseUrlSafetyFilter
         bool explicitlyAllowed = MatchesDomainSet(host, _extraAllowed);
         if (!explicitlyAllowed)
         {
+            if (MatchesDomainSet(host, BlockedVideoStreamingDomains))
+            {
+                return new UrlSafetyVerdict(false, $"Le streaming vidéo est volontairement bloqué sur la tablette ({host}).");
+            }
+
             if (MatchesDomainSet(host, AdAndTrackerDomains) || MatchesDomainSet(host, BlockedNavigationDomains))
             {
                 return new UrlSafetyVerdict(false, $"Site non autorisé sur la tablette enfant ({host}).");
@@ -220,6 +240,7 @@ internal sealed class MuseUrlSafetyFilter
         if (MatchesDomainSet(host, _extraBlocked)) return true;
         if (MatchesDomainSet(host, _extraAllowed)) return false;
         if (MatchesDomainSet(host, AdAndTrackerDomains)) return true;
+        if (MatchesDomainSet(host, BlockedVideoStreamingDomains)) return true;
 
         // Bloque aussi les domaines adultes/bloqués en sous-ressources (sans bloquer un éventuel bouton de partage/CDN neutre)
         if (MatchesDomainSet(host, BlockedNavigationDomains)) return true;

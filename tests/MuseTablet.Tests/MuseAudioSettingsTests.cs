@@ -895,6 +895,12 @@ public sealed class MuseAudioSettingsTests
         Assert.False((await filter.ValidateNavigationUrlAsync("https://192.168.0.42/admin")).Allowed);
         Assert.False((await filter.ValidateNavigationUrlAsync("https://localhost/test")).Allowed);
         Assert.False((await filter.ValidateNavigationUrlAsync("https://www.tiktok.com/@foo")).Allowed);
+        Assert.False((await filter.ValidateNavigationUrlAsync("https://www.youtube.com/watch?v=dQw4w9WgXcQ")).Allowed);
+        Assert.False((await filter.ValidateNavigationUrlAsync("https://youtu.be/abc123")).Allowed);
+        Assert.False((await filter.ValidateNavigationUrlAsync("https://www.netflix.com/browse")).Allowed);
+        Assert.False((await filter.ValidateNavigationUrlAsync("https://www.crunchyroll.com/")).Allowed);
+        Assert.False((await filter.ValidateNavigationUrlAsync("https://www.disneyplus.com/")).Allowed);
+        Assert.True(filter.IsSubresourceBlocked("https://www.youtube-nocookie.com/embed/abc123"));
         Assert.False((await filter.ValidateNavigationUrlAsync("https://cf-blocked-adult.example.org/")).Allowed);
 
         UrlSafetyVerdict okPoki = await filter.ValidateNavigationUrlAsync("https://poki.com/fr/g/angry-birds");
