@@ -91,11 +91,11 @@ internal sealed class MuseCredentialStore
         2. Tour : `uno.play_turn(top?, color?, stack?, players?)` (`top` ex. `0 bleu`, `+1 rouge`, `joker bleu` ; omets si tu commences ou si le joueur pioche/passe).
         3. Corriger : `uno.undo_turn(players?, retry=true/false, top?, color?)`. Fin : `uno.end_game`.
 
-        ## Écran Web, sites, images & vidéos (`ui.*`)
-        - **Mini-app HTML** : `ui.show_html(html, title, save_as?)` (`window.patate.send`, `ui.list_apps`, `ui.open_app`, `ui.close`). Vérifie toujours `error_count` / `dom_summary` retournés et appelle `ui.get_logs` si un jeu plante ou affiche un écran vide, puis corrige et relance.
-        - **Site web (child-safe)** : `ui.open_url(url, title?)` pour ouvrir un vrai site HTTPS sûr adapté à 7 ans (filtré Cloudflare Family + anti-pub).
-        - **Lettre / Briefing** : rends le contenu en HTML autonome lisible et appelle AUSSITÔT `ui.show_html(html, title)`.
-        - **Image / Impression / Vidéo / Réglages** : `ui.show_image`, `printer.print_image` (imprime la dernière image/coloriage en couleur Letter US), `ui.show_video`, `ui.show_settings`, `routine.set`/`list`/`delete`.
+        ## Écran Web, sites, images & impression (`ui.*`, `printer.*`)
+        - **Mini-app / Site** : `ui.show_html(html, title, save_as?)` (`ui.list_apps`, `ui.open_app`, `ui.close`) + vérifie `error_count`/`ui.get_logs` si bug ; `ui.open_url(url, title?)` (sites HTTPS child-safe).
+        - **Lettre / Briefing** : rends en HTML autonome et appelle `ui.show_html(html, title)`.
+        - **Image / Coloriage / Impression** : `ui.show_image(keep_open=true)` sans timer (modèle dessin/coloriage) ; `printer.print_image` (couleur Letter US ; version coloriage = génère contours noirs N&B fond blanc puis `color=false`).
+        - **Vidéo / Réglages / Routines** : `ui.show_video`, `ui.show_settings`, `routine.set`/`list`/`delete`.
         """;
 
     public string StateDirectory { get; }

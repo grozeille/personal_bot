@@ -20,6 +20,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     private string? _overlayCaption;
     private TimeSpan _overlayShownAt = TimeSpan.Zero;
     private TimeSpan _overlayUntil = TimeSpan.Zero;
+    private bool _overlayPinned;
     private double _smoothRms;
     private double _petPulse;
     private double _shakePulse;
@@ -96,7 +97,12 @@ internal sealed class MuseCanvasRenderer : IDisposable
         get { lock (_lock) return _overlayImage is not null; }
     }
 
-    public bool SetOverlayImage(byte[] imageBytes, string? caption, TimeSpan now, double durationSeconds = 12.0)
+    public bool IsOverlayPinned
+    {
+        get { lock (_lock) return _overlayImage is not null && _overlayPinned; }
+    }
+
+    public bool SetOverlayImage(byte[] imageBytes, string? caption, TimeSpan now, double durationSeconds = 12.0, bool keepOpen = false)
     {
         if (imageBytes is not { Length: > 0 }) return false;
         try
@@ -104,13 +110,17 @@ internal sealed class MuseCanvasRenderer : IDisposable
             using SKBitmap? decoded = SKBitmap.Decode(imageBytes);
             if (decoded is null || decoded.Width <= 0 || decoded.Height <= 0) return false;
             SKImage snap = SKImage.FromBitmap(decoded);
+            bool pinned = keepOpen || durationSeconds <= 0.0;
             lock (_lock)
             {
                 _overlayImage?.Dispose();
                 _overlayImage = snap;
                 _overlayCaption = string.IsNullOrWhiteSpace(caption) ? null : caption.Trim();
                 _overlayShownAt = now;
-                _overlayUntil = now + TimeSpan.FromSeconds(Math.Clamp(durationSeconds, 3.0, 60.0));
+                _overlayPinned = pinned;
+                _overlayUntil = pinned
+                    ? TimeSpan.MaxValue
+                    : now + TimeSpan.FromSeconds(Math.Clamp(durationSeconds, 3.0, 120.0));
             }
             WakeUp(now);
             return true;
@@ -128,17 +138,21 @@ internal sealed class MuseCanvasRenderer : IDisposable
             _overlayImage?.Dispose();
             _overlayImage = null;
             _overlayCaption = null;
+            _overlayPinned = false;
             _overlayShownAt = TimeSpan.Zero;
             _overlayUntil = TimeSpan.Zero;
         }
     }
 
-    public void ExtendOverlayImage(TimeSpan now, double extraSeconds = 12.0, string? caption = null)
+    public void ExtendOverlayImage(TimeSpan now, double extraSeconds = 12.0, string? caption = null, bool pin = false)
     {
         lock (_lock)
         {
             if (_overlayImage is null) return;
-            _overlayUntil = now + TimeSpan.FromSeconds(Math.Clamp(extraSeconds, 4.0, 60.0));
+            if (pin) _overlayPinned = true;
+            _overlayUntil = _overlayPinned
+                ? TimeSpan.MaxValue
+                : now + TimeSpan.FromSeconds(Math.Clamp(extraSeconds, 4.0, 120.0));
             if (!string.IsNullOrWhiteSpace(caption))
             {
                 _overlayCaption = caption.Trim();
@@ -294,6 +308,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     public static SKRect SettingsButtonRect(int width) => new(width - 68f, 16f, width - 16f, 68f);
     public static SKRect CloseOverlayButtonRect(int width) => new(width - 244f, 16f, width - 144f, 68f);
     public static SKRect PrintOverlayButtonRect(int width) => new(width - 134f, 16f, width - 16f, 68f);
+    public static SKRect ColoringOverlayButtonRect(int width) => new(width - 390f, 16f, width - 254f, 68f);
 
     public MuseSettingsPanel SettingsPanel { get; } = new();
     public bool SettingsOpen { get; set; }
@@ -812,6 +827,17 @@ internal sealed class MuseCanvasRenderer : IDisposable
 
         if (HasOverlayImage)
         {
+            SKRect colorBtn = ColoringOverlayButtonRect(width);
+            using var colorBg = new SKPaint { Color = new SKColor(92, 54, 148, 225), IsAntialias = true };
+            canvas.DrawRoundRect(colorBtn, 14f, 14f, colorBg);
+            // Mini icône crayon vectorielle à gauche du libellé « Coloriage »
+            float cx = colorBtn.Left + 21f;
+            float cy = colorBtn.MidY;
+            canvas.DrawLine(cx - 7f, cy + 7f, cx + 6f, cy - 6f, iconStroke);
+            canvas.DrawLine(cx + 3f, cy - 9f, cx + 9f, cy - 3f, iconStroke);
+            canvas.DrawLine(cx - 9f, cy + 9f, cx - 5f, cy + 8f, iconStroke);
+            canvas.DrawText("Coloriage", colorBtn.Left + 38f, colorBtn.MidY + 5f, SKTextAlign.Left, _smallFont, _whitePaint);
+
             SKRect printBtn = PrintOverlayButtonRect(width);
             using var printBg = new SKPaint { Color = new SKColor(24, 96, 148, 225), IsAntialias = true };
             canvas.DrawRoundRect(printBtn, 14f, 14f, printBg);
@@ -863,16 +889,19 @@ internal sealed class MuseCanvasRenderer : IDisposable
         {
             img = _overlayImage;
             if (img is null) return false;
-            if (CallState == MuseCallState.Speaking && now + TimeSpan.FromSeconds(4.0) > _overlayUntil)
+            if (!_overlayPinned)
             {
-                _overlayUntil = now + TimeSpan.FromSeconds(4.0);
-            }
-            if (now >= _overlayUntil)
-            {
-                _overlayImage.Dispose();
-                _overlayImage = null;
-                _overlayCaption = null;
-                return false;
+                if (CallState == MuseCallState.Speaking && now + TimeSpan.FromSeconds(4.0) > _overlayUntil)
+                {
+                    _overlayUntil = now + TimeSpan.FromSeconds(4.0);
+                }
+                if (now >= _overlayUntil)
+                {
+                    _overlayImage.Dispose();
+                    _overlayImage = null;
+                    _overlayCaption = null;
+                    return false;
+                }
             }
             caption = _overlayCaption;
             shownAt = _overlayShownAt;

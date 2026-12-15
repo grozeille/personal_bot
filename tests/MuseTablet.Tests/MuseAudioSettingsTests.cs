@@ -1080,10 +1080,29 @@ public sealed class MuseAudioSettingsTests
             DeleteTempDir(dir);
         }
 
-        // 4. Bouton tactile Imprimer ne chevauche pas Fermer
+        // 4. Boutons tactiles Coloriage / Fermer / Imprimer ne se chevauchent pas + mode keep_open sans timer
+        SKRect colorBtn = MuseCanvasRenderer.ColoringOverlayButtonRect(1280);
         SKRect closeBtn = MuseCanvasRenderer.CloseOverlayButtonRect(1280);
         SKRect printBtn = MuseCanvasRenderer.PrintOverlayButtonRect(1280);
+        Assert.False(colorBtn.IntersectsWith(closeBtn));
         Assert.False(closeBtn.IntersectsWith(printBtn));
+        Assert.False(colorBtn.IntersectsWith(printBtn));
+
+        using (var renderer = new MuseCanvasRenderer())
+        {
+            Assert.True(renderer.SetOverlayImage(pngBytes, "Modèle dessin", TimeSpan.FromSeconds(1), durationSeconds: 0, keepOpen: true));
+            Assert.True(renderer.HasOverlayImage);
+            Assert.True(renderer.IsOverlayPinned);
+            // Ne doit PAS expirer après 1 heure de dessin !
+            using var surf = SKSurface.Create(new SKImageInfo(1280, 800));
+            renderer.Draw(surf.Canvas, 1280, 800, timeSec: 3600.0, dtSec: 0.033);
+            Assert.True(renderer.HasOverlayImage);
+            renderer.ClearOverlayImage();
+            Assert.False(renderer.HasOverlayImage);
+        }
+
+        Assert.Equal(("image/png", "image.png"), MuseLiveLink.DetectImageMimeAndName(pngBytes));
+        Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
     }
 
     private static string NewTempDir() =>

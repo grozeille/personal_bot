@@ -12,7 +12,7 @@ using TabletApp.Vision;
 
 namespace MuseTablet.Muse;
 
-internal sealed record MuseImageDisplayRequest(byte[] ImageBytes, string? Caption, double DurationSeconds);
+internal sealed record MuseImageDisplayRequest(byte[] ImageBytes, string? Caption, double DurationSeconds, bool KeepOpen = false);
 internal sealed record MuseVideoDisplayRequest(byte[] VideoBytes, string MimeType, string? Title, bool AutoCloseOnEnd);
 internal sealed record MuseSoundEffectRequest(string SoundName, byte[] Pcm24k);
 internal sealed record MuseCameraCaptureResult(byte[] JpegBytes, string Facing, string DeviceName);
@@ -213,7 +213,7 @@ internal sealed class MuseDeviceTools
                 WebAppCloseRequested?.Invoke();
                 return Ok(new Dictionary<string, object?>
                 {
-                    ["message"] = "Mini-app fermée, ton visage EVE est de nouveau affiché.",
+                    ["message"] = "Affichage Web/image fermé, ton visage EVE est de nouveau affiché.",
                 });
 
             case "ui.show_image":
@@ -557,8 +557,13 @@ internal sealed class MuseDeviceTools
         string? b64 = ReadString(paramsEl, "image_base64") ?? ReadString(paramsEl, "data_base64") ?? ReadString(paramsEl, "base64");
         string? url = ReadString(paramsEl, "url") ?? ReadString(paramsEl, "image_url") ?? ReadString(paramsEl, "path");
         string? caption = ReadString(paramsEl, "caption") ?? ReadString(paramsEl, "title");
-        double duration = ReadDouble(paramsEl, "duration_seconds") ?? ReadDouble(paramsEl, "duration") ?? 12.0;
-        duration = Math.Clamp(duration, 3.0, 60.0);
+        bool keepOpen = ReadBool(paramsEl, "keep_open") ?? ReadBool(paramsEl, "pin") ?? false;
+        double? rawDuration = ReadDouble(paramsEl, "duration_seconds") ?? ReadDouble(paramsEl, "duration");
+        if (rawDuration is <= 0)
+        {
+            keepOpen = true;
+        }
+        double duration = keepOpen ? 0.0 : Math.Clamp(rawDuration ?? 12.0, 3.0, 120.0);
 
         byte[]? bytes = null;
         if (!string.IsNullOrWhiteSpace(b64))
@@ -587,13 +592,26 @@ internal sealed class MuseDeviceTools
         }
 
         RememberDisplayedImage(bytes, caption);
-        ImageRequested?.Invoke(new MuseImageDisplayRequest(bytes, caption, duration));
+        ImageRequested?.Invoke(new MuseImageDisplayRequest(bytes, caption, duration, keepOpen));
         return Ok(new Dictionary<string, object?>
         {
-            ["message"] = $"Image affichée en plein écran sur la tablette pendant {Math.Round(duration)} secondes (fermeture tactile ou impression possible).",
+            ["message"] = keepOpen
+                ? "Image affichée en plein écran et maintenue ouverte sans minuteur (boutons Imprimer, Coloriage et Fermer disponibles)."
+                : $"Image affichée en plein écran sur la tablette pendant {Math.Round(duration)} secondes (fermeture tactile ou impression possible).",
             ["bytes"] = bytes.Length,
             ["duration_seconds"] = duration,
+            ["keep_open"] = keepOpen,
         });
+    }
+
+    public (byte[] Bytes, string? Caption)? TryGetLastDisplayedImage()
+    {
+        lock (_lastImageLock)
+        {
+            return _lastDisplayedImageBytes is { Length: > 0 } b
+                ? (b, _lastDisplayedImageCaption)
+                : null;
+        }
     }
 
     public void RememberDisplayedImage(byte[] imageBytes, string? caption = null)

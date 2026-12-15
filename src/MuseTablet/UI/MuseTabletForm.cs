@@ -477,6 +477,7 @@ internal sealed class MuseTabletForm : Form
         link.DeviceTools.WebAppCloseRequested += () => Ui(() =>
         {
             _webAppOverlay.CloseApp();
+            _renderer.ClearOverlayImage();
         });
 
         link.DeviceTools.ImageRequested += req => Ui(() =>
@@ -485,8 +486,8 @@ internal sealed class MuseTabletForm : Form
             {
                 _webAppOverlay.CloseApp();
             }
-            bool ok = _renderer.SetOverlayImage(req.ImageBytes, req.Caption, _clock.Elapsed, req.DurationSeconds);
-            AppendLog($"ImageOverlay shown={ok} bytes={req.ImageBytes.Length} duration={req.DurationSeconds:F0}s");
+            bool ok = _renderer.SetOverlayImage(req.ImageBytes, req.Caption, _clock.Elapsed, req.DurationSeconds, req.KeepOpen);
+            AppendLog($"ImageOverlay shown={ok} bytes={req.ImageBytes.Length} duration={req.DurationSeconds:F0}s keepOpen={req.KeepOpen}");
         });
 
         link.DeviceTools.VideoRequested += req => Ui(() =>
@@ -1014,6 +1015,39 @@ internal sealed class MuseTabletForm : Form
         }
 
         if (_renderer.HasOverlayImage
+            && MuseCanvasRenderer.ColoringOverlayButtonRect(ClientSize.Width).Contains(up.X, up.Y))
+        {
+            MuseLiveLink? link = _liveLink;
+            if (link is not null && link.IsConnected && link.DeviceTools.TryGetLastDisplayedImage() is { } lastImg)
+            {
+                _renderer.ExtendOverlayImage(_clock.Elapsed, 60.0, "Patate prépare la version coloriage…", pin: true);
+                _agentBusy = true;
+                _lastAgentActivityUtc = DateTime.UtcNow;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await link.SendColoringPrintRequestAsync(lastImg.Bytes, lastImg.Caption, _appCts.Token).ConfigureAwait(false);
+                        AppendLog("Tactile ColoringPrint request sent to Muse.");
+                    }
+                    catch (Exception ex)
+                    {
+                        AppendLog($"Tactile ColoringPrint error: {ex.Message}");
+                        Ui(() =>
+                        {
+                            _agentBusy = false;
+                            if (_renderer.HasOverlayImage)
+                            {
+                                _renderer.ExtendOverlayImage(_clock.Elapsed, 10.0, $"Erreur coloriage : {ex.Message}");
+                            }
+                        });
+                    }
+                });
+            }
+            return;
+        }
+
+        if (_renderer.HasOverlayImage
             && MuseCanvasRenderer.PrintOverlayButtonRect(ClientSize.Width).Contains(up.X, up.Y))
         {
             MuseLiveLink? link = _liveLink;
@@ -1067,10 +1101,14 @@ internal sealed class MuseTabletForm : Form
             return;
         }
 
-        // Un simple clic n'importe où sur l'image affichée la referme immédiatement pour revenir au visage EVE
+        // Sur aperçu temporaire, un clic sur l'image la referme ; en mode modèle épinglé (`keep_open`),
+        // on évite toute fermeture accidentelle pendant que l'enfant dessine (bouton « Fermer » dédié).
         if (_renderer.HasOverlayImage)
         {
-            _renderer.ClearOverlayImage();
+            if (!_renderer.IsOverlayPinned)
+            {
+                _renderer.ClearOverlayImage();
+            }
             return;
         }
 
