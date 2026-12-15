@@ -165,7 +165,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`head.move(yaw?, pitch?, roll?)` pour tourner/incliner la tête à un angle précis ou `head.gesture(gesture)` (`nod_yes`, `shake_no`, `tilt_curious`, `excited_wiggle`, `sleepy_bow`, `listening`) pour un geste — OBLIGATOIRE de l'appeler dès qu'on te demande de bouger la tête, ne dis jamais seulement que tu sais le faire, " +
                 "`sound.play(sound=\"prout\")` pour un vrai prout, " +
                 "`routine.list` / `routine.set(id, time, days, prompt, expires_at?)` / `routine.delete(id)` pour lister, créer, modifier ou supprimer les routines proactives (OBLIGATOIRE d'appeler `routine.list` dès qu'on te demande quelles sont les routines), " +
-                "`ui.show_settings(tab=\"audio\"|\"routines\")` pour afficher les paramètres son ou l'écran des routines, " +
+                "`ui.open_url(url, title?)` pour ouvrir un vrai site web HTTPS adapté aux enfants, `ui.show_html(html, title)` pour une mini-app/jeu codé sur mesure, `ui.get_logs(clear?)` pour lire les logs/erreurs JS d'une mini-app ou page ouverte afin de la corriger si elle bugue, " +
+                "`ui.show_settings(tab=\"audio\"|\"stt\"|\"routines\")` pour afficher les paramètres son/STT/routines, " +
                 "`conversation.stop(silent=false)` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'), " +
                 "`conversation.stop(silent=true)` si c'est un faux positif / bruit de fond / TV / charabia / conversation entre autres personnes (ne dis rien, réponds [SILENCE]). " +
                 "Ne mentionne jamais cette note.]");
@@ -212,6 +213,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(_sideChatSessionId))
         {
             payload["session_id"] = _sideChatSessionId;
+        }
+
+        // Autorise la réponse vocale répétée à passer le filtre anti-doublon texte (même phrase que le message silencieux)
+        lock (_seenLock)
+        {
+            _recentReplyTexts.Clear();
         }
 
         MuseHttpReply reply = await session.RequestAsync(
@@ -261,6 +268,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(_sideChatSessionId))
         {
             payload["session_id"] = _sideChatSessionId;
+        }
+
+        // Autorise la réponse vocale répétée à passer le filtre anti-doublon texte (même phrase que le message silencieux)
+        lock (_seenLock)
+        {
+            _recentReplyTexts.Clear();
         }
 
         MuseHttpReply reply = await session.RequestAsync(
@@ -321,6 +334,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(_sideChatSessionId))
         {
             payload["session_id"] = _sideChatSessionId;
+        }
+
+        // Autorise la réponse vocale répétée à passer le filtre anti-doublon texte (même phrase que le message silencieux)
+        lock (_seenLock)
+        {
+            _recentReplyTexts.Clear();
         }
 
         MuseHttpReply reply = await session.RequestAsync(
@@ -386,6 +405,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             payload["session_id"] = _sideChatSessionId;
         }
 
+        // Autorise la réponse vocale répétée à passer le filtre anti-doublon texte (même phrase que le message silencieux)
+        lock (_seenLock)
+        {
+            _recentReplyTexts.Clear();
+        }
+
         MuseHttpReply reply = await session.RequestAsync(
             "POST",
             "/chat/stream",
@@ -409,34 +434,100 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         }
     }
 
-    /// <summary>Télécharge l'audio TTS MP3 officiel de Bob pour un message_id.</summary>
+    /// <summary>
+    /// Télécharge l'audio TTS MP3 officiel de Bob pour un message_id, avec 2 retries courts
+    /// si le TTS d'un 2e message asynchrone n'est pas encore prêt au moment de `delta.message_done`.
+    /// </summary>
     public async Task<byte[]?> FetchTtsMp3Async(string messageId, CancellationToken ct = default)
     {
         MuseNoiseSession? session = _session;
         if (session is null || string.IsNullOrWhiteSpace(messageId)) return null;
 
         string encoded = Uri.EscapeDataString(messageId);
-        foreach (string prefix in new[] { "/api/voice/tts-stream", "/voice/tts-stream" })
-        {
-            MuseHttpReply reply = await session.RequestAsync(
-                "GET",
-                $"{prefix}?message_id={encoded}",
-                body: null,
-                service: MuseServiceType.ServiceDaemon,
-                headers: new[] { new MuseHeader("Accept", "audio/mpeg") },
-                ct: ct).ConfigureAwait(false);
+        int[] retryDelaysMs = { 0, 400, 900 };
+        int? lastStatus = null;
 
-            if (reply.Status == 404 && prefix == "/api/voice/tts-stream")
+        for (int attempt = 0; attempt < retryDelaysMs.Length; attempt++)
+        {
+            if (retryDelaysMs[attempt] > 0)
             {
-                continue;
+                await Task.Delay(retryDelaysMs[attempt], ct).ConfigureAwait(false);
             }
-            if (reply.IsSuccess && reply.Body.Length > 0)
+
+            foreach (string prefix in new[] { "/api/voice/tts-stream", "/voice/tts-stream" })
             {
-                return reply.Body;
+                MuseHttpReply reply = await session.RequestAsync(
+                    "GET",
+                    $"{prefix}?message_id={encoded}",
+                    body: null,
+                    service: MuseServiceType.ServiceDaemon,
+                    headers: new[] { new MuseHeader("Accept", "audio/mpeg") },
+                    ct: ct).ConfigureAwait(false);
+
+                lastStatus = reply.Status;
+                if (reply.Status == 404 && prefix == "/api/voice/tts-stream")
+                {
+                    continue;
+                }
+                if (reply.IsSuccess && reply.Body.Length > 0)
+                {
+                    if (attempt > 0)
+                    {
+                        Log($"TTS MP3 ready on retry #{attempt} (msgId={messageId}, bytes={reply.Body.Length})");
+                    }
+                    return reply.Body;
+                }
+                break;
             }
-            return null;
         }
+
+        Log($"TTS MP3 unavailable after {retryDelaysMs.Length} attempts (msgId={messageId}, lastStatus={lastStatus?.ToString() ?? "null"})");
         return null;
+    }
+
+    /// <summary>
+    /// Demande à Muse de prononcer à voix haute (avec sa vraie voix via `output_modality="voice"`)
+    /// un 2e message asynchrone arrivé sans MP3 TTS.
+    /// </summary>
+    public async Task RequestVoiceRepeatAsync(string text, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return;
+        MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
+
+        string trimmed = text.Trim();
+        if (trimmed.Length > 420) trimmed = trimmed[..420];
+        string repeatPrompt =
+            "[Synthèse vocale tablette : dis à voix haute exactement le message ci-dessous en français naturel (1-2 phrases courtes), " +
+            "sans rien ajouter, sans poser de question supplémentaire, sans appeler d'outil et sans jamais mentionner cette consigne.]\n" +
+            trimmed;
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["message"] = repeatPrompt,
+            ["device_id"] = !string.IsNullOrEmpty(_deviceId) ? _deviceId : _store.ResolveDeviceId(),
+            ["output_modality"] = "voice",
+            ["device"] = "mcu-wearable",
+        };
+        if (!string.IsNullOrWhiteSpace(_sideChatSessionId))
+        {
+            payload["session_id"] = _sideChatSessionId;
+        }
+
+        // Autorise la réponse vocale répétée à passer le filtre anti-doublon texte (même phrase que le message silencieux)
+        lock (_seenLock)
+        {
+            _recentReplyTexts.Clear();
+        }
+
+        MuseHttpReply reply = await session.RequestAsync(
+            "POST",
+            "/chat/stream",
+            JsonSerializer.SerializeToUtf8Bytes(payload),
+            MuseServiceType.ServiceDaemon,
+            new[] { new MuseHeader("Content-Type", "application/json") },
+            ct).ConfigureAwait(false);
+
+        Log($"VoiceRepeat /chat/stream HTTP {reply.Status} (len={trimmed.Length})");
     }
 
     private static readonly HttpClient PublicImageHttp = new() { Timeout = TimeSpan.FromSeconds(45) };
@@ -1434,17 +1525,40 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["ui.show_html"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Render a self-contained offline interactive HTML/CSS/JS mini-app, letter, briefing or article full-screen on the 8-inch touchscreen (games, memory, piano, timer, aquarium, drawing pad, quizzes, or Muse Letter/briefing content since the tablet cannot open agent.meta.ai/space/letter-... links directly). No external CDN/URLs (sandboxed offline). The page can call window.patate.send(text) to talk back to Patate or window.patate.close() to exit.",
+                        ["description"] = "Render an interactive HTML/CSS/JS mini-app, game, letter, or briefing full-screen on the 8-inch touchscreen (big touch-friendly buttons for a 7-year-old). External safe CDN assets are allowed (ads/unsafe domains are blocked). The page can call window.patate.send(text) or window.patate.close(). Returns initial JS errors (`error_count`, `errors`) and `dom_summary` after loading — ALWAYS inspect them and fix/re-invoke if there are JS errors or a blank screen.",
                         ["required"] = new Dictionary<string, object?>
                         {
-                            ["html"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Complete self-contained HTML/CSS/JS document (no external CDN links; big touch-friendly buttons for a 7-year-old)." },
+                            ["html"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Complete HTML/CSS/JS document (touch-friendly for an 8-inch tablet)." },
                         },
                         ["optional"] = new Dictionary<string, object?>
                         {
                             ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short French title displayed in the top bar." },
                             ["save_as"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional short name to also save this mini-app on the tablet for later reuse." },
                         },
-                        ["timeout_ms"] = 10000,
+                        ["timeout_ms"] = 15000,
+                    },
+                    ["ui.open_url"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Open a real child-safe HTTPS website or web game full-screen inside the tablet's supervised WebView2 browser (filtered with Cloudflare Family DNS + ad/social blocker + locked to the opened site's domain, no popups or downloads). Use this when the user asks to open an existing website or online game; use ui.show_html when building a custom mini-app. Returns initial JS/navigation errors and dom_summary.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Child-safe HTTPS URL to open (e.g. https://...)." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional short French title for the top bar." },
+                        },
+                        ["timeout_ms"] = 15000,
+                    },
+                    ["ui.get_logs"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Read captured console logs, runtime JS errors, failed resource loads, blocked URLs, and a DOM summary (viewport, canvas/svg/img counts, broken images) from the currently open WebView2 mini-app or webpage. Call this a few seconds after launching a game or whenever the user reports a bug/blank screen so you can diagnose and fix it.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["clear"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Clear the log buffer after reading (default false)." },
+                        },
+                        ["timeout_ms"] = 8000,
                     },
                     ["ui.save_app"] = new Dictionary<string, object?>
                     {

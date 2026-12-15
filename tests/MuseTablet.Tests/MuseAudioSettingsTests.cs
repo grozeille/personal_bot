@@ -883,6 +883,94 @@ public sealed class MuseAudioSettingsTests
             MuseCanvasRenderer.StripMarkdownForCaption("En cours de streaming **gras"));
     }
 
+    [Fact]
+    public async Task UrlSafetyFilter_WebToolsDiagnostics_AndWakePrefixGuards()
+    {
+        // 1. Filtre Child-Safe Option 1 (HTTPS + pas LAN/IP + blocklist + Cloudflare Family DoH + verrouillage domaine)
+        var filter = new MuseUrlSafetyFilter(
+            stateDirectory: null,
+            dohBlockedCheckerOverride: (host, _) => Task.FromResult(host.Contains("cf-blocked", StringComparison.OrdinalIgnoreCase)));
+
+        Assert.False((await filter.ValidateNavigationUrlAsync("http://poki.com")).Allowed);
+        Assert.False((await filter.ValidateNavigationUrlAsync("https://192.168.0.42/admin")).Allowed);
+        Assert.False((await filter.ValidateNavigationUrlAsync("https://localhost/test")).Allowed);
+        Assert.False((await filter.ValidateNavigationUrlAsync("https://www.tiktok.com/@foo")).Allowed);
+        Assert.False((await filter.ValidateNavigationUrlAsync("https://cf-blocked-adult.example.org/")).Allowed);
+
+        UrlSafetyVerdict okPoki = await filter.ValidateNavigationUrlAsync("https://poki.com/fr/g/angry-birds");
+        Assert.True(okPoki.Allowed);
+        Assert.Equal("poki.com", okPoki.Host);
+
+        // Sous-ressources : CDN normaux autorisés, pubs/trackers bloqués
+        Assert.False(filter.IsSubresourceBlocked("https://cdn.jsdelivr.net/npm/phaser/dist/phaser.min.js"));
+        Assert.True(filter.IsSubresourceBlocked("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"));
+        Assert.True(filter.IsSubresourceBlocked("https://securepubads.g.doubleclick.net/tag/js/gpt.js"));
+
+        // Verrouillage au domaine de base (même site autorisé, sortie vers un autre site refusée)
+        Assert.True(filter.IsAllowedInSiteNavigation("https://games.poki.com/play", "poki.com"));
+        Assert.False(filter.IsAllowedInSiteNavigation("https://other-site.example.com/ad", "poki.com"));
+
+        // Parseur réponse Cloudflare Family DoH
+        Assert.True(MuseUrlSafetyFilter.ParseCloudflareFamilyResponseIsBlocked("""{"Status":0,"Answer":[{"data":"0.0.0.0"}]}"""));
+        Assert.False(MuseUrlSafetyFilter.ParseCloudflareFamilyResponseIsBlocked("""{"Status":0,"Answer":[{"data":"104.21.10.5"}]}"""));
+
+        // 2. Outils ui.open_url / ui.get_logs / ui.show_html avec diagnostics WebView2
+        string dir = NewTempDir();
+        try
+        {
+            var tools = new MuseDeviceTools(appsDirectory: Path.Combine(dir, "apps"), urlSafetyFilter: filter);
+            MuseWebUrlRequest? openedUrl = null;
+            tools.WebUrlRequested += r => openedUrl = r;
+            var fakeDiag = new MuseWebDiagnostics(
+                Open: true,
+                Mode: "html",
+                Title: "Test",
+                Url: null,
+                ErrorCount: 1,
+                Logs: new List<MuseWebLogEntry> { new("08:00:00.000", "error", "ReferenceError: pig is not defined", "app.html:42:5") },
+                BlockedUrls: new List<string> { "doubleclick.net" },
+                DomSummary: new Dictionary<string, object?> { ["viewport"] = "1280x728", ["canvasCount"] = 1 });
+            tools.WebInitialDiagnosticsWaiter = (_, _) => Task.FromResult<MuseWebDiagnostics?>(fakeDiag);
+            tools.WebDiagnosticsProvider = (_, _) => Task.FromResult<MuseWebDiagnostics?>(fakeDiag);
+
+            using (JsonDocument badDoc = JsonDocument.Parse("""{"url":"https://tiktok.com/abc"}"""))
+            {
+                var res = await tools.TryExecuteAsync("ui.open_url", badDoc.RootElement, CancellationToken.None);
+                Assert.NotNull(res);
+                Assert.Equal(false, res!["ok"]);
+                Assert.Null(openedUrl);
+            }
+            using (JsonDocument okDoc = JsonDocument.Parse("""{"url":"https://poki.com/fr","title":"Poki"}"""))
+            {
+                var res = await tools.TryExecuteAsync("ui.open_url", okDoc.RootElement, CancellationToken.None);
+                Assert.NotNull(res);
+                Assert.Equal(true, res!["ok"]);
+                Assert.Equal("https://poki.com/fr", openedUrl?.Url);
+            }
+            using (JsonDocument logsDoc = JsonDocument.Parse("""{"clear":false}"""))
+            {
+                var res = await tools.TryExecuteAsync("ui.get_logs", logsDoc.RootElement, CancellationToken.None);
+                Assert.NotNull(res);
+                Assert.Equal(true, res!["ok"]);
+                var p = (Dictionary<string, object?>)res!["payload"]!;
+                Assert.Equal(1, p["error_count"]);
+            }
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+
+        // 3. Garde partiel wake word ("hey" seul ne doit pas être rejeté avant "Patate")
+        Assert.True(MuseWakePhraseMatcher.IsPotentialWakePrefix("hey"));
+        Assert.True(MuseWakePhraseMatcher.IsPotentialWakePrefix("eh"));
+        Assert.True(MuseWakePhraseMatcher.IsPotentialWakePrefix("Hey pa"));
+        Assert.False(MuseWakePhraseMatcher.IsPotentialWakePrefix("merci julie"));
+
+        // 4. Guide <= 4096 octets UTF-8
+        Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
+    }
+
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "musetablet-audio-" + Guid.NewGuid().ToString("N"));
 

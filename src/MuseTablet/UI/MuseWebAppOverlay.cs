@@ -9,9 +9,22 @@ using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
+using MuseTablet.Muse;
+
 namespace MuseTablet.UI;
 
 internal sealed record MuseWebAppRequest(string Title, string Html);
+internal sealed record MuseWebUrlRequest(string Url, string? Title);
+internal sealed record MuseWebLogEntry(string Time, string Level, string Message, string? Source = null);
+internal sealed record MuseWebDiagnostics(
+    bool Open,
+    string Mode,
+    string Title,
+    string? Url,
+    int ErrorCount,
+    List<MuseWebLogEntry> Logs,
+    List<string> BlockedUrls,
+    Dictionary<string, object?>? DomSummary);
 
 /// <summary>
 /// Panneau plein écran WebView2 (Edge Chromium win-x86) créé à la demande et détruit dès la fermeture
@@ -27,22 +40,78 @@ internal sealed class MuseWebAppOverlay : Panel
     private static readonly Color ChipWorking = Color.FromArgb(62, 52, 108);
 
     private const string BridgeScript = """
-        window.patate = {
-          send: function(text) {
+        (function() {
+          function post(obj) {
             try {
               if (window.chrome && window.chrome.webview) {
-                window.chrome.webview.postMessage(JSON.stringify({ type: 'say', text: String(text || '') }));
-              }
-            } catch (e) {}
-          },
-          close: function() {
-            try {
-              if (window.chrome && window.chrome.webview) {
-                window.chrome.webview.postMessage(JSON.stringify({ type: 'close' }));
+                window.chrome.webview.postMessage(JSON.stringify(obj));
               }
             } catch (e) {}
           }
-        };
+          function fmtArg(a) {
+            if (a === null) return 'null';
+            if (a === undefined) return 'undefined';
+            if (a instanceof Error) return (a.message || String(a)) + (a.stack ? ' | ' + String(a.stack).slice(0, 220) : '');
+            if (typeof a === 'object') {
+              try { return JSON.stringify(a).slice(0, 260); } catch (e) { return String(a); }
+            }
+            return String(a);
+          }
+          function sendLog(level, msg, src) {
+            post({ type: 'log', level: level, message: String(msg || '').slice(0, 400), source: src ? String(src).slice(0, 140) : '' });
+          }
+
+          window.patate = {
+            send: function(text) { post({ type: 'say', text: String(text || '') }); },
+            close: function() { post({ type: 'close' }); }
+          };
+
+          ['log', 'warn', 'error'].forEach(function(lvl) {
+            var orig = console[lvl];
+            console[lvl] = function() {
+              try {
+                var parts = [];
+                for (var i = 0; i < arguments.length; i++) parts.push(fmtArg(arguments[i]));
+                sendLog(lvl, parts.join(' '), 'console');
+              } catch (e) {}
+              if (orig) return orig.apply(console, arguments);
+            };
+          });
+
+          window.addEventListener('error', function(ev) {
+            try {
+              if (ev && ev.target && ev.target !== window && (ev.target.src || ev.target.href)) {
+                sendLog('error', 'Resource failed to load: ' + (ev.target.tagName || '') + ' ' + (ev.target.src || ev.target.href), 'resource');
+              } else if (ev) {
+                var loc = (ev.filename ? ev.filename.split('/').pop() : '') + (ev.lineno ? ':' + ev.lineno + ':' + (ev.colno || 0) : '');
+                sendLog('error', (ev.message || 'Script error') + (ev.error && ev.error.stack ? ' | ' + String(ev.error.stack).slice(0, 220) : ''), loc || 'window.onerror');
+              }
+            } catch (e) {}
+          }, true);
+
+          window.addEventListener('unhandledrejection', function(ev) {
+            try {
+              var r = ev ? ev.reason : '';
+              sendLog('error', 'Unhandled promise rejection: ' + fmtArg(r), 'promise');
+            } catch (e) {}
+          });
+        })();
+        """;
+
+    private const string DomInspectScript = """
+        (function() {
+          var imgs = Array.prototype.slice.call(document.querySelectorAll('img'));
+          var broken = imgs.filter(function(i) { return i.complete && i.naturalWidth === 0; }).map(function(i) { return (i.src || '').slice(0, 120); }).slice(0, 5);
+          return {
+            viewport: window.innerWidth + 'x' + window.innerHeight,
+            readyState: document.readyState || '',
+            bodyTextLen: (document.body && document.body.innerText ? document.body.innerText.trim().length : 0),
+            canvasCount: document.querySelectorAll('canvas').length,
+            svgCount: document.querySelectorAll('svg').length,
+            imgCount: imgs.length,
+            brokenImages: broken
+          };
+        })()
         """;
 
     private const string VirtualMediaHost = "media.musetablet.local";
@@ -67,6 +136,11 @@ internal sealed class MuseWebAppOverlay : Panel
     private readonly string _userDataFolder;
     private readonly string _mediaFolder;
     private readonly string _museFsCacheFolder;
+    private readonly MuseUrlSafetyFilter _urlFilter;
+    private readonly object _logsLock = new();
+    private readonly Queue<MuseWebLogEntry> _webLogs = new();
+    private readonly HashSet<string> _blockedUrls = new(StringComparer.OrdinalIgnoreCase);
+    private const int MaxWebLogs = 80;
     private readonly SemaphoreSlim _assetFetchGate = new(4, 4);
     private readonly ConcurrentDictionary<string, Task<byte[]?>> _inFlightAssets = new(StringComparer.Ordinal);
     private readonly Panel _topBar;
@@ -80,12 +154,17 @@ internal sealed class MuseWebAppOverlay : Panel
     private CoreWebView2Environment? _env;
     private Task<CoreWebView2Environment>? _envInitTask;
     private CancellationTokenSource? _prefetchCts;
+    private TaskCompletionSource<bool>? _navCompletedTcs;
+    private string? _allowedExternalRootHost;
+    private string? _currentExternalUrl;
+    private string _currentMode = "closed";
     private bool _isOpen;
     private bool _isVideoPlaying;
     private bool _disposed;
 
     public bool IsOpen => _isOpen;
     public bool IsVideoPlaying => _isOpen && _isVideoPlaying;
+    public MuseUrlSafetyFilter UrlFilter => _urlFilter;
 
     public event Action? Closed;
     public event Action? TalkRequested;
@@ -95,11 +174,12 @@ internal sealed class MuseWebAppOverlay : Panel
     /// <summary>Téléchargeur asynchrone d'assets VM Muse (/fs/raw/...) via Noise_XX pour les mini-apps.</summary>
     public Func<string, CancellationToken, Task<byte[]?>>? MuseAssetFetcher { get; set; }
 
-    public MuseWebAppOverlay(string stateDirectory)
+    public MuseWebAppOverlay(string stateDirectory, MuseUrlSafetyFilter? urlFilter = null)
     {
         _userDataFolder = Path.Combine(stateDirectory, "webview2-cache");
         _mediaFolder = Path.Combine(stateDirectory, "media-tmp");
         _museFsCacheFolder = Path.Combine(stateDirectory, "musefs-cache");
+        _urlFilter = urlFilter ?? new MuseUrlSafetyFilter(stateDirectory);
         Dock = DockStyle.Fill;
         BackColor = Color.Black;
         Visible = false;
@@ -189,6 +269,11 @@ internal sealed class MuseWebAppOverlay : Panel
         if (_disposed) return;
         _isOpen = true;
         _isVideoPlaying = false;
+        _currentMode = "html";
+        _allowedExternalRootHost = null;
+        _currentExternalUrl = null;
+        ResetDiagnostics();
+        _navCompletedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _titleLabel.Text = string.IsNullOrWhiteSpace(title) ? "Mini-app Patate" : title.Trim();
         Visible = true;
         BringToFront();
@@ -212,9 +297,201 @@ internal sealed class MuseWebAppOverlay : Panel
         }
         catch (Exception ex)
         {
+            AddWebLog("error", $"WebApp init failed: {ex.Message}", "host");
+            _navCompletedTcs?.TrySetResult(false);
             LogMessage?.Invoke($"WebApp init failed: {ex.GetType().Name}: {ex.Message}");
             _loadingLabel.Visible = true;
             _loadingLabel.Text = $"Impossible d'ouvrir WebView2 : {ex.Message}\nAppuie sur « ← Retour Patate ».";
+        }
+    }
+
+    public async Task ShowUrlAsync(string url, string? title)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(url)) return;
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out Uri? uri)) return;
+
+        _isOpen = true;
+        _isVideoPlaying = false;
+        _currentMode = "url";
+        _allowedExternalRootHost = uri.IdnHost.Trim().TrimEnd('.').ToLowerInvariant();
+        _currentExternalUrl = uri.AbsoluteUri;
+        ResetDiagnostics();
+        _navCompletedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _titleLabel.Text = string.IsNullOrWhiteSpace(title) ? _allowedExternalRootHost : title.Trim();
+        _loadingLabel.Text = $"Chargement de {_titleLabel.Text}…";
+        _loadingLabel.Visible = true;
+        Visible = true;
+        BringToFront();
+
+        try
+        {
+            CancelPrefetch();
+            WebView2 wv = await EnsureWebViewAsync().ConfigureAwait(true);
+            if (!_isOpen || _disposed || wv.CoreWebView2 is null) return;
+
+            _loadingLabel.Visible = false;
+            wv.Visible = true;
+            wv.CoreWebView2.Navigate(uri.AbsoluteUri);
+            LogMessage?.Invoke($"WebUrl opened: title='{_titleLabel.Text}' url={uri.AbsoluteUri}");
+        }
+        catch (Exception ex)
+        {
+            AddWebLog("error", $"WebUrl init failed: {ex.Message}", "host");
+            _navCompletedTcs?.TrySetResult(false);
+            LogMessage?.Invoke($"WebUrl init failed: {ex.GetType().Name}: {ex.Message}");
+            _loadingLabel.Visible = true;
+            _loadingLabel.Text = $"Impossible d'ouvrir la page : {ex.Message}\nAppuie sur « ← Retour Patate ».";
+        }
+    }
+
+    public async Task<MuseWebDiagnostics> WaitForInitialDiagnosticsAsync(int settleMs = 1200, CancellationToken ct = default)
+    {
+        TaskCompletionSource<bool>? navTcs = _navCompletedTcs;
+        if (navTcs is not null)
+        {
+            try
+            {
+                await navTcs.Task.WaitAsync(TimeSpan.FromMilliseconds(2200), ct).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        if (settleMs > 0)
+        {
+            try { await Task.Delay(settleMs, ct).ConfigureAwait(false); } catch { }
+        }
+        return await GetDiagnosticsAsync(clearLogs: false, ct).ConfigureAwait(false);
+    }
+
+    public async Task<MuseWebDiagnostics> GetDiagnosticsAsync(bool clearLogs = false, CancellationToken ct = default)
+    {
+        Dictionary<string, object?>? domSummary = null;
+        if (_isOpen && !_disposed)
+        {
+            domSummary = await InspectDomOnUiThreadAsync(ct).ConfigureAwait(false);
+        }
+
+        List<MuseWebLogEntry> logsCopy;
+        List<string> blockedCopy;
+        int errorCount;
+        lock (_logsLock)
+        {
+            logsCopy = _webLogs.ToList();
+            errorCount = logsCopy.Count(e => string.Equals(e.Level, "error", StringComparison.OrdinalIgnoreCase));
+            blockedCopy = _blockedUrls.Take(20).ToList();
+            if (clearLogs)
+            {
+                _webLogs.Clear();
+            }
+        }
+
+        return new MuseWebDiagnostics(
+            Open: _isOpen,
+            Mode: _currentMode,
+            Title: _titleLabel.Text ?? "",
+            Url: _currentExternalUrl,
+            ErrorCount: errorCount,
+            Logs: logsCopy,
+            BlockedUrls: blockedCopy,
+            DomSummary: domSummary);
+    }
+
+    private async Task<Dictionary<string, object?>?> InspectDomOnUiThreadAsync(CancellationToken ct)
+    {
+        if (_disposed || !IsHandleCreated) return null;
+        var tcs = new TaskCompletionSource<Dictionary<string, object?>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            BeginInvoke(new Action(async () =>
+            {
+                try
+                {
+                    if (_disposed || !_isOpen || _webView?.CoreWebView2 is null)
+                    {
+                        tcs.TrySetResult(null);
+                        return;
+                    }
+                    string raw = await _webView.CoreWebView2.ExecuteScriptAsync(DomInspectScript).ConfigureAwait(true);
+                    if (string.IsNullOrWhiteSpace(raw) || raw == "null")
+                    {
+                        tcs.TrySetResult(null);
+                        return;
+                    }
+                    using JsonDocument doc = JsonDocument.Parse(raw);
+                    if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                    {
+                        tcs.TrySetResult(null);
+                        return;
+                    }
+                    var dict = new Dictionary<string, object?>();
+                    foreach (JsonProperty prop in doc.RootElement.EnumerateObject())
+                    {
+                        dict[prop.Name] = prop.Value.ValueKind switch
+                        {
+                            JsonValueKind.String => prop.Value.GetString(),
+                            JsonValueKind.Number => prop.Value.TryGetInt64(out long l) ? l : prop.Value.GetDouble(),
+                            JsonValueKind.True => true,
+                            JsonValueKind.False => false,
+                            JsonValueKind.Array => prop.Value.EnumerateArray().Select(x => x.ToString()).ToList(),
+                            _ => prop.Value.ToString(),
+                        };
+                    }
+                    tcs.TrySetResult(dict);
+                }
+                catch
+                {
+                    tcs.TrySetResult(null);
+                }
+            }));
+            return await tcs.Task.WaitAsync(TimeSpan.FromMilliseconds(1500), ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void ResetDiagnostics()
+    {
+        lock (_logsLock)
+        {
+            _webLogs.Clear();
+            _blockedUrls.Clear();
+        }
+    }
+
+    private void AddWebLog(string level, string message, string? source = null)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return;
+        string cleanLevel = string.IsNullOrWhiteSpace(level) ? "log" : level.Trim().ToLowerInvariant();
+        string cleanMsg = message.Trim();
+        if (cleanMsg.Length > 400) cleanMsg = cleanMsg[..400];
+        var entry = new MuseWebLogEntry(DateTime.Now.ToString("HH:mm:ss.fff"), cleanLevel, cleanMsg, source);
+        lock (_logsLock)
+        {
+            while (_webLogs.Count >= MaxWebLogs) _webLogs.Dequeue();
+            _webLogs.Enqueue(entry);
+        }
+        if (cleanLevel == "error")
+        {
+            LogMessage?.Invoke($"WebApp JS error ({source ?? "?"}): {cleanMsg}");
+        }
+    }
+
+    private void RecordBlockedUrl(string uri)
+    {
+        try
+        {
+            string label = Uri.TryCreate(uri, UriKind.Absolute, out Uri? u) ? u.IdnHost : uri;
+            if (label.Length > 120) label = label[..120];
+            lock (_logsLock)
+            {
+                if (_blockedUrls.Count < 40) _blockedUrls.Add(label);
+            }
+        }
+        catch
+        {
         }
     }
 
@@ -326,6 +603,10 @@ internal sealed class MuseWebAppOverlay : Panel
         if (!_isOpen && _webView is null) return;
         _isOpen = false;
         _isVideoPlaying = false;
+        _currentMode = "closed";
+        _allowedExternalRootHost = null;
+        _currentExternalUrl = null;
+        _navCompletedTcs?.TrySetResult(false);
         CancelPrefetch();
         Visible = false;
         DestroyWebView();
@@ -430,18 +711,53 @@ internal sealed class MuseWebAppOverlay : Panel
             _mediaFolder,
             CoreWebView2HostResourceAccessKind.Allow);
 
-        // Sandbox enfant : bloque toute navigation externe, popup et requête réseau http(s)
-        // (seul le dossier média local virtuel media.musetablet.local + Google Fonts sont autorisés)
+        // Protection enfant encadrée (Option 1) :
+        // - Zéro popup / nouvel onglet / téléchargement de fichier
+        // - En mode `ui.open_url`, la navigation top-level reste verrouillée au domaine du site ouvert
+        // - Les sous-ressources externes sûres (CDN, images, sons, APIs) sont autorisées ; seuls les pubs/trackers et sites bloqués sont filtrés.
         core.NewWindowRequested += (_, e) => e.Handled = true;
+        core.DownloadStarting += (_, e) =>
+        {
+            e.Cancel = true;
+            AddWebLog("warn", $"Download blocked: {e.DownloadOperation?.Uri ?? "(unknown)"}", "sandbox");
+        };
         core.NavigationStarting += (_, e) =>
         {
             string uri = e.Uri ?? "";
-            if (!uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase)
-                && !uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
-                && !uri.StartsWith(VirtualMediaOrigin, StringComparison.OrdinalIgnoreCase))
+            if (uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase)
+                || uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+                || uri.StartsWith("blob:", StringComparison.OrdinalIgnoreCase)
+                || uri.StartsWith(VirtualMediaOrigin, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(_allowedExternalRootHost))
+            {
+                if (!_urlFilter.IsAllowedInSiteNavigation(uri, _allowedExternalRootHost))
+                {
+                    e.Cancel = true;
+                    RecordBlockedUrl(uri);
+                    AddWebLog("warn", $"Navigation blocked outside {_allowedExternalRootHost}: {uri}", "nav");
+                }
+                return;
+            }
+
+            // En mode mini-app HTML : bloque les URLs non-HTTPS ou filtrées child-safe/pub
+            if (!uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || _urlFilter.IsSubresourceBlocked(uri))
             {
                 e.Cancel = true;
+                RecordBlockedUrl(uri);
+                AddWebLog("warn", $"Navigation blocked: {uri}", "nav");
             }
+        };
+        core.NavigationCompleted += (_, e) =>
+        {
+            if (!e.IsSuccess)
+            {
+                AddWebLog("error", $"Navigation failed: {e.WebErrorStatus}", "navigation");
+            }
+            _navCompletedTcs?.TrySetResult(e.IsSuccess);
         };
         core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
         core.WebResourceRequested += async (_, e) =>
@@ -468,6 +784,7 @@ internal sealed class MuseWebAppOverlay : Panel
                         else
                         {
                             LogMessage?.Invoke($"MuseFs asset not found: {fsRawPath}");
+                            AddWebLog("error", $"MuseFs asset not found (404): {fsRawPath}", "musefs");
                             e.Response = _env.CreateWebResourceResponse(null, 404, "Not Found", "Access-Control-Allow-Origin: *");
                         }
                     }
@@ -475,6 +792,7 @@ internal sealed class MuseWebAppOverlay : Panel
                 catch (Exception ex)
                 {
                     LogMessage?.Invoke($"MuseFs proxy error ({fsRawPath}): {ex.Message}");
+                    AddWebLog("error", $"MuseFs proxy error ({fsRawPath}): {ex.Message}", "musefs");
                     if (!_disposed && _env is not null)
                     {
                         e.Response = _env.CreateWebResourceResponse(null, 502, "Proxy Error", "");
@@ -487,13 +805,13 @@ internal sealed class MuseWebAppOverlay : Panel
                 return;
             }
 
-            if ((uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-                || uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-                && !uri.StartsWith(VirtualMediaOrigin, StringComparison.OrdinalIgnoreCase)
-                && !uri.StartsWith("https://fonts.googleapis.com/", StringComparison.OrdinalIgnoreCase)
-                && !uri.StartsWith("https://fonts.gstatic.com/", StringComparison.OrdinalIgnoreCase))
+            if (_urlFilter.IsSubresourceBlocked(uri))
             {
-                e.Response = _env.CreateWebResourceResponse(null, 403, "Blocked", "");
+                RecordBlockedUrl(uri);
+                if (_env is not null)
+                {
+                    e.Response = _env.CreateWebResourceResponse(null, 403, "Blocked", "");
+                }
             }
         };
 
@@ -525,6 +843,18 @@ internal sealed class MuseWebAppOverlay : Panel
                 string trimmed = msg.Trim();
                 if (trimmed.Length > 400) trimmed = trimmed[..400];
                 WebMessageToPatate?.Invoke(trimmed);
+            }
+            else if (type == "log"
+                && root.TryGetProperty("message", out JsonElement msgEl)
+                && msgEl.ValueKind == JsonValueKind.String)
+            {
+                string level = root.TryGetProperty("level", out JsonElement lvlEl) && lvlEl.ValueKind == JsonValueKind.String
+                    ? (lvlEl.GetString() ?? "log")
+                    : "log";
+                string? src = root.TryGetProperty("source", out JsonElement srcEl) && srcEl.ValueKind == JsonValueKind.String
+                    ? srcEl.GetString()
+                    : null;
+                AddWebLog(level, msgEl.GetString() ?? "", src);
             }
         }
         catch

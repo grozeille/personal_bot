@@ -91,11 +91,11 @@ internal sealed class MuseCredentialStore
         2. Tour : `uno.play_turn(top?, color?, stack?, players?)` (`top` ex. `0 bleu`, `+1 rouge`, `joker bleu` ; omets si tu commences ou si le joueur pioche/passe).
         3. Corriger : `uno.undo_turn(players?, retry=true/false, top?, color?)`. Fin : `uno.end_game`.
 
-        ## Écran Web, lettres, images & vidéos (`ui.*`)
-        - **Mini-app** : HTML/CSS/JS **100 % hors-ligne** (zéro CDN, gros boutons) via `ui.show_html(html, title, save_as?)` (`window.patate.send(texte)`, `ui.list_apps`, `ui.open_app`, `ui.close`).
-        - **Lettre / Briefing** : la tablette ne peut pas ouvrir `agent.meta.ai/space/letter-...` ; rends le contenu en HTML autonome lisible (fond sombre, défilement tactile) et appelle AUSSITÔT `ui.show_html(html, title)`.
-        - **Image / Vidéo** : `ui.show_image(url?, image_base64?, caption?, duration_seconds?)` et `ui.show_video(url?, title?, auto_close?)` (plein écran fond noir).
-        - **Réglages & Routines** : `ui.show_settings` (son + MAJ) ; `routine.set(id, time, days, prompt)` / `routine.list` / `routine.delete(id)` (routines proactives, ex. briefing 8h30).
+        ## Écran Web, sites, images & vidéos (`ui.*`)
+        - **Mini-app HTML** : `ui.show_html(html, title, save_as?)` (`window.patate.send`, `ui.list_apps`, `ui.open_app`, `ui.close`). Vérifie toujours `error_count` / `dom_summary` retournés et appelle `ui.get_logs` si un jeu plante ou affiche un écran vide, puis corrige et relance.
+        - **Site web (child-safe)** : `ui.open_url(url, title?)` pour ouvrir un vrai site HTTPS sûr adapté à 7 ans (filtré Cloudflare Family + anti-pub).
+        - **Lettre / Briefing** : rends le contenu en HTML autonome lisible et appelle AUSSITÔT `ui.show_html(html, title)`.
+        - **Image / Vidéo / Réglages** : `ui.show_image`, `ui.show_video`, `ui.show_settings`, `routine.set`/`list`/`delete`.
         """;
 
     public string StateDirectory { get; }

@@ -17,6 +17,7 @@ internal sealed class MuseWakeWordListener : IDisposable
     private const int ModeRecording = 1;
     private const int ModeMuted = 2;
     internal const float MaxAdaptiveWakeGain = 2.4f;
+    internal const float HighConfidenceInstantThreshold = 0.85f;
     private const int AdaptiveTargetPeak = 6000;
     private const int AdaptiveMinSpeechPeak = 150;
     private const int DebugRingChunkCapacity = 32; // 32 * 80 ms = 2,56 s d'audio pré-déclenchement en RAM
@@ -357,7 +358,10 @@ internal sealed class MuseWakeWordListener : IDisposable
                         LogMessage?.Invoke($"WakeWord health (5s): frames={_healthFrames} maxAbs={_healthMaxAbs} rms={rms:F2} avgInferMs={avgMs:F1}");
                     }
                 }
-                if (!detected)
+                // Déclenche dès 1 frame si score >= 0,85 (pic net comme 0,971 sur voix d'enfant),
+                // tout en gardant patience=2 pour les scores moyens (0,52..0,85).
+                bool triggered = detected || score >= HighConfidenceInstantThreshold;
+                if (!triggered)
                 {
                     if (score >= 0.25f && (DateTime.UtcNow - _lastNearMissLogUtc).TotalSeconds >= 2.0)
                     {

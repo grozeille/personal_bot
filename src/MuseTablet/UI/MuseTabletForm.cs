@@ -87,6 +87,10 @@ internal sealed class MuseTabletForm : Form
     private int _updateApplyInProgress;
     private PowerLineStatus? _lastPowerLine;
     private bool _lowBatteryNotified;
+    private readonly object _deferredRepliesLock = new();
+    private readonly List<(MuseAssistantReply Reply, DateTime QueuedUtc)> _deferredRepliesWhileRecording = new();
+    private readonly HashSet<string> _voiceRepeatedMessageIds = new(StringComparer.Ordinal);
+    private DateTime _voiceRepeatGuardUntilUtc = DateTime.MinValue;
 
     public MuseTabletForm(
         MuseCredentialStore store,
@@ -458,6 +462,18 @@ internal sealed class MuseTabletForm : Form
             _ = _webAppOverlay.ShowHtmlAsync(req.Html, req.Title);
         });
 
+        link.DeviceTools.WebUrlRequested += req => Ui(() =>
+        {
+            _renderer.WakeUp(_clock.Elapsed);
+            _ = _webAppOverlay.ShowUrlAsync(req.Url, req.Title);
+        });
+
+        link.DeviceTools.WebInitialDiagnosticsWaiter = async (settleMs, ct) =>
+            await _webAppOverlay.WaitForInitialDiagnosticsAsync(settleMs, ct).ConfigureAwait(false);
+
+        link.DeviceTools.WebDiagnosticsProvider = async (clear, ct) =>
+            await _webAppOverlay.GetDiagnosticsAsync(clear, ct).ConfigureAwait(false);
+
         link.DeviceTools.WebAppCloseRequested += () => Ui(() =>
         {
             _webAppOverlay.CloseApp();
@@ -616,7 +632,20 @@ internal sealed class MuseTabletForm : Form
                         await Task.Delay(25, ct).ConfigureAwait(false);
                     }
                 }
-                if (_recording) continue;
+                if (_recording)
+                {
+                    // Ne jamais jeter une réponse différée arrivée pendant un enregistrement / verify_wake :
+                    // on la rejouera automatiquement dès la fin de l'enregistrement.
+                    lock (_deferredRepliesLock)
+                    {
+                        if (_deferredRepliesWhileRecording.Count < 4)
+                        {
+                            _deferredRepliesWhileRecording.Add((reply, DateTime.UtcNow));
+                        }
+                    }
+                    AppendLog($"Deferred assistant reply while recording (msgId={reply.MessageId})");
+                    continue;
+                }
 
                 // Arrêt silencieux demandé par Muse (conversation.stop(silent=true)) -> zéro TTS ni bye-bye
                 if (_silentStopRequested)
@@ -745,8 +774,9 @@ internal sealed class MuseTabletForm : Form
                 {
                     mp3 = await link.FetchTtsMp3Async(reply.MessageId, ct).ConfigureAwait(false);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    AppendLog($"FetchTtsMp3Async error (msgId={reply.MessageId}): {ex.Message}");
                 }
 
                 if (mp3 is not { Length: > 0 } || _faceDown || _recording)
@@ -756,6 +786,24 @@ internal sealed class MuseTabletForm : Form
                         _stopConversationRequested = false;
                         _agentBusy = false;
                     }
+                    else if (mp3 is not { Length: > 0 } && !_faceDown && !_recording
+                        && CanRequestVoiceRepeat(reply.MessageId, reply.Text))
+                    {
+                        // 2e message asynchrone arrivé sans MP3 TTS : on demande 1 seule fois à Muse
+                        // de le prononcer à voix haute avec sa vraie voix (`output_modality="voice"`).
+                        _voiceRepeatedMessageIds.Add(reply.MessageId);
+                        _voiceRepeatGuardUntilUtc = DateTime.UtcNow.AddSeconds(14);
+                        AppendLog($"No TTS MP3 for reply (msgId={reply.MessageId}) -> requesting single Muse voice repeat");
+                        try
+                        {
+                            await link.RequestVoiceRepeatAsync(reply.Text, ct).ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            AppendLog($"RequestVoiceRepeatAsync error: {ex.Message}");
+                        }
+                    }
+
                     // Message texte proactif sans TTS (ou mode silencieux) : le sous-titre reste affiché.
                     if (!_recording && !_speaking)
                     {
@@ -2373,7 +2421,39 @@ internal sealed class MuseTabletForm : Form
             _isFollowUpListening = false;
             _heardSpeechInRecording = false;
             _recording = false;
+            FlushDeferredRepliesToTtsQueue();
             ResumeWakeWordIfIdle();
+        }
+    }
+
+    private bool CanRequestVoiceRepeat(string messageId, string text)
+    {
+        if (string.IsNullOrWhiteSpace(messageId) || string.IsNullOrWhiteSpace(text)) return false;
+        if (DateTime.UtcNow < _voiceRepeatGuardUntilUtc) return false;
+        if (_voiceRepeatedMessageIds.Contains(messageId)) return false;
+        if (text.Trim().Length < 3) return false;
+        return true;
+    }
+
+    private void FlushDeferredRepliesToTtsQueue()
+    {
+        List<MuseAssistantReply>? pending = null;
+        DateTime cutoff = DateTime.UtcNow.AddSeconds(-60);
+        lock (_deferredRepliesLock)
+        {
+            if (_deferredRepliesWhileRecording.Count > 0)
+            {
+                pending = _deferredRepliesWhileRecording
+                    .Where(x => x.QueuedUtc >= cutoff)
+                    .Select(x => x.Reply)
+                    .ToList();
+                _deferredRepliesWhileRecording.Clear();
+            }
+        }
+        if (pending is null) return;
+        foreach (MuseAssistantReply r in pending)
+        {
+            _ttsQueue.Writer.TryWrite(r);
         }
     }
 

@@ -40,9 +40,15 @@ internal sealed class MuseDeviceTools
     private readonly Func<string, CancellationToken, Task<MuseCameraCaptureResult>> _cameraCapturer;
     private readonly MuseHeadController _head;
     private readonly MuseRoutineStore _routines;
+    private readonly MuseUrlSafetyFilter _urlFilter;
     private readonly object _unoLock = new();
 
     public MuseRoutineStore Routines => _routines;
+    public MuseUrlSafetyFilter UrlFilter => _urlFilter;
+
+    /// <summary>Fournisseurs optionnels branchés par MuseTabletForm sur MuseWebAppOverlay pour diagnostiquer les mini-apps.</summary>
+    public Func<int, CancellationToken, Task<MuseWebDiagnostics?>>? WebInitialDiagnosticsWaiter { get; set; }
+    public Func<bool, CancellationToken, Task<MuseWebDiagnostics?>>? WebDiagnosticsProvider { get; set; }
 
     private static readonly Lazy<IReadOnlyList<byte[]>> EmbeddedProutSamples = new(LoadEmbeddedProutSamples);
     private int _lastProutIndex = -1;
@@ -50,6 +56,7 @@ internal sealed class MuseDeviceTools
     public event Action<UnoTableState?>? UnoTableChanged;
     public event Action<string>? EmotionSuggested;
     public event Action<MuseWebAppRequest>? WebAppRequested;
+    public event Action<MuseWebUrlRequest>? WebUrlRequested;
     public event Action? WebAppCloseRequested;
     public event Action<MuseImageDisplayRequest>? ImageRequested;
     public event Action<MuseVideoDisplayRequest>? VideoRequested;
@@ -67,7 +74,8 @@ internal sealed class MuseDeviceTools
         Func<string, CancellationToken, Task<byte[]?>>? imageFetcher = null,
         Func<string, CancellationToken, Task<MuseCameraCaptureResult>>? cameraCapturer = null,
         MuseHeadController? headController = null,
-        MuseRoutineStore? routineStore = null)
+        MuseRoutineStore? routineStore = null,
+        MuseUrlSafetyFilter? urlSafetyFilter = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -79,7 +87,9 @@ internal sealed class MuseDeviceTools
         _imageFetcher = imageFetcher ?? DefaultFetchImageAsync;
         _cameraCapturer = cameraCapturer ?? DefaultCaptureCameraAsync;
         _head = headController ?? new MuseHeadController();
-        _routines = routineStore ?? new MuseRoutineStore(Path.GetDirectoryName(_appsDir) ?? MuseCredentialStore.DefaultStateDirectory);
+        string stateDir = Path.GetDirectoryName(_appsDir) ?? MuseCredentialStore.DefaultStateDirectory;
+        _routines = routineStore ?? new MuseRoutineStore(stateDir);
+        _urlFilter = urlSafetyFilter ?? new MuseUrlSafetyFilter(stateDir);
     }
 
     public bool IsUnoTableVisible
@@ -175,7 +185,13 @@ internal sealed class MuseDeviceTools
                 });
 
             case "ui.show_html":
-                return HandleUiShowHtml(paramsEl);
+                return await HandleUiShowHtmlAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "ui.open_url":
+                return await HandleUiOpenUrlAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "ui.get_logs":
+                return await HandleUiGetLogsAsync(paramsEl, ct).ConfigureAwait(false);
 
             case "ui.save_app":
                 return HandleUiSaveApp(paramsEl);
@@ -606,7 +622,7 @@ internal sealed class MuseDeviceTools
         return null;
     }
 
-    private Dictionary<string, object?> HandleUiShowHtml(JsonElement paramsEl)
+    private async Task<Dictionary<string, object?>> HandleUiShowHtmlAsync(JsonElement paramsEl, CancellationToken ct)
     {
         string? html = ReadString(paramsEl, "html");
         if (string.IsNullOrWhiteSpace(html))
@@ -627,12 +643,125 @@ internal sealed class MuseDeviceTools
         }
 
         WebAppRequested?.Invoke(new MuseWebAppRequest(title, html));
-        return Ok(new Dictionary<string, object?>
+        var payload = new Dictionary<string, object?>
         {
             ["message"] = $"Mini-app « {title} » affichée en plein écran sur la tablette.",
             ["title"] = title,
             ["saved_as"] = savedSlug,
-        });
+        };
+        await AppendInitialWebDiagnosticsAsync(payload, settleMs: 1200, ct).ConfigureAwait(false);
+        return Ok(payload);
+    }
+
+    private async Task<Dictionary<string, object?>> HandleUiOpenUrlAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? rawUrl = ReadString(paramsEl, "url");
+        if (string.IsNullOrWhiteSpace(rawUrl))
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "missing required parameter: url" };
+        }
+
+        UrlSafetyVerdict verdict = await _urlFilter.ValidateNavigationUrlAsync(rawUrl, ct).ConfigureAwait(false);
+        if (!verdict.Allowed || string.IsNullOrWhiteSpace(verdict.NormalizedUrl))
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = $"URL refusée par le filtre child-safe : {verdict.Reason}",
+                ["blocked"] = true,
+            };
+        }
+
+        string title = ReadString(paramsEl, "title") ?? verdict.Host ?? "Site Web";
+        WebUrlRequested?.Invoke(new MuseWebUrlRequest(verdict.NormalizedUrl, title));
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["message"] = $"Site « {title} » ouvert en plein écran sur la tablette (navigation encadrée sur {verdict.Host}).",
+            ["title"] = title,
+            ["url"] = verdict.NormalizedUrl,
+            ["host"] = verdict.Host,
+        };
+        await AppendInitialWebDiagnosticsAsync(payload, settleMs: 1400, ct).ConfigureAwait(false);
+        return Ok(payload);
+    }
+
+    private async Task<Dictionary<string, object?>> HandleUiGetLogsAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        bool clear = ReadBool(paramsEl, "clear") ?? false;
+        MuseWebDiagnostics? diag = WebDiagnosticsProvider is not null
+            ? await WebDiagnosticsProvider(clear, ct).ConfigureAwait(false)
+            : null;
+        if (diag is null)
+        {
+            return Ok(new Dictionary<string, object?>
+            {
+                ["open"] = false,
+                ["error_count"] = 0,
+                ["logs"] = Array.Empty<object>(),
+                ["blocked_urls"] = Array.Empty<string>(),
+            });
+        }
+
+        return Ok(FormatWebDiagnostics(diag, includeAllLogs: true));
+    }
+
+    private async Task AppendInitialWebDiagnosticsAsync(Dictionary<string, object?> payload, int settleMs, CancellationToken ct)
+    {
+        if (WebInitialDiagnosticsWaiter is null) return;
+        try
+        {
+            MuseWebDiagnostics? diag = await WebInitialDiagnosticsWaiter(settleMs, ct).ConfigureAwait(false);
+            if (diag is null) return;
+            payload["error_count"] = diag.ErrorCount;
+            if (diag.DomSummary is not null) payload["dom_summary"] = diag.DomSummary;
+            if (diag.BlockedUrls.Count > 0) payload["blocked_urls"] = diag.BlockedUrls;
+            var errors = diag.Logs
+                .Where(l => string.Equals(l.Level, "error", StringComparison.OrdinalIgnoreCase))
+                .TakeLast(15)
+                .Select(l => new Dictionary<string, object?>
+                {
+                    ["time"] = l.Time,
+                    ["level"] = l.Level,
+                    ["source"] = l.Source,
+                    ["message"] = l.Message,
+                })
+                .ToList();
+            if (errors.Count > 0)
+            {
+                payload["errors"] = errors;
+                payload["hint"] = "Des erreurs JS/ressources ont été détectées au démarrage. Corrige-les et relance ui.show_html si nécessaire.";
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static Dictionary<string, object?> FormatWebDiagnostics(MuseWebDiagnostics diag, bool includeAllLogs)
+    {
+        var logs = (includeAllLogs ? diag.Logs : diag.Logs.Where(l => l.Level == "error"))
+            .TakeLast(40)
+            .Select(l => new Dictionary<string, object?>
+            {
+                ["time"] = l.Time,
+                ["level"] = l.Level,
+                ["source"] = l.Source,
+                ["message"] = l.Message,
+            })
+            .ToList();
+
+        return new Dictionary<string, object?>
+        {
+            ["open"] = diag.Open,
+            ["mode"] = diag.Mode,
+            ["title"] = diag.Title,
+            ["url"] = diag.Url,
+            ["error_count"] = diag.ErrorCount,
+            ["logs"] = logs,
+            ["blocked_urls"] = diag.BlockedUrls,
+            ["dom_summary"] = diag.DomSummary,
+        };
     }
 
     private Dictionary<string, object?> HandleUiSaveApp(JsonElement paramsEl)
@@ -693,11 +822,13 @@ internal sealed class MuseDeviceTools
 
         string title = ReadString(paramsEl, "title") ?? slug.Replace('-', ' ');
         WebAppRequested?.Invoke(new MuseWebAppRequest(title, html));
-        return Ok(new Dictionary<string, object?>
+        var payload = new Dictionary<string, object?>
         {
             ["message"] = $"Mini-app « {title} » ouverte sur la tablette.",
             ["name"] = slug,
-        });
+        };
+        await AppendInitialWebDiagnosticsAsync(payload, settleMs: 1200, ct).ConfigureAwait(false);
+        return Ok(payload);
     }
 
     private Dictionary<string, object?> HandleUiListApps()

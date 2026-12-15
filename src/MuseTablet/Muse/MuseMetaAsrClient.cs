@@ -18,6 +18,29 @@ internal static class MuseWakePhraseMatcher
         @"^\s*(?:(?:hey|he|eh|et|a|ah|oh|ok|okay|salut|coucou|dis|dites|est|elle|il|alors|bon|ben)\s*[,!\.\-:\s]*)*\b(?:patat\w*|potat\w*|batat\w*|padat\w*)\b[\s,!\.\-:\?]*",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly HashSet<string> PotentialWakeIntroTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "hey", "he", "eh", "et", "a", "ah", "ay", "oh", "ok", "okay", "salut", "coucou", "dis", "pa", "pat", "pata",
+    };
+
+    /// <summary>
+    /// Retourne true si un transcript partiel ne contient encore que le début du wake word
+    /// (ex. « hey », « eh », « et », « hey pa ») afin d'éviter un rejet prématuré avant l'arrivée de « Patate ».
+    /// </summary>
+    public static bool IsPotentialWakePrefix(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return true;
+        string norm = NormalizeAsciiLower(text).Trim();
+        if (norm.Length == 0) return true;
+        string[] tokens = norm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0 || tokens.Length > 2) return false;
+        foreach (string tok in tokens)
+        {
+            if (!PotentialWakeIntroTokens.Contains(tok)) return false;
+        }
+        return true;
+    }
+
     public static bool MatchesPatate(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
@@ -355,8 +378,12 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
 
             if (string.Equals(type, "audioProgress", StringComparison.OrdinalIgnoreCase))
             {
-                // Si tout le pré-buffer + marge + 450 ms a été traité sans aucune parole contenant "patate" -> rejet silencieux !
-                if (_verifyWake && !_wakeEvaluated && _lastAudioProcessedMs >= _wakeCheckAudioMs + 450)
+                // Laisse le temps au décodeur Meta de traiter le pré-buffer envoyé en rafale (+900 ms)
+                // et encore davantage (+1500 ms) si un début de wake word (« hey ») est déjà apparu.
+                long marginMs = !string.IsNullOrWhiteSpace(_latestTranscript) && MuseWakePhraseMatcher.IsPotentialWakePrefix(_latestTranscript)
+                    ? 1500
+                    : 900;
+                if (_verifyWake && !_wakeEvaluated && _lastAudioProcessedMs >= _wakeCheckAudioMs + marginMs)
                 {
                     EvaluateWakePrefix(_latestTranscript);
                 }
@@ -374,7 +401,8 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
                         {
                             ConfirmWake(transcript);
                         }
-                        else if (_lastAudioProcessedMs >= _wakeCheckAudioMs)
+                        else if (_lastAudioProcessedMs >= _wakeCheckAudioMs + 700
+                            && !MuseWakePhraseMatcher.IsPotentialWakePrefix(transcript))
                         {
                             EvaluateWakePrefix(transcript);
                         }
