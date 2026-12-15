@@ -83,6 +83,12 @@ internal sealed class MuseTabletForm : Form
     private DateTime _lastUpdateCheckUtc = DateTime.MinValue;
     private DateTime _lastRoutineCheckUtc = DateTime.MinValue;
     private int _routineInProgress;
+    private DateTime _lastTvWatchPollUtc = DateTime.MinValue;
+    private int _tvWatchPollInProgress;
+    private int _silentAnimeCheckInProgress;
+    private string? _youtubeCandidateVideoKey;
+    private DateTime _youtubeCandidateFirstSeenUtc;
+    private bool _endOfConvSuggestionSentThisSession;
     private int _updateCheckInProgress;
     private int _updateApplyInProgress;
     private PowerLineStatus? _lastPowerLine;
@@ -177,6 +183,7 @@ internal sealed class MuseTabletForm : Form
                 });
             }
         };
+        _webAppOverlay.WebActionRequested += HandleWebOverlayAction;
         Controls.Add(_webAppOverlay);
 
         // Framerate adaptatif pour ménager l'Atom Z3745D et laisser toute la marge au wake word ONNX :
@@ -233,6 +240,13 @@ internal sealed class MuseTabletForm : Form
                 {
                     _lastRoutineCheckUtc = DateTime.UtcNow;
                     TryTriggerDueRoutine();
+                }
+
+                // Veille silencieuse VF quotidienne (0 bruit) + détection YouTube Google TV (toutes les 45 s)
+                if ((DateTime.UtcNow - _lastTvWatchPollUtc).TotalSeconds >= 45.0)
+                {
+                    _lastTvWatchPollUtc = DateTime.UtcNow;
+                    TryPollGoogleTvAndSilentAnimeCheck();
                 }
             }
 
@@ -2029,6 +2043,10 @@ internal sealed class MuseTabletForm : Form
         float wakeScore = 1.0f)
     {
         if (_recording) return;
+        if (!isFollowUp)
+        {
+            _endOfConvSuggestionSentThisSession = false;
+        }
         if (MuseAudioRecovery.IsRecoveryInProgress)
         {
             Ui(() => _renderer.StatusText = "Réinitialisation du micro en cours…");
@@ -2385,6 +2403,10 @@ internal sealed class MuseTabletForm : Form
                         ? "En ligne — dis « Hey Patate » ou appuie"
                         : "Aucun son capté — réessaie";
                 });
+                if (isFollowUp)
+                {
+                    TryOfferEndOfConversationTvSuggestion();
+                }
                 return;
             }
 
@@ -2655,6 +2677,224 @@ internal sealed class MuseTabletForm : Form
             }
             catch
             {
+            }
+        });
+    }
+
+    private void HandleWebOverlayAction(string actionName, string dataJson)
+    {
+        MuseLiveLink? link = _liveLink;
+        if (link is null) return;
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(dataJson) ? "{}" : dataJson);
+            JsonElement root = doc.RootElement;
+            string? ReadStr(string key) =>
+                root.TryGetProperty(key, out JsonElement el) && el.ValueKind == JsonValueKind.String
+                    ? el.GetString()
+                    : null;
+
+            if (string.Equals(actionName, "tv_launch", StringComparison.OrdinalIgnoreCase))
+            {
+                string? device = ReadStr("device") ?? "Télé du bas";
+                string? platform = ReadStr("platform");
+                string? url = ReadStr("url");
+                string? title = ReadStr("title");
+                if (string.IsNullOrWhiteSpace(url)) return;
+
+                AppendLog($"WebAction tv_launch: device={device} platform={platform} title={title} url={url}");
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        MuseTvLaunchResult res = await link.DeviceTools
+                            .LaunchTvShowAsync(device, url, platform, title, _appCts.Token)
+                            .ConfigureAwait(false);
+                        AppendLog($"WebAction tv_launch result: ok={res.Ok} msg={res.Message}");
+                        if (res.Ok && !string.IsNullOrWhiteSpace(title))
+                        {
+                            link.DeviceTools.AnimeWatch.MarkPresented(new[] { title }, DateTime.UtcNow);
+                        }
+                        Ui(() => _renderer.StatusText = res.Message);
+                    }
+                    catch (Exception ex)
+                    {
+                        AppendLog($"WebAction tv_launch error: {ex.Message}");
+                    }
+                });
+            }
+            else if (string.Equals(actionName, "tv_dislike", StringComparison.OrdinalIgnoreCase))
+            {
+                string? title = ReadStr("title");
+                if (string.IsNullOrWhiteSpace(title)) return;
+                string msg = link.DeviceTools.AnimeWatch.RecordPreference(title, liked: false);
+                AppendLog($"WebAction tv_dislike: {msg}");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"WebAction ({actionName}) parse error: {ex.Message}");
+        }
+    }
+
+    internal static bool IsEndOfConversationTvWindowAllowed(DateTime localNow)
+    {
+        int minutes = localNow.Hour * 60 + localNow.Minute;
+        bool isWeekend = localNow.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday;
+        // Semaine : 16h00 - 20h00 (jamais avant l'école) ; Week-end : 08h30 - 20h00
+        return isWeekend
+            ? minutes is >= (8 * 60 + 30) and < (20 * 60)
+            : minutes is >= (16 * 60) and < (20 * 60);
+    }
+
+    private void TryOfferEndOfConversationTvSuggestion()
+    {
+        if (_endOfConvSuggestionSentThisSession) return;
+        MuseLiveLink? link = _liveLink;
+        if (link is not { IsConnected: true, IsRegistered: true }) return;
+        if (_webAppOverlay.IsOpen || _renderer.SettingsOpen || _renderer.UnoTable is not null) return;
+
+        DateTime localNow = DateTime.Now;
+        if (!IsEndOfConversationTvWindowAllowed(localNow)) return;
+
+        IReadOnlyList<MuseTvSuggestion> fresh = link.DeviceTools.AnimeWatch.GetActiveSuggestions(onlyUnpresented: true);
+        if (fresh.Count == 0) return;
+
+        _endOfConvSuggestionSentThisSession = true;
+        List<MuseTvSuggestion> top = fresh.Take(2).ToList();
+        link.DeviceTools.AnimeWatch.MarkPresented(top.Select(s => s.Id), DateTime.UtcNow);
+
+        string summaryList = string.Join(" ; ", top.Select(s =>
+            string.IsNullOrWhiteSpace(s.EpisodeNote)
+                ? $"« {s.Title} » ({s.Platform} VF)"
+                : $"« {s.Title} » — {s.EpisodeNote} ({s.Platform} VF)"));
+
+        AppendLog($"EndOfConversation TV suggestion triggered ({top.Count}): {summaryList}");
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                string directive =
+                    $"La discussion vient de se terminer sur un silence. Avant de dire au revoir, glisse gentiment en 1 phrase courte et naturelle qu'il y a quelque chose de nouveau en français (VF) qui pourrait lui plaire : {summaryList}. " +
+                    "Appelle `tv.show_suggestions` pour afficher la fiche avec les boutons TV, et demande-lui si elle a envie de regarder ça ou pas maintenant (sans insister).";
+                await link.SendSystemDirectiveAsync("Fin de conversation — suggestion VF", directive, voiceOutput: true, _appCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"EndOfConversation TV suggestion error: {ex.Message}");
+            }
+        });
+    }
+
+    private void TryPollGoogleTvAndSilentAnimeCheck()
+    {
+        MuseLiveLink? link = _liveLink;
+        if (link is not { IsConnected: true, IsRegistered: true }) return;
+        if (_recording || _speaking || _agentBusy || _faceDown || _webAppOverlay.IsOpen || _renderer.SettingsOpen) return;
+        if (Interlocked.CompareExchange(ref _tvWatchPollInProgress, 1, 0) != 0) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                DateTime nowUtc = DateTime.UtcNow;
+                DateTime localNow = DateTime.Now;
+                MuseAnimeWatchStore watchStore = link.DeviceTools.AnimeWatch;
+
+                // 1. Veille silencieuse quotidienne (entre 10h et 19h30, 1x / 20h, zéro son, zéro visage orange)
+                if (localNow.Hour is >= 10 and <= 19
+                    && watchStore.IsDueForSilentDailyCheck(nowUtc)
+                    && Interlocked.CompareExchange(ref _silentAnimeCheckInProgress, 1, 0) == 0)
+                {
+                    try
+                    {
+                        watchStore.MarkSilentCheckStarted(nowUtc);
+                        string profile = watchStore.BuildProfileSummaryForPrompt();
+                        string silentPrompt =
+                            "Tâche de veille SILENCIEUSE en arrière-plan (NE PARLE PAS, n'affiche rien, termine en répondant exactement `[SILENCE]`). " +
+                            $"Cherche sur le web 1 ou 2 nouveaux dessins animés / animés ou nouveaux épisodes récemment disponibles EN FRANÇAIS (audio VF obligatoire, JAMAIS uniquement anglais ni VOSTFR) sur Netflix Canada ou Crunchyroll Canada pour Mayssam (7 ans). {profile} " +
+                            "Pour chaque vraie nouveauté VF vérifiée (avec sa vraie URL `https://www.netflix.com/title/<id>` ou `https://www.crunchyroll.com/series/<id>` et si possible son affiche `poster_url` HTTPS), appelle `tv.save_suggestion(...)`. " +
+                            "N'appelle NI `tv.show_suggestions` NI `tv.launch_show`. Réponds uniquement `[SILENCE]`.";
+                        AppendLog("AnimeWatch: starting daily silent VF check...");
+                        await link.SendSystemDirectiveAsync("Veille silencieuse VF", silentPrompt, voiceOutput: false, _appCts.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        AppendLog($"AnimeWatch silent check error: {ex.Message}");
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _silentAnimeCheckInProgress, 0);
+                    }
+                    return; // Évite de cumuler deux appels Muse au même cycle
+                }
+
+                // 2. Surveillance légère YouTube sur les Google TV Streamer (ADB port 5555)
+                if (_sensors.IsAmbientDark) return;
+                IReadOnlyList<MuseCastDevice> devices = await link.DeviceTools.Chromecast
+                    .DiscoverDevicesAsync(forceRefresh: false, _appCts.Token).ConfigureAwait(false);
+                List<MuseCastDevice> googleTvs = devices
+                    .Where(d => d.Name.Contains("Télé", StringComparison.OrdinalIgnoreCase)
+                                || (d.Model?.Contains("Google TV", StringComparison.OrdinalIgnoreCase) ?? false))
+                    .Take(3)
+                    .ToList();
+                if (googleTvs.Count == 0) return;
+
+                MuseTvNowPlaying? activeYt = null;
+                foreach (MuseCastDevice tv in googleTvs)
+                {
+                    MuseTvNowPlaying np = await link.DeviceTools.AndroidTvAdb
+                        .GetNowPlayingAsync(tv.Name, tv.IpAddress, _appCts.Token).ConfigureAwait(false);
+                    if (np.IsYouTubePlaying && !string.IsNullOrWhiteSpace(np.Title))
+                    {
+                        activeYt = np;
+                        break;
+                    }
+                }
+
+                if (activeYt is null)
+                {
+                    _youtubeCandidateVideoKey = null;
+                    return;
+                }
+
+                // Exige >= 90 s de lecture YouTube continue (évite de déclencher pendant un simple zapping)
+                if (!string.Equals(_youtubeCandidateVideoKey, activeYt.VideoKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    _youtubeCandidateVideoKey = activeYt.VideoKey;
+                    _youtubeCandidateFirstSeenUtc = nowUtc;
+                    AppendLog($"TvWatch: YouTube started on {activeYt.DeviceName}: \"{activeYt.Title}\" ({activeYt.ChannelOrArtist ?? "?"})");
+                    return;
+                }
+
+                if ((nowUtc - _youtubeCandidateFirstSeenUtc).TotalSeconds < 90.0) return;
+                if (!watchStore.CanTriggerYouTubeIntervention(activeYt.VideoKey, nowUtc, TimeSpan.FromMinutes(30))) return;
+
+                watchStore.RecordYouTubeIntervention(activeYt.VideoKey, nowUtc);
+                IReadOnlyList<MuseTvSuggestion> saved = watchStore.GetActiveSuggestions(onlyUnpresented: false);
+                string savedHint = saved.Count > 0
+                    ? "Suggestions VF déjà prêtes : " + string.Join(", ", saved.Take(4).Select(s => $"{s.Title} ({s.Platform})"))
+                    : "Pas encore de suggestion sauvegardée (propose une pépite VF Netflix/Crunchyroll Canada selon son profil : " + watchStore.BuildProfileSummaryForPrompt() + " et appelle tv.save_suggestion si besoin)";
+
+                AppendLog($"TvWatch: evaluating YouTube on {activeYt.DeviceName} (>90s): \"{activeYt.Title}\" ({activeYt.ChannelOrArtist ?? "?"})");
+                string ytPrompt =
+                    $"Sur « {activeYt.DeviceName} », YouTube diffuse actuellement la vidéo « {activeYt.Title} » (chaîne : « {activeYt.ChannelOrArtist ?? "inconnue"} »). " +
+                    "ÉTAPE 1 (CRITIQUE) : détermine si c'est probablement une vidéo regardée par Mayssam (enfant 7 ans : jouets, Barbie, Roblox, Minecraft enfant, défis/shorts enfants, dessins animés, anime, bricolage enfant) " +
+                    "ou par papa/un adulte (science, vulgarisation, e-penser, tech, actu, finance, bricolage maison, sport, musique adulte). " +
+                    "Si c'est un adulte ou si tu as un doute, réponds EXACTEMENT `[SILENCE]` sans rien dire ni afficher ! " +
+                    $"ÉTAPE 2 : SEULEMENT si c'est clairement une vidéo enfant de Mayssam, propose-lui gentiment en 1-2 phrases courtes de regarder plutôt un super dessin animé ou anime en VF sur Netflix ou Crunchyroll ({savedHint}), " +
+                    $"appelle `tv.show_suggestions` pour afficher la carte tactile 1-tap, et si elle dit oui, lance-le sur « {activeYt.DeviceName} » avec `tv.launch_show`.";
+
+                await link.SendSystemDirectiveAsync("Détection YouTube TV", ytPrompt, voiceOutput: true, _appCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"TvWatch poll error: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _tvWatchPollInProgress, 0);
             }
         });
     }

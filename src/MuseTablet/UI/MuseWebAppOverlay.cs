@@ -63,7 +63,8 @@ internal sealed class MuseWebAppOverlay : Panel
 
           window.patate = {
             send: function(text) { post({ type: 'say', text: String(text || '') }); },
-            close: function() { post({ type: 'close' }); }
+            close: function() { post({ type: 'close' }); },
+            action: function(name, data) { post({ type: 'action', name: String(name || ''), data: data || {} }); }
           };
 
           ['log', 'warn', 'error'].forEach(function(lvl) {
@@ -171,6 +172,7 @@ internal sealed class MuseWebAppOverlay : Panel
     public event Action? Closed;
     public event Action? TalkRequested;
     public event Action<string>? WebMessageToPatate;
+    public event Action<string, string>? WebActionRequested;
     public event Action<string>? LogMessage;
 
     /// <summary>Téléchargeur asynchrone d'assets VM Muse (/fs/raw/...) via Noise_XX pour les mini-apps.</summary>
@@ -890,6 +892,14 @@ internal sealed class MuseWebAppOverlay : Panel
                 string trimmed = msg.Trim();
                 if (trimmed.Length > 400) trimmed = trimmed[..400];
                 WebMessageToPatate?.Invoke(trimmed);
+            }
+            else if (type == "action"
+                && root.TryGetProperty("name", out JsonElement actEl)
+                && actEl.ValueKind == JsonValueKind.String
+                && actEl.GetString() is { Length: > 0 } actName)
+            {
+                string dataJson = root.TryGetProperty("data", out JsonElement dataEl) ? dataEl.GetRawText() : "{}";
+                WebActionRequested?.Invoke(actName.Trim(), dataJson);
             }
             else if (type == "log"
                 && root.TryGetProperty("message", out JsonElement msgEl)

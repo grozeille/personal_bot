@@ -43,6 +43,8 @@ internal sealed class MuseDeviceTools
     private readonly MuseUrlSafetyFilter _urlFilter;
     private readonly MuseImagePrinter _printer;
     private readonly MuseChromecastClient _cast;
+    private readonly MuseAndroidTvAdbClient _adb;
+    private readonly MuseAnimeWatchStore _animeWatch;
     private readonly object _unoLock = new();
     private readonly object _lastImageLock = new();
     private byte[]? _lastDisplayedImageBytes;
@@ -52,6 +54,8 @@ internal sealed class MuseDeviceTools
     public MuseUrlSafetyFilter UrlFilter => _urlFilter;
     public MuseImagePrinter Printer => _printer;
     public MuseChromecastClient Chromecast => _cast;
+    public MuseAndroidTvAdbClient AndroidTvAdb => _adb;
+    public MuseAnimeWatchStore AnimeWatch => _animeWatch;
 
     /// <summary>Fournisseurs optionnels branchés par MuseTabletForm sur MuseWebAppOverlay pour diagnostiquer les mini-apps.</summary>
     public Func<int, CancellationToken, Task<MuseWebDiagnostics?>>? WebInitialDiagnosticsWaiter { get; set; }
@@ -84,7 +88,9 @@ internal sealed class MuseDeviceTools
         MuseRoutineStore? routineStore = null,
         MuseUrlSafetyFilter? urlSafetyFilter = null,
         MuseImagePrinter? imagePrinter = null,
-        MuseChromecastClient? chromecastClient = null)
+        MuseChromecastClient? chromecastClient = null,
+        MuseAndroidTvAdbClient? androidTvAdbClient = null,
+        MuseAnimeWatchStore? animeWatchStore = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -101,6 +107,8 @@ internal sealed class MuseDeviceTools
         _urlFilter = urlSafetyFilter ?? new MuseUrlSafetyFilter(stateDir);
         _printer = imagePrinter ?? new MuseImagePrinter();
         _cast = chromecastClient ?? new MuseChromecastClient();
+        _adb = androidTvAdbClient ?? new MuseAndroidTvAdbClient(stateDir);
+        _animeWatch = animeWatchStore ?? new MuseAnimeWatchStore(stateDir);
     }
 
     public bool IsUnoTableVisible
@@ -234,6 +242,21 @@ internal sealed class MuseDeviceTools
 
             case "cast.stop":
                 return await HandleCastStopAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "tv.now_playing":
+                return await HandleTvNowPlayingAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "tv.launch_show":
+                return await HandleTvLaunchShowAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "tv.save_suggestion":
+                return HandleTvSaveSuggestion(paramsEl);
+
+            case "tv.show_suggestions":
+                return await HandleTvShowSuggestionsAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "tv.record_preference":
+                return HandleTvRecordPreference(paramsEl);
 
             case "ui.show_video":
                 return await HandleUiShowVideoAsync(paramsEl, ct).ConfigureAwait(false);
@@ -816,6 +839,225 @@ internal sealed class MuseDeviceTools
         {
             ["message"] = res.Message,
             ["device"] = res.DeviceName,
+        });
+    }
+
+    public async Task<MuseTvLaunchResult> LaunchTvShowAsync(
+        string? deviceQuery,
+        string url,
+        string? platformHint = null,
+        string? title = null,
+        CancellationToken ct = default)
+    {
+        IReadOnlyList<MuseCastDevice> devices = await _cast.DiscoverDevicesAsync(forceRefresh: false, ct).ConfigureAwait(false);
+        MuseCastDevice? target = MuseChromecastClient.ResolveDevice(devices, deviceQuery);
+        if (target is null && !string.IsNullOrWhiteSpace(deviceQuery))
+        {
+            devices = await _cast.DiscoverDevicesAsync(forceRefresh: true, ct).ConfigureAwait(false);
+            target = MuseChromecastClient.ResolveDevice(devices, deviceQuery);
+        }
+        if (target is null)
+        {
+            string names = devices.Count > 0 ? string.Join(", ", devices.Select(d => d.Name)) : "aucune";
+            return new MuseTvLaunchResult(false, $"TV « {deviceQuery ?? "(non précisée)"} » introuvable. TV disponibles : {names}.");
+        }
+
+        return await _adb.LaunchStreamingUrlAsync(target.Name, target.IpAddress, url, platformHint, title, ct).ConfigureAwait(false);
+    }
+
+    private async Task<Dictionary<string, object?>> HandleTvNowPlayingAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? deviceQuery = ReadString(paramsEl, "device") ?? ReadString(paramsEl, "tv");
+        IReadOnlyList<MuseCastDevice> devices = await _cast.DiscoverDevicesAsync(forceRefresh: false, ct).ConfigureAwait(false);
+
+        List<MuseCastDevice> targets;
+        if (!string.IsNullOrWhiteSpace(deviceQuery))
+        {
+            MuseCastDevice? resolved = MuseChromecastClient.ResolveDevice(devices, deviceQuery);
+            targets = resolved is not null ? new List<MuseCastDevice> { resolved } : new List<MuseCastDevice>();
+        }
+        else
+        {
+            // Sonde en priorité les Google TV (Télé du bas / Télé du haut)
+            targets = devices
+                .Where(d => d.Name.Contains("Télé", StringComparison.OrdinalIgnoreCase)
+                            || (d.Model?.Contains("Google TV", StringComparison.OrdinalIgnoreCase) ?? false))
+                .ToList();
+            if (targets.Count == 0) targets = devices.Take(4).ToList();
+        }
+
+        if (targets.Count == 0)
+        {
+            return Ok(new Dictionary<string, object?>
+            {
+                ["count"] = 0,
+                ["tvs"] = Array.Empty<object>(),
+                ["message"] = "Aucune Google TV détectée sur le réseau local.",
+            });
+        }
+
+        MuseTvNowPlaying[] statuses = await Task.WhenAll(
+            targets.Select(t => _adb.GetNowPlayingAsync(t.Name, t.IpAddress, ct))).ConfigureAwait(false);
+
+        var list = statuses.Select(s => new Dictionary<string, object?>
+        {
+            ["device"] = s.DeviceName,
+            ["ip"] = s.IpAddress,
+            ["reachable"] = s.Reachable,
+            ["foreground_app"] = s.ForegroundPackage,
+            ["media_app"] = s.MediaPackage,
+            ["state"] = s.PlaybackState,
+            ["title"] = s.Title,
+            ["channel_or_artist"] = s.ChannelOrArtist,
+            ["youtube_playing"] = s.IsYouTubePlaying,
+            ["error"] = s.Error,
+        }).ToList();
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["count"] = list.Count,
+            ["tvs"] = list,
+            ["profile"] = _animeWatch.BuildProfileSummaryForPrompt(),
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleTvLaunchShowAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? device = ReadString(paramsEl, "device") ?? ReadString(paramsEl, "tv") ?? "Télé du bas";
+        string? url = ReadString(paramsEl, "url");
+        string? platform = ReadString(paramsEl, "platform");
+        string? title = ReadString(paramsEl, "title");
+
+        if (string.IsNullOrWhiteSpace(url) && !string.IsNullOrWhiteSpace(title))
+        {
+            string key = MuseAnimeWatchStore.NormalizeKey(title);
+            MuseTvSuggestion? match = _animeWatch.GetActiveSuggestions(onlyUnpresented: false)
+                .FirstOrDefault(s => MuseAnimeWatchStore.NormalizeKey(s.Title).Contains(key, StringComparison.Ordinal)
+                                     || key.Contains(MuseAnimeWatchStore.NormalizeKey(s.Title), StringComparison.Ordinal));
+            if (match is not null)
+            {
+                url = match.Url;
+                platform ??= match.Platform;
+                title = match.Title;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "URL Netflix (https://www.netflix.com/title/<id> ou /watch/<id>) ou Crunchyroll (https://www.crunchyroll.com/series/<id> ou /watch/<id>) requise.",
+            };
+        }
+
+        MuseTvLaunchResult res = await LaunchTvShowAsync(device, url, platform, title, ct).ConfigureAwait(false);
+        if (!res.Ok)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = res.Message,
+                ["device"] = res.DeviceName,
+            };
+        }
+
+        if (!string.IsNullOrWhiteSpace(title))
+        {
+            _animeWatch.MarkPresented(new[] { title }, DateTime.UtcNow);
+        }
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = res.Message,
+            ["device"] = res.DeviceName,
+            ["ip"] = res.DeviceIp,
+            ["platform"] = res.Platform,
+            ["url"] = res.Url,
+        });
+    }
+
+    private Dictionary<string, object?> HandleTvSaveSuggestion(JsonElement paramsEl)
+    {
+        string? title = ReadString(paramsEl, "title");
+        string? platform = ReadString(paramsEl, "platform") ?? "";
+        string? url = ReadString(paramsEl, "url");
+        string? summary = ReadString(paramsEl, "summary_fr") ?? ReadString(paramsEl, "summary") ?? "";
+        string? posterUrl = ReadString(paramsEl, "poster_url") ?? ReadString(paramsEl, "poster");
+        string? episodeNote = ReadString(paramsEl, "episode_note") ?? ReadString(paramsEl, "episode");
+
+        if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(url))
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "Paramètres requis : title et url (Netflix ou Crunchyroll).",
+            };
+        }
+
+        var (added, msg, item) = _animeWatch.SaveSuggestion(title, platform, url, summary, posterUrl, episodeNote);
+        if (!added)
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = msg };
+        }
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = msg,
+            ["id"] = item?.Id,
+            ["title"] = item?.Title,
+            ["platform"] = item?.Platform,
+            ["url"] = item?.Url,
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleTvShowSuggestionsAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        bool onlyNew = ReadBool(paramsEl, "only_new") ?? false;
+        IReadOnlyList<MuseTvSuggestion> list = _animeWatch.GetActiveSuggestions(onlyUnpresented: onlyNew);
+        if (list.Count == 0 && onlyNew)
+        {
+            list = _animeWatch.GetActiveSuggestions(onlyUnpresented: false);
+        }
+
+        IReadOnlyList<MuseCastDevice> tvs = await _cast.DiscoverDevicesAsync(forceRefresh: false, ct).ConfigureAwait(false);
+        string html = MuseAnimeWatchStore.BuildSuggestionsHtml(list, tvs);
+        WebAppRequested?.Invoke(new MuseWebAppRequest("Dessins animés VF", html));
+
+        if (list.Count > 0)
+        {
+            _animeWatch.MarkPresented(list.Take(6).Select(s => s.Id), DateTime.UtcNow);
+        }
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["count"] = list.Count,
+            ["titles"] = list.Take(6).Select(s => s.Title).ToList(),
+            ["profile"] = _animeWatch.BuildProfileSummaryForPrompt(),
+            ["message"] = list.Count == 0
+                ? "Aucune suggestion VF sauvegardée pour l'instant : utilise tv.save_suggestion après recherche web puis rappelle tv.show_suggestions."
+                : $"Carte des {Math.Min(list.Count, 6)} suggestion(s) VF affichée sur la tablette avec boutons 1-tap vers la TV.",
+        });
+    }
+
+    private Dictionary<string, object?> HandleTvRecordPreference(JsonElement paramsEl)
+    {
+        string? title = ReadString(paramsEl, "title");
+        bool? liked = ReadBool(paramsEl, "liked");
+        if (string.IsNullOrWhiteSpace(title) || liked is null)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "Paramètres requis : title (string) et liked (boolean).",
+            };
+        }
+
+        string msg = _animeWatch.RecordPreference(title, liked.Value);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = msg,
+            ["profile"] = _animeWatch.BuildProfileSummaryForPrompt(),
         });
     }
 

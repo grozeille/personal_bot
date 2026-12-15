@@ -1208,6 +1208,138 @@ public sealed class MuseAudioSettingsTests
         Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
     }
 
+    [Fact]
+    public async Task AndroidTvAdb_AnimeWatchStore_AndTvTools()
+    {
+        // 1. Validation stricte URLs streaming (anti-injection shell + whitelist Netflix/Crunchyroll uniquement)
+        Assert.True(MuseAndroidTvAdbClient.TryValidateStreamingUrl("https://www.netflix.com/watch/81091393", "netflix", out _, out string p1, out string pkg1, out _));
+        Assert.Equal("netflix", p1);
+        Assert.Equal("com.netflix.ninja", pkg1);
+
+        Assert.True(MuseAndroidTvAdbClient.TryValidateStreamingUrl("https://www.crunchyroll.com/fr/series/G4PH0WXVJ/spy-x-family", "crunchyroll", out _, out string p2, out string pkg2, out _));
+        Assert.Equal("crunchyroll", p2);
+        Assert.Equal("com.crunchyroll.crunchyroid", pkg2);
+
+        Assert.False(MuseAndroidTvAdbClient.TryValidateStreamingUrl("https://www.youtube.com/watch?v=abc", null, out _, out _, out _, out _));
+        Assert.False(MuseAndroidTvAdbClient.TryValidateStreamingUrl("https://www.netflix.com/title/81091393';reboot", "netflix", out _, out _, out _, out _));
+        Assert.False(MuseAndroidTvAdbClient.TryValidateStreamingUrl("http://www.netflix.com/title/81091393", "netflix", out _, out _, out _, out _));
+
+        // 2. Parsing réel dumpsys media_session (YouTube + virgules dans le titre)
+        const string sampleDump = """
+            topResumedActivity=ActivityRecord{8990459 u0 com.google.android.youtube.tv/com.google.android.apps.youtube.tv.activity.MainActivity t12037}
+            ===MS===
+            package=com.google.android.youtube.tv
+                  active=true
+                  state=PlaybackState {state=PLAYING(3), position=309, speed=1.0}
+                  metadata: size=5, description=L'espion qui pétait, e-penser 2.0, null
+            package=com.spotify.tv.android
+                  active=true
+                  state=PlaybackState {state=PAUSED(2), position=187234, speed=0.0}
+                  metadata: size=24, description=O Come, All Ye Faithful, Pentatonix, null
+            """;
+        MuseTvNowPlaying np = MuseAndroidTvAdbClient.ParseNowPlaying("Télé du bas", "192.168.0.22", sampleDump);
+        Assert.True(np.Reachable);
+        Assert.True(np.IsYouTubePlaying);
+        Assert.Equal("com.google.android.youtube.tv", np.ForegroundPackage);
+        Assert.Equal("L'espion qui pétait", np.Title);
+        Assert.Equal("e-penser 2.0", np.ChannelOrArtist);
+
+        MuseAndroidTvAdbClient.ParseMediaDescription("O Come, All Ye Faithful, Pentatonix, null", out string? songTitle, out string? songArtist);
+        Assert.Equal("O Come, All Ye Faithful", songTitle);
+        Assert.Equal("Pentatonix", songArtist);
+
+        // 3. Fenêtre horaire fin de conversation (jamais avant l'école à 7h30 !)
+        Assert.False(MuseTabletForm.IsEndOfConversationTvWindowAllowed(new DateTime(2026, 12, 16, 7, 30, 0))); // Mercredi 7h30
+        Assert.True(MuseTabletForm.IsEndOfConversationTvWindowAllowed(new DateTime(2026, 12, 16, 17, 15, 0))); // Mercredi 17h15
+        Assert.True(MuseTabletForm.IsEndOfConversationTvWindowAllowed(new DateTime(2026, 12, 19, 10, 0, 0)));  // Samedi 10h00
+        Assert.False(MuseTabletForm.IsEndOfConversationTvWindowAllowed(new DateTime(2026, 12, 19, 21, 0, 0))); // Samedi 21h00
+
+        // 4. Store préférences + suggestions VF + outils tv.* + carte HTML 1-tap
+        string dir = NewTempDir();
+        try
+        {
+            var tvs = new List<MuseCastDevice>
+            {
+                new("Télé du bas", "192.168.0.22", 8009, "Google TV Streamer"),
+                new("Télé du haut", "192.168.0.16", 8009, "Google TV Streamer"),
+            };
+            string? launchedCmd = null;
+            using var cast = new MuseChromecastClient(discoverOverride: _ => Task.FromResult<IReadOnlyList<MuseCastDevice>>(tvs));
+            var adb = new MuseAndroidTvAdbClient(dir, (ip, cmd, _) =>
+            {
+                if (cmd.Contains("am start"))
+                {
+                    launchedCmd = $"{ip}|{cmd}";
+                    return Task.FromResult("Starting: Intent { act=android.intent.action.VIEW }");
+                }
+                return Task.FromResult(sampleDump);
+            });
+            var watchStore = new MuseAnimeWatchStore(dir);
+            var tools = new MuseDeviceTools(
+                appsDirectory: Path.Combine(dir, "apps"),
+                chromecastClient: cast,
+                androidTvAdbClient: adb,
+                animeWatchStore: watchStore);
+
+            string? shownHtml = null;
+            tools.WebAppRequested += req => shownHtml = req.Html;
+
+            using (JsonDocument saveDoc = JsonDocument.Parse("""{"title":"SPY x FAMILY","platform":"crunchyroll","url":"https://www.crunchyroll.com/series/G4PH0WXVJ/spy-x-family","summary_fr":"Une famille d'espions trop drôle en VF !","episode_note":"Saison 2 VF"}"""))
+            {
+                var rSave = await tools.TryExecuteAsync("tv.save_suggestion", saveDoc.RootElement, CancellationToken.None);
+                Assert.Equal(true, rSave!["ok"]);
+            }
+            Assert.Single(watchStore.GetActiveSuggestions(onlyUnpresented: true));
+
+            using (JsonDocument showDoc = JsonDocument.Parse("""{"only_new":true}"""))
+            {
+                var rShow = await tools.TryExecuteAsync("tv.show_suggestions", showDoc.RootElement, CancellationToken.None);
+                Assert.Equal(true, rShow!["ok"]);
+            }
+            Assert.NotNull(shownHtml);
+            Assert.Contains("SPY x FAMILY", shownHtml);
+            Assert.Contains("Télé du bas", System.Net.WebUtility.HtmlDecode(shownHtml));
+            Assert.Contains("tv_launch", shownHtml);
+            // Déjà présentée -> ne doit plus revenir en onlyUnpresented
+            Assert.Empty(watchStore.GetActiveSuggestions(onlyUnpresented: true));
+
+            using (JsonDocument launchDoc = JsonDocument.Parse("""{"device":"Télé du bas","title":"SPY x FAMILY"}"""))
+            {
+                var rLaunch = await tools.TryExecuteAsync("tv.launch_show", launchDoc.RootElement, CancellationToken.None);
+                Assert.Equal(true, rLaunch!["ok"]);
+                Assert.Contains("192.168.0.22|", launchedCmd);
+                Assert.Contains("com.crunchyroll.crunchyroid", launchedCmd);
+            }
+
+            using (JsonDocument npDoc = JsonDocument.Parse("""{"device":"Télé du bas"}"""))
+            {
+                var rNp = await tools.TryExecuteAsync("tv.now_playing", npDoc.RootElement, CancellationToken.None);
+                Assert.Equal(true, rNp!["ok"]);
+            }
+
+            using (JsonDocument prefDoc = JsonDocument.Parse("""{"title":"SPY x FAMILY","liked":false}"""))
+            {
+                var rPref = await tools.TryExecuteAsync("tv.record_preference", prefDoc.RootElement, CancellationToken.None);
+                Assert.Equal(true, rPref!["ok"]);
+            }
+            Assert.Empty(watchStore.GetActiveSuggestions(onlyUnpresented: false));
+
+            // Cooldown YouTube anti-spam
+            DateTime t0 = new(2026, 12, 15, 17, 0, 0, DateTimeKind.Utc);
+            Assert.True(watchStore.CanTriggerYouTubeIntervention("vid1", t0, TimeSpan.FromMinutes(30)));
+            watchStore.RecordYouTubeIntervention("vid1", t0);
+            Assert.False(watchStore.CanTriggerYouTubeIntervention("vid1", t0.AddHours(2), TimeSpan.FromMinutes(30)));
+            Assert.False(watchStore.CanTriggerYouTubeIntervention("vid2", t0.AddMinutes(10), TimeSpan.FromMinutes(30)));
+            Assert.True(watchStore.CanTriggerYouTubeIntervention("vid2", t0.AddMinutes(31), TimeSpan.FromMinutes(30)));
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+
+        Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
+    }
+
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "musetablet-audio-" + Guid.NewGuid().ToString("N"));
 

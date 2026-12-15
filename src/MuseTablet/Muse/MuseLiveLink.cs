@@ -168,6 +168,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`ui.open_url(url, title?)` pour ouvrir un vrai site web HTTPS adapté aux enfants, `ui.show_html(html, title)` pour une mini-app/jeu codé sur mesure, `ui.get_logs(clear?)` pour lire les logs/erreurs JS d'une mini-app ou page ouverte afin de la corriger si elle bugue, " +
                 "`ui.show_image(url?, caption?, keep_open?)` (mets `keep_open=true` quand on veut garder l'image affichée sans timer pour dessiner/colorier), `printer.print_image(url?, color?, copies?)` (si on demande « imprimer en coloriage », génère d'abord une version coloriage N&B contours noirs nets sur fond blanc pur, affiche-la avec `keep_open=true` puis imprime avec `color=false`), " +
                 "`cast.show_image(device, url?, title?)` / `cast.list_devices` / `cast.stop(device)` pour afficher une image en Chromecast sur une Google TV de la maison (« Télé du haut » ou « Télé du bas »), " +
+                "`tv.now_playing(device?)` / `tv.launch_show(device, url, platform?, title?)` / `tv.save_suggestion(title, platform, url, summary_fr, poster_url?, episode_note?)` / `tv.show_suggestions` / `tv.record_preference(title, liked)` pour voir ce qui passe sur la Google TV, noter les goûts VF (Netflix/Crunchyroll Canada) de Mayssam et lancer directement un dessin animé/anime VF sur la Télé du bas ou du haut, " +
                 "`ui.show_settings(tab=\"audio\"|\"stt\"|\"routines\")` pour afficher les paramètres son/STT/routines, " +
                 "`conversation.stop(silent=false)` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'), " +
                 "`conversation.stop(silent=true)` si c'est un faux positif / bruit de fond / TV / charabia / conversation entre autres personnes (ne dis rien, réponds [SILENCE]). " +
@@ -359,6 +360,57 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         }
         _personaHintSent = true;
         Log($"/chat/stream (routine:{routine.Id}) OK HTTP {reply.Status}");
+
+        if (_sideChatMissing)
+        {
+            _sideChatMissing = false;
+            try { _subscribeWake.Release(); } catch (SemaphoreFullException) { }
+        }
+    }
+
+    /// <summary>
+    /// Envoie une consigne système ciblée (veille silencieuse VF, suggestion en fin de conversation,
+    /// ou arbitrage YouTube enfant sur Google TV). Si `voiceOutput=false`, demande à Muse de ne pas générer de voix.
+    /// </summary>
+    public async Task SendSystemDirectiveAsync(string tag, string directive, bool voiceOutput = true, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(directive)) return;
+        MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
+        string contextNote = BuildVoiceContextNote();
+        string msg = $"{contextNote}\n[{tag}] {directive}";
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["message"] = msg,
+            ["device_id"] = !string.IsNullOrEmpty(_deviceId) ? _deviceId : _store.ResolveDeviceId(),
+            ["output_modality"] = voiceOutput ? "voice" : "text",
+            ["device"] = "mcu-wearable",
+        };
+        if (!string.IsNullOrWhiteSpace(_sideChatSessionId))
+        {
+            payload["session_id"] = _sideChatSessionId;
+        }
+
+        if (voiceOutput)
+        {
+            lock (_seenLock) _recentReplyTexts.Clear();
+        }
+
+        MuseHttpReply reply = await session.RequestAsync(
+            "POST",
+            "/chat/stream",
+            JsonSerializer.SerializeToUtf8Bytes(payload),
+            MuseServiceType.ServiceDaemon,
+            new[] { new MuseHeader("Content-Type", "application/json") },
+            ct).ConfigureAwait(false);
+
+        if (!reply.IsSuccess)
+        {
+            Log($"/chat/stream ({tag}) FAILED HTTP {reply.Status}: {reply.BodyText}");
+            throw new IOException($"Muse /chat/stream ({tag}) refusé (HTTP {reply.Status}).");
+        }
+        _personaHintSent = true;
+        Log($"/chat/stream ({tag}, voice={voiceOutput}) OK HTTP {reply.Status}");
 
         if (_sideChatMissing)
         {
@@ -950,9 +1002,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 using var invokeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 invokeCts.CancelAfter(command == "ui.show_video"
                     ? TimeSpan.FromSeconds(45)
-                    : (command is "camera.capture" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
+                    : (command is "camera.capture" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" or "tv.now_playing" or "tv.launch_show" or "tv.show_suggestions" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
                 result = await ExecuteCommandAsync(command, root, invokeCts.Token).ConfigureAwait(false);
-                if (command.StartsWith("cast.", StringComparison.Ordinal) || command.StartsWith("printer.", StringComparison.Ordinal))
+                if (command.StartsWith("cast.", StringComparison.Ordinal) || command.StartsWith("printer.", StringComparison.Ordinal) || command.StartsWith("tv.", StringComparison.Ordinal))
                 {
                     bool okFlag = result.TryGetValue("ok", out object? okObj) && okObj is true;
                     string? detail = null;
@@ -1864,6 +1916,69 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["required"] = new Dictionary<string, object?>
                         {
                             ["id"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Routine id to delete." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["tv.now_playing"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Inspect what is currently playing on the home Google TV Streamers (Télé du bas / Télé du haut) via local ADB, including active app and exact YouTube video title + channel.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["device"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional TV name (e.g. 'Télé du bas' or 'Télé du haut'). Omit to inspect all Google TVs." },
+                        },
+                        ["timeout_ms"] = 25000,
+                    },
+                    ["tv.launch_show"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Launch a specific Netflix or Crunchyroll series/episode directly in the native Google TV app on 'Télé du bas' or 'Télé du haut' via local ADB deep-link. Always confirm French dub (VF) availability in Canada before recommending.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["device"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Target TV name: 'Télé du bas' or 'Télé du haut'." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Direct HTTPS URL: https://www.netflix.com/title/<id> or /watch/<id>, or https://www.crunchyroll.com/series/<id> or /watch/<id>." },
+                            ["platform"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'netflix' or 'crunchyroll'." },
+                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Human-readable show title (can also match a saved suggestion)." },
+                        },
+                        ["timeout_ms"] = 25000,
+                    },
+                    ["tv.save_suggestion"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Save a verified French-dubbed (VF, Canada catalog) Netflix or Crunchyroll cartoon/anime suggestion locally so Patate can mention it once later without repeating it.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Show title in French/common name." },
+                            ["platform"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'netflix' or 'crunchyroll'." },
+                            ["url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Direct HTTPS Netflix or Crunchyroll series/watch URL." },
+                            ["summary_fr"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short kid-friendly French summary (1-2 sentences)." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["poster_url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional HTTPS poster image URL (e.g. TMDB)." },
+                            ["episode_note"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional new season/episode badge (e.g. 'Saison 2 Ép. 4 VF')." },
+                        },
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["tv.show_suggestions"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Display the full-screen interactive touch card of saved French-dubbed (VF) Netflix/Crunchyroll suggestions on the tablet with 1-tap buttons to launch on Télé du bas / Télé du haut or mark disliked.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["only_new"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "If true, prioritize suggestions not yet shown (default false)." },
+                        },
+                        ["timeout_ms"] = 25000,
+                    },
+                    ["tv.record_preference"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Persist whether Mayssam likes or dislikes a cartoon/anime so Patate personalizes future Netflix/Crunchyroll VF suggestions and never re-proposes disliked titles.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Show title." },
+                            ["liked"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "true if she likes it, false if she does not like it." },
                         },
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 5000,
