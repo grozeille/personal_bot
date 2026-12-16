@@ -1641,6 +1641,10 @@ public sealed class MuseAudioSettingsTests
         Assert.Contains("data:image/svg+xml", html);
         Assert.DoesNotContain("src=\"\"", html);
         Assert.Contains("getCurrentState()", html);
+        Assert.Contains("/stories?s=", html);
+        Assert.Contains("Histoires", html);
+        Assert.Contains("spotify_story_started", html);
+        Assert.Contains("aspect-ratio: 1 / 1", html);
 
         // 9. Allowlist OAuth embarquée (Spotify + callback loopback + SSO Google/Apple, bloque hors périmètre)
         Assert.True(MuseWebAppOverlay.IsTrustedSpotifyOAuthHost("https://accounts.spotify.com/authorize?client_id=abc"));

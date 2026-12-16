@@ -3107,6 +3107,17 @@ internal sealed class MuseTabletForm : Form
                     _spotifyDucking.OnPlayerStateChanged(playEl.GetBoolean());
                 }
             }
+            else if (string.Equals(actionName, "spotify_story_started", StringComparison.OrdinalIgnoreCase))
+            {
+                _awaitingStoryContinueAnswer = false;
+                _storyAutoPauseDeadlineUtc = DateTime.UtcNow + StorySessionDuration;
+                AppendLog($"Spotify tactile story started -> 30-min timer armed (until {_storyAutoPauseDeadlineUtc:HH:mm} UTC)");
+            }
+            else if (string.Equals(actionName, "spotify_music_started", StringComparison.OrdinalIgnoreCase))
+            {
+                _awaitingStoryContinueAnswer = false;
+                _storyAutoPauseDeadlineUtc = null;
+            }
             else if (string.Equals(actionName, "tv_launch", StringComparison.OrdinalIgnoreCase))
             {
                 string? device = ReadStr("device") ?? "Télé du bas";

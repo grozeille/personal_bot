@@ -117,6 +117,8 @@ internal sealed class MuseSpotifyClient : IDisposable
     private TaskCompletionSource<(string? Code, string? State, string? Error)>? _pendingOAuthTcs;
     private string? _tabletDeviceId;
     private TaskCompletionSource<string>? _tabletReadyTcs;
+    private List<MuseSpotifyItem>? _cachedStories;
+    private DateTime _cachedStoriesUtc = DateTime.MinValue;
     private bool _disposed;
 
     public string ConfigPath => _configPath;
@@ -691,6 +693,51 @@ internal sealed class MuseSpotifyClient : IDisposable
         return chosen;
     }
 
+    /// <summary>
+    /// Récupère le catalogue visuel d'histoires audio enfant (équivalent de la recherche
+    /// Spotify « Histoire Enfant » onglet Podcasts : podcasts + épisodes avec vignettes).
+    /// </summary>
+    public async Task<List<MuseSpotifyItem>> GetKidStoriesCatalogAsync(CancellationToken ct = default)
+    {
+        lock (_stateLock)
+        {
+            if (_cachedStories is { Count: > 0 } && (DateTime.UtcNow - _cachedStoriesUtc) < TimeSpan.FromMinutes(10))
+            {
+                return _cachedStories.ToList();
+            }
+        }
+
+        List<MuseSpotifyItem> shows = await SearchAsync("Histoire Enfant", "show", limit: 10, market: DefaultMarket, ct: ct).ConfigureAwait(false);
+        List<MuseSpotifyItem> episodes = await SearchAsync("Histoire Enfant", "episode", limit: 10, market: DefaultMarket, ct: ct).ConfigureAwait(false);
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var combined = new List<MuseSpotifyItem>();
+        foreach (MuseSpotifyItem item in shows.Concat(episodes))
+        {
+            if (seen.Add(item.Uri))
+            {
+                combined.Add(item);
+            }
+        }
+
+        // Priorise les vignettes avec pochette bien visible
+        combined.Sort((a, b) =>
+        {
+            int imgCmp = (!string.IsNullOrWhiteSpace(b.ImageUrl)).CompareTo(!string.IsNullOrWhiteSpace(a.ImageUrl));
+            return imgCmp != 0 ? imgCmp : 0;
+        });
+
+        if (combined.Count > 0)
+        {
+            lock (_stateLock)
+            {
+                _cachedStories = combined.ToList();
+                _cachedStoriesUtc = DateTime.UtcNow;
+            }
+        }
+        return combined;
+    }
+
     internal static MuseSpotifyItem PickMostRelevantStory(IReadOnlyList<MuseSpotifyItem> candidates, string topic)
     {
         string normTopic = NormalizeText(topic);
@@ -1156,6 +1203,23 @@ internal sealed class MuseSpotifyClient : IDisposable
                     return;
                 }
 
+                if (string.Equals(path, "/stories", StringComparison.OrdinalIgnoreCase))
+                {
+                    List<MuseSpotifyItem> stories = await GetKidStoriesCatalogAsync(ct).ConfigureAwait(false);
+                    var outList = stories.Select(s => new
+                    {
+                        uri = s.Uri,
+                        name = s.Name,
+                        subtitle = s.Subtitle,
+                        type = s.Type,
+                        image = s.ImageUrl,
+                        duration_min = s.DurationMs > 0 ? Math.Max(1, (int)Math.Round(s.DurationMs / 60000.0)) : 0,
+                    }).ToList();
+                    string json = JsonSerializer.Serialize(new { stories = outList });
+                    await WriteHttpResponseAsync(stream, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(json), ct).ConfigureAwait(false);
+                    return;
+                }
+
                 await WriteHttpResponseAsync(stream, 404, "text/plain", Encoding.UTF8.GetBytes("Not Found"), ct).ConfigureAwait(false);
             }
             catch
@@ -1177,47 +1241,92 @@ internal sealed class MuseSpotifyClient : IDisposable
             <title>Spotify Patate</title>
             <style>
               * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-              body {
-                margin: 0; padding: 14px 18px 24px;
+              html, body {
+                margin: 0; padding: 0; height: 100vh; overflow: hidden;
                 background: radial-gradient(circle at top, #102a1d 0%, #070b14 70%);
                 color: #f4f7ff; font-family: 'Segoe UI', system-ui, sans-serif;
                 user-select: none;
               }
+              body {
+                display: flex; flex-direction: column;
+                padding: 12px 16px 14px;
+              }
               .now {
-                display: flex; gap: 16px; align-items: center;
-                background: rgba(18, 28, 44, 0.92);
+                display: flex; gap: 14px; align-items: center; flex-shrink: 0;
+                background: rgba(18, 28, 44, 0.94);
                 border: 1px solid rgba(30, 215, 96, 0.35);
-                border-radius: 20px; padding: 14px;
+                border-radius: 18px; padding: 11px 14px;
               }
               .cover {
-                width: 118px; height: 118px; min-width: 118px; border-radius: 14px;
+                width: 92px; height: 92px; min-width: 92px; border-radius: 12px;
                 object-fit: cover; background: linear-gradient(135deg, #1db954, #143624);
               }
               .meta { flex: 1; min-width: 0; }
-              .title { font-size: 21px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-              .sub { font-size: 15px; color: #9ecbb0; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-              .status { font-size: 13px; color: #7be8a2; margin-top: 6px; }
-              .controls { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+              .title { font-size: 20px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+              .sub { font-size: 14px; color: #9ecbb0; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+              .status { font-size: 12.5px; color: #7be8a2; margin-top: 4px; }
+              .controls { display: flex; gap: 10px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
               button {
-                border: none; border-radius: 14px; padding: 12px 16px;
+                border: none; border-radius: 14px; padding: 10px 15px;
                 font-size: 16px; font-weight: 700; cursor: pointer;
                 background: rgba(255,255,255,0.11); color: #fff;
               }
-              button:active { transform: scale(0.95); }
+              button:active { transform: scale(0.96); }
               .btn-play { background: #1db954; color: #06130b; min-width: 72px; font-size: 18px; }
-              .tabs { display: flex; gap: 8px; margin: 14px 0 10px; flex-wrap: wrap; }
-              .tab { padding: 9px 14px; border-radius: 999px; font-size: 14px; background: rgba(255,255,255,0.09); }
-              .tab.active { background: #1db954; color: #06130b; }
-              .tracks { display: flex; flex-direction: column; gap: 8px; max-height: 46vh; overflow-y: auto; }
-              .track {
-                display: flex; align-items: center; gap: 12px; padding: 10px 12px;
-                border-radius: 14px; background: rgba(20, 30, 48, 0.85);
-                border: 1px solid rgba(255,255,255,0.07); text-align: left; width: 100%;
+              .tabs {
+                display: flex; gap: 9px; margin: 11px 0 10px; flex-wrap: wrap;
+                align-items: center; flex-shrink: 0;
               }
-              .track img { width: 44px; height: 44px; border-radius: 8px; object-fit: cover; background: #1c2c46; }
-              .track .tmeta { flex: 1; min-width: 0; }
-              .track .tn { font-size: 15px; font-weight: 600; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-              .track .ta { font-size: 13px; color: #9db2ce; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+              .tab { padding: 10px 16px; border-radius: 999px; font-size: 15px; background: rgba(255,255,255,0.10); }
+              .tab.active { background: #1db954; color: #06130b; }
+              .tab.story-tab.active { background: #8b5cf6; color: #ffffff; }
+              .tab.action-tab { margin-left: auto; background: rgba(29, 185, 84, 0.22); border: 1px solid rgba(29, 185, 84, 0.55); color: #c7f9d7; }
+              .tab.action-tab.story-action { background: rgba(139, 92, 246, 0.28); border-color: rgba(167, 139, 250, 0.65); color: #ede9fe; }
+              .tracks {
+                flex: 1; min-height: 0; overflow-y: auto;
+                display: grid;
+                grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+                gap: 12px;
+                align-content: start;
+                padding: 2px 4px 14px 2px;
+                -webkit-overflow-scrolling: touch;
+              }
+              .card {
+                display: flex; flex-direction: column; gap: 8px; padding: 10px;
+                border-radius: 16px; background: rgba(20, 30, 48, 0.90);
+                border: 2px solid rgba(255,255,255,0.08); text-align: left; width: 100%;
+                transition: transform 0.08s ease, border-color 0.15s ease;
+              }
+              .card.playing {
+                border-color: #1db954;
+                background: rgba(20, 46, 36, 0.95);
+              }
+              .thumb-wrap {
+                position: relative; width: 100%; aspect-ratio: 1 / 1;
+                border-radius: 12px; overflow: hidden; background: #17243b;
+              }
+              .thumb-wrap img {
+                width: 100%; height: 100%; object-fit: cover; display: block;
+              }
+              .badge {
+                position: absolute; right: 6px; bottom: 6px;
+                background: rgba(7, 11, 20, 0.84); color: #e9d5ff;
+                border: 1px solid rgba(167, 139, 250, 0.55);
+                border-radius: 8px; padding: 2px 7px; font-size: 11.5px; font-weight: 700;
+              }
+              .tmeta { width: 100%; min-width: 0; }
+              .tn {
+                font-size: 14.5px; font-weight: 700; color: #fff; line-height: 1.25;
+                display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+              }
+              .ta {
+                font-size: 12.5px; color: #9db2ce; margin-top: 3px;
+                white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+              }
+              .empty-msg {
+                grid-column: 1 / -1; color: #9db2ce; padding: 28px 12px;
+                text-align: center; font-size: 16px;
+              }
             </style>
             </head>
             <body>
@@ -1243,11 +1352,16 @@ internal sealed class MuseSpotifyClient : IDisposable
             <script>
               const SECRET = {{jsSecret}};
               const DEVICE_NAME = {{jsName}};
+              const DEFAULT_MUSIC_IMG = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231db954'/%3E%3Cstop offset='100%25' stop-color='%23103622'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23g)'/%3E%3Cpath d='M52 80a10 10 0 1 1-6-9.2V40l36-8v38a10 10 0 1 1-6-9.2V45.5l-24 5.3V80z' fill='%23ffffff'/%3E%3C/svg%3E";
+              const DEFAULT_STORY_IMG = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='s' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%238b5cf6'/%3E%3Cstop offset='100%25' stop-color='%232e1065'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23s)'/%3E%3Cpath d='M28 36c11-4 22-4 32 2 10-6 21-6 32-2v48c-11-4-22-4-32 2-10-6-21-6-32-2V36zm32 6v40' stroke='%23ffffff' stroke-width='5' fill='none' stroke-linejoin='round'/%3E%3C/svg%3E";
               let player = null;
               let deviceId = null;
               let curVol = 0.8;
               let playlistsData = [];
-              let activePlIdx = 0;
+              let storiesData = [];
+              let storiesLoaded = false;
+              let activePlIdx = 0; // -1 = onglet Histoires
+              let currentTrackUri = '';
 
               async function fetchToken() {
                 const r = await fetch('/token?s=' + encodeURIComponent(SECRET));
@@ -1255,7 +1369,7 @@ internal sealed class MuseSpotifyClient : IDisposable
                 return j.access_token || '';
               }
 
-              async function playUriOnTablet(uri, isContext, contextUri) {
+              async function playUriOnTablet(uri, isContext, contextUri, isStory) {
                 if (!deviceId) {
                   document.getElementById('status').textContent = 'Lecteur en cours de connexion… réessaie dans 1 s';
                   return;
@@ -1269,7 +1383,7 @@ internal sealed class MuseSpotifyClient : IDisposable
                 const body = isContext
                   ? { context_uri: uri }
                   : (contextUri ? { context_uri: contextUri, offset: { uri: uri } } : { uris: [uri] });
-                document.getElementById('status').textContent = 'Lancement de la lecture…';
+                document.getElementById('status').textContent = isStory ? 'Lancement de l\'histoire…' : 'Lancement de la lecture…';
                 const resp = await fetch('https://api.spotify.com/v1/me/player/play?device_id=' + encodeURIComponent(deviceId), {
                   method: 'PUT',
                   headers: { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' },
@@ -1279,6 +1393,10 @@ internal sealed class MuseSpotifyClient : IDisposable
                   let detail = '';
                   try { detail = await resp.text(); } catch (e) {}
                   document.getElementById('status').textContent = 'Erreur lecture (HTTP ' + resp.status + ')' + (detail ? ' : ' + detail.slice(0, 80) : '');
+                  return;
+                }
+                if (window.patate && window.patate.action) {
+                  window.patate.action(isStory ? 'spotify_story_started' : 'spotify_music_started', { uri: uri });
                 }
               }
 
@@ -1335,11 +1453,13 @@ internal sealed class MuseSpotifyClient : IDisposable
                   if (!state) return;
                   const tr = state.track_window && state.track_window.current_track;
                   if (tr) {
+                    currentTrackUri = tr.uri || '';
                     document.getElementById('title').textContent = tr.name || 'Spotify';
                     const artists = (tr.artists || []).map(a => a.name).join(', ');
                     document.getElementById('sub').textContent = artists || (tr.album && tr.album.name) || '';
                     const img = tr.album && tr.album.images && tr.album.images[0] && tr.album.images[0].url;
                     if (img) document.getElementById('cover').src = img;
+                    highlightPlayingCard();
                   }
                   document.getElementById('btnPlay').textContent = state.paused ? '▶' : '⏸';
                   document.getElementById('status').textContent = state.paused ? 'En pause' : 'En lecture sur la tablette';
@@ -1357,9 +1477,14 @@ internal sealed class MuseSpotifyClient : IDisposable
                 try {
                   const st = await player.getCurrentState();
                   if (!st) {
+                    if (activePlIdx === -1 && storiesData.length > 0) {
+                      const pick = storiesData[Math.floor(Math.random() * storiesData.length)];
+                      await playUriOnTablet(pick.uri, pick.type === 'show', null, true);
+                      return;
+                    }
                     const cur = playlistsData[activePlIdx];
                     if (cur && cur.uri) {
-                      await playUriOnTablet(cur.uri, true);
+                      await playUriOnTablet(cur.uri, true, null, false);
                       return;
                     }
                   }
@@ -1375,11 +1500,56 @@ internal sealed class MuseSpotifyClient : IDisposable
                 if (player) player.setVolume(curVol);
               }
 
+              function highlightPlayingCard() {
+                document.querySelectorAll('.card').forEach(el => {
+                  el.classList.toggle('playing', !!(currentTrackUri && el.dataset.uri === currentTrackUri));
+                });
+              }
+
+              function createTileCard(uri, name, subtitle, image, fallbackImg, badgeText, onClick) {
+                const card = document.createElement('button');
+                card.className = 'card' + (currentTrackUri && uri === currentTrackUri ? ' playing' : '');
+                card.dataset.uri = uri;
+                card.onclick = onClick;
+
+                const wrap = document.createElement('div');
+                wrap.className = 'thumb-wrap';
+                const img = document.createElement('img');
+                img.loading = 'lazy';
+                img.src = image || fallbackImg;
+                img.alt = '';
+                img.onerror = () => { img.onerror = null; img.src = fallbackImg; };
+                wrap.appendChild(img);
+
+                if (badgeText) {
+                  const badge = document.createElement('span');
+                  badge.className = 'badge';
+                  badge.textContent = badgeText;
+                  wrap.appendChild(badge);
+                }
+
+                const meta = document.createElement('div');
+                meta.className = 'tmeta';
+                const tn = document.createElement('div');
+                tn.className = 'tn';
+                tn.textContent = name || '';
+                const ta = document.createElement('div');
+                ta.className = 'ta';
+                ta.textContent = subtitle || '';
+                meta.appendChild(tn);
+                meta.appendChild(ta);
+
+                card.appendChild(wrap);
+                card.appendChild(meta);
+                return card;
+              }
+
               function renderPlaylists() {
                 const tabs = document.getElementById('tabs');
                 const list = document.getElementById('tracks');
                 tabs.innerHTML = '';
                 list.innerHTML = '';
+
                 playlistsData.forEach((pl, i) => {
                   const b = document.createElement('button');
                   b.className = 'tab' + (i === activePlIdx ? ' active' : '');
@@ -1387,36 +1557,105 @@ internal sealed class MuseSpotifyClient : IDisposable
                   b.onclick = () => { activePlIdx = i; renderPlaylists(); };
                   tabs.appendChild(b);
                 });
+
+                const storyTab = document.createElement('button');
+                storyTab.className = 'tab story-tab' + (activePlIdx === -1 ? ' active' : '');
+                storyTab.textContent = 'Histoires';
+                storyTab.onclick = () => {
+                  activePlIdx = -1;
+                  renderPlaylists();
+                  if (!storiesLoaded) loadStories();
+                };
+                tabs.appendChild(storyTab);
+
+                if (activePlIdx === -1) {
+                  if (storiesData.length > 0) {
+                    const randBtn = document.createElement('button');
+                    randBtn.className = 'tab action-tab story-action';
+                    randBtn.textContent = 'Histoire au hasard';
+                    randBtn.onclick = () => {
+                      const pick = storiesData[Math.floor(Math.random() * storiesData.length)];
+                      playUriOnTablet(pick.uri, pick.type === 'show', null, true);
+                    };
+                    tabs.appendChild(randBtn);
+                  }
+                  if (!storiesLoaded) {
+                    const msg = document.createElement('div');
+                    msg.className = 'empty-msg';
+                    msg.textContent = 'Chargement des histoires pour enfants…';
+                    list.appendChild(msg);
+                    return;
+                  }
+                  if (storiesData.length === 0) {
+                    const msg = document.createElement('div');
+                    msg.className = 'empty-msg';
+                    msg.textContent = 'Aucune histoire trouvée — vérifie ta connexion Spotify.';
+                    list.appendChild(msg);
+                    return;
+                  }
+                  storiesData.forEach(st => {
+                    const badge = st.type === 'show'
+                      ? 'Podcast'
+                      : (st.duration_min > 0 ? (st.duration_min + ' min') : 'Épisode');
+                    list.appendChild(createTileCard(
+                      st.uri,
+                      st.name,
+                      st.subtitle,
+                      st.image,
+                      DEFAULT_STORY_IMG,
+                      badge,
+                      () => playUriOnTablet(st.uri, st.type === 'show', null, true)
+                    ));
+                  });
+                  return;
+                }
+
                 const cur = playlistsData[activePlIdx];
                 if (!cur) return;
                 const playAll = document.createElement('button');
-                playAll.className = 'tab';
+                playAll.className = 'tab action-tab';
                 playAll.textContent = '▶ Tout jouer';
-                playAll.onclick = () => playUriOnTablet(cur.uri, true);
+                playAll.onclick = () => playUriOnTablet(cur.uri, true, null, false);
                 tabs.appendChild(playAll);
 
                 (cur.tracks || []).forEach(tr => {
-                  const row = document.createElement('button');
-                  row.className = 'track';
-                  row.onclick = () => playUriOnTablet(tr.uri, false, cur.uri);
-                  row.innerHTML = (tr.image ? '<img src="' + tr.image + '" alt="">' : '') +
-                    '<div class="tmeta"><div class="tn"></div><div class="ta"></div></div>';
-                  row.querySelector('.tn').textContent = tr.name;
-                  row.querySelector('.ta').textContent = tr.subtitle;
-                  list.appendChild(row);
+                  list.appendChild(createTileCard(
+                    tr.uri,
+                    tr.name,
+                    tr.subtitle,
+                    tr.image,
+                    DEFAULT_MUSIC_IMG,
+                    '',
+                    () => playUriOnTablet(tr.uri, false, cur.uri, false)
+                  ));
                 });
                 if (!cur.tracks || cur.tracks.length === 0) {
                   const empty = document.createElement('div');
-                  empty.style.cssText = 'color:#9db2ce;padding:18px 8px;text-align:center;font-size:15px;';
+                  empty.className = 'empty-msg';
                   empty.textContent = 'Appuie sur « ▶ Tout jouer » pour lancer cette playlist.';
                   list.appendChild(empty);
                 }
               }
 
+              function loadStories() {
+                fetch('/stories?s=' + encodeURIComponent(SECRET))
+                  .then(r => r.json())
+                  .then(j => {
+                    storiesData = j.stories || [];
+                    storiesLoaded = true;
+                    if (activePlIdx === -1) renderPlaylists();
+                  })
+                  .catch(() => {
+                    storiesLoaded = true;
+                    if (activePlIdx === -1) renderPlaylists();
+                  });
+              }
+
               fetch('/playlists?s=' + encodeURIComponent(SECRET))
                 .then(r => r.json())
                 .then(j => { playlistsData = j.playlists || []; renderPlaylists(); })
-                .catch(() => {});
+                .catch(() => { renderPlaylists(); });
+              loadStories();
             </script>
             </body>
             </html>
