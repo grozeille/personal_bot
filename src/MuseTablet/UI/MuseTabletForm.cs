@@ -519,6 +519,10 @@ internal sealed class MuseTabletForm : Form
             _renderer.WakeUp(_clock.Elapsed);
             _renderer.UnoTable = table;
         });
+        link.DeviceTools.UnoTurnCompleted += () =>
+        {
+            SuppressFollowUpAfterToolAction("uno_turn");
+        };
 
         link.DeviceTools.EmotionSuggested += emotion => Ui(() =>
         {
@@ -528,12 +532,14 @@ internal sealed class MuseTabletForm : Form
         link.DeviceTools.WebAppRequested += req => Ui(() =>
         {
             _renderer.WakeUp(_clock.Elapsed);
+            SuppressFollowUpAfterToolAction("webapp_opened");
             _ = _webAppOverlay.ShowHtmlAsync(req.Html, req.Title);
         });
 
         link.DeviceTools.WebUrlRequested += req => Ui(() =>
         {
             _renderer.WakeUp(_clock.Elapsed);
+            SuppressFollowUpAfterToolAction("weburl_opened");
             _ = _webAppOverlay.ShowUrlAsync(req.Url, req.Title);
         });
 
@@ -661,16 +667,7 @@ internal sealed class MuseTabletForm : Form
             string a = (action ?? "").Trim().ToLowerInvariant();
             if (a is "play" or "play_story" or "resume" or "next" or "previous" or "prev")
             {
-                _suppressFollowUpUntilUtc = DateTime.UtcNow.AddSeconds(25);
-                _handoffHoldUntilUtc = DateTime.MinValue;
-                Ui(() =>
-                {
-                    _webAppOverlay.TouchActivity();
-                    if (_recording && _isFollowUpListening && !_heardSpeechInRecording)
-                    {
-                        try { _recordCts?.Cancel(); } catch { }
-                    }
-                });
+                SuppressFollowUpAfterToolAction($"spotify_{a}");
             }
         };
         link.DeviceTools.Spotify.LogMessage += AppendLog;
@@ -1001,16 +998,16 @@ internal sealed class MuseTabletForm : Form
                         _handoffHoldUntilUtc = DateTime.MinValue;
                     }
 
-                    bool spotifyPlaybackActive = _spotifyDucking.IsPlaying || DateTime.UtcNow < _suppressFollowUpUntilUtc;
-                    if (spotifyPlaybackActive && !stopNow)
+                    bool actionSuppressesFollowUp = _spotifyDucking.IsPlaying || DateTime.UtcNow < _suppressFollowUpUntilUtc;
+                    if (actionSuppressesFollowUp && !stopNow)
                     {
-                        AppendLog("Follow-up suppressed: Spotify playback active/just launched");
+                        AppendLog("Follow-up suppressed: Spotify / WebApp / Uno turn already handled");
                     }
 
                     bool shouldFollowUp = playedToEnd
                         && !stopNow
                         && !workingHandoff
-                        && !spotifyPlaybackActive
+                        && !actionSuppressesFollowUp
                         && !_faceDown
                         && !_recording
                         && !_agentBusy
@@ -1039,8 +1036,8 @@ internal sealed class MuseTabletForm : Form
                         {
                             if (!_recording)
                             {
-                                bool showWorking = !spotifyPlaybackActive && (_agentBusy || workingHandoff);
-                                if (workingHandoff && !spotifyPlaybackActive)
+                                bool showWorking = !actionSuppressesFollowUp && (_agentBusy || workingHandoff);
+                                if (workingHandoff && !actionSuppressesFollowUp)
                                 {
                                     _lastAgentActivityUtc = DateTime.UtcNow;
                                 }
@@ -3309,6 +3306,24 @@ internal sealed class MuseTabletForm : Form
                     _renderer.CallState = MuseCallState.Idle;
                     ResumeWakeWordIfIdle();
                 });
+            }
+        });
+    }
+
+    private void SuppressFollowUpAfterToolAction(string reason, int seconds = 30)
+    {
+        _suppressFollowUpUntilUtc = DateTime.UtcNow.AddSeconds(seconds);
+        _handoffHoldUntilUtc = DateTime.MinValue;
+        AppendLog($"Follow-up suppressed for {seconds}s after action ({reason})");
+        Ui(() =>
+        {
+            if (_webAppOverlay.IsOpen)
+            {
+                _webAppOverlay.TouchActivity();
+            }
+            if (_recording && _isFollowUpListening && !_heardSpeechInRecording)
+            {
+                try { _recordCts?.Cancel(); } catch { }
             }
         });
     }

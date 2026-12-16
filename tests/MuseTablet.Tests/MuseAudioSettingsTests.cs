@@ -1670,6 +1670,17 @@ public sealed class MuseAudioSettingsTests
         Assert.False(MuseTabletForm.LooksLikeWorkingHandoff("Je regarde ça, tu préfères Passe-Partout ou Pat'Patrouille ?"));
         Assert.False(MuseTabletForm.LooksLikeWorkingHandoff("Il fait 12 degrés et grand soleil aujourd'hui."));
         Assert.Equal(TimeSpan.FromMinutes(10), MuseTabletForm.AppInactivityTimeout);
+
+        // 11. UnoTurnCompleted se déclenche quand Patate joue son tour (pas sur new_game où il demande qui commence)
+        int unoTurnDoneCount = 0;
+        var unoTools = new MuseDeviceTools(appsDirectory: Path.Combine(NewTempDir(), "apps"), rng: new Random(42));
+        unoTools.UnoTurnCompleted += () => unoTurnDoneCount++;
+        using (var d1 = JsonDocument.Parse("""{"players":2}"""))
+            _ = unoTools.TryExecuteAsync("uno.new_game", d1.RootElement, CancellationToken.None).GetAwaiter().GetResult();
+        Assert.Equal(0, unoTurnDoneCount);
+        using (var d2 = JsonDocument.Parse("""{"top_card":"7 rouge"}"""))
+            _ = unoTools.TryExecuteAsync("uno.play_turn", d2.RootElement, CancellationToken.None).GetAwaiter().GetResult();
+        Assert.Equal(1, unoTurnDoneCount);
     }
 
     private static string NewTempDir() =>

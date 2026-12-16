@@ -67,6 +67,7 @@ internal sealed class MuseDeviceTools
     private int _lastProutIndex = -1;
 
     public event Action<UnoTableState?>? UnoTableChanged;
+    public event Action? UnoTurnCompleted; // Patate vient de poser une carte ou piocher -> au tour de l'humain (pas d'écoute de suivi)
     public event Action<string>? EmotionSuggested;
     public event Action<MuseWebAppRequest>? WebAppRequested;
     public event Action<MuseWebUrlRequest>? WebUrlRequested;
@@ -1757,9 +1758,13 @@ internal sealed class MuseDeviceTools
         }
 
         UnoTableChanged?.Invoke(table);
-        if (!turn.NeedsInput && turn.Won)
+        if (!turn.NeedsInput)
         {
-            EmotionSuggested?.Invoke("happy");
+            UnoTurnCompleted?.Invoke();
+            if (turn.Won)
+            {
+                EmotionSuggested?.Invoke("happy");
+            }
         }
 
         return Ok(new Dictionary<string, object?>
@@ -1784,6 +1789,7 @@ internal sealed class MuseDeviceTools
         int handCount;
         int playerCount;
         bool won = false;
+        bool replayedTurn = false;
 
         lock (_unoLock)
         {
@@ -1847,6 +1853,7 @@ internal sealed class MuseDeviceTools
                 tableToPublish = _unoSession.RecordAutoTurn(turn, ts);
                 handCount = turn.HandCount;
                 won = turn.Won;
+                replayedTurn = !turn.NeedsInput;
                 message = $"Oups pardon, je corrige ! {turn.SpokenLine}";
             }
             else
@@ -1856,6 +1863,10 @@ internal sealed class MuseDeviceTools
         }
 
         UnoTableChanged?.Invoke(tableToPublish);
+        if (replayedTurn)
+        {
+            UnoTurnCompleted?.Invoke();
+        }
         if (won)
         {
             EmotionSuggested?.Invoke("happy");
