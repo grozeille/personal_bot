@@ -1633,11 +1633,14 @@ public sealed class MuseAudioSettingsTests
         duck.OnPlayerClosed();
         Assert.False(duck.ConsumeResumeOnConversationEnd(spotifyOpen: false));
 
-        // 8. HTML lecteur expose pause, resume (avec fallback Web API) et l'événement spotify_state
+        // 8. HTML lecteur expose pause, resume (avec fallback Web API), spotify_state, SVG cover (jamais src="") et auto-play sur togglePlay
         string html = MuseSpotifyClient.BuildPlayerHtml("sec123", "Tablette Patate");
         Assert.Contains("__patateSpotifyPause", html);
         Assert.Contains("__patateSpotifyResume", html);
         Assert.Contains("spotify_state", html);
+        Assert.Contains("data:image/svg+xml", html);
+        Assert.DoesNotContain("src=\"\"", html);
+        Assert.Contains("getCurrentState()", html);
 
         // 9. Allowlist OAuth embarquée (Spotify + callback loopback + SSO Google/Apple, bloque hors périmètre)
         Assert.True(MuseWebAppOverlay.IsTrustedSpotifyOAuthHost("https://accounts.spotify.com/authorize?client_id=abc"));

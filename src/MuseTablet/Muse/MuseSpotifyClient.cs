@@ -757,26 +757,86 @@ internal sealed class MuseSpotifyClient : IDisposable
         string? token = await GetValidAccessTokenAsync(ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(token)) return ("Playlist", new List<MuseSpotifyItem>());
 
-        string url = $"https://api.spotify.com/v1/playlists/{Uri.EscapeDataString(pid)}?market={DefaultMarket}&fields=name,tracks.items(track(uri,name,duration_ms,artists(name),album(images)))";
-        using HttpResponseMessage resp = await SendAuthedAsync(HttpMethod.Get, url, token, null, ct).ConfigureAwait(false);
-        if (!resp.IsSuccessStatusCode) return ("Playlist", new List<MuseSpotifyItem>());
-
-        using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
-        JsonElement root = doc.RootElement;
-        string name = TryGetStr(root, "name") ?? "Playlist";
-        var tracks = new List<MuseSpotifyItem>();
-        if (root.TryGetProperty("tracks", out JsonElement trObj) && trObj.ValueKind == JsonValueKind.Object
-            && trObj.TryGetProperty("items", out JsonElement items) && items.ValueKind == JsonValueKind.Array)
+        string? cachedName;
+        lock (_stateLock)
         {
-            foreach (JsonElement entry in items.EnumerateArray())
+            _config.PlaylistNames.TryGetValue(norm, out cachedName);
+        }
+
+        string name = !string.IsNullOrWhiteSpace(cachedName)
+            ? cachedName!
+            : (await FetchPlaylistNameAsync(norm, ct).ConfigureAwait(false) ?? "Playlist");
+
+        if (!string.IsNullOrWhiteSpace(name) && !string.Equals(name, "Playlist", StringComparison.Ordinal))
+        {
+            lock (_stateLock)
             {
-                if (entry.ValueKind != JsonValueKind.Object || !entry.TryGetProperty("track", out JsonElement trEl)) continue;
-                MuseSpotifyItem? item = ParseSingleItem(trEl, "track");
-                if (item is not null) tracks.Add(item);
-                if (tracks.Count >= limit) break;
+                if (!_config.PlaylistNames.TryGetValue(norm, out string? existing) || string.IsNullOrWhiteSpace(existing))
+                {
+                    _config.PlaylistNames[norm] = name;
+                    SaveConfigLocked();
+                }
             }
         }
+
+        int clampedLimit = Math.Clamp(limit, 1, 50);
+        var tracks = new List<MuseSpotifyItem>();
+
+        // API Spotify 2026 : /playlists/{id}/items (avec champ "item"), avec repli legacy /playlists/{id}?fields=... ("tracks.items[].track")
+        string itemsUrl = $"https://api.spotify.com/v1/playlists/{Uri.EscapeDataString(pid)}/items?market={DefaultMarket}&limit={clampedLimit}";
+        using HttpResponseMessage itemsResp = await SendAuthedAsync(HttpMethod.Get, itemsUrl, token, null, ct).ConfigureAwait(false);
+        if (itemsResp.IsSuccessStatusCode)
+        {
+            using JsonDocument doc = JsonDocument.Parse(await itemsResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            ExtractPlaylistEntries(doc.RootElement, tracks, clampedLimit);
+        }
+
+        if (tracks.Count == 0)
+        {
+            string legacyUrl = $"https://api.spotify.com/v1/playlists/{Uri.EscapeDataString(pid)}?market={DefaultMarket}&fields=name,items.items(item(uri,name,type,duration_ms,artists(name),album(images))),tracks.items(track(uri,name,type,duration_ms,artists(name),album(images)))";
+            using HttpResponseMessage legacyResp = await SendAuthedAsync(HttpMethod.Get, legacyUrl, token, null, ct).ConfigureAwait(false);
+            if (legacyResp.IsSuccessStatusCode)
+            {
+                using JsonDocument doc = JsonDocument.Parse(await legacyResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+                JsonElement root = doc.RootElement;
+                string? apiName = TryGetStr(root, "name");
+                if (!string.IsNullOrWhiteSpace(apiName)) name = apiName;
+                if (root.TryGetProperty("items", out JsonElement itemsObj) && itemsObj.ValueKind == JsonValueKind.Object)
+                {
+                    ExtractPlaylistEntries(itemsObj, tracks, clampedLimit);
+                }
+                if (tracks.Count == 0 && root.TryGetProperty("tracks", out JsonElement trObj) && trObj.ValueKind == JsonValueKind.Object)
+                {
+                    ExtractPlaylistEntries(trObj, tracks, clampedLimit);
+                }
+            }
+        }
+
         return (name, tracks);
+    }
+
+    private static void ExtractPlaylistEntries(JsonElement container, List<MuseSpotifyItem> dest, int limit)
+    {
+        if (!container.TryGetProperty("items", out JsonElement items) || items.ValueKind != JsonValueKind.Array)
+        {
+            return;
+        }
+        foreach (JsonElement entry in items.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Object) continue;
+            JsonElement trEl;
+            if (!entry.TryGetProperty("item", out trEl) || trEl.ValueKind != JsonValueKind.Object)
+            {
+                if (!entry.TryGetProperty("track", out trEl) || trEl.ValueKind != JsonValueKind.Object)
+                {
+                    continue;
+                }
+            }
+            string kind = TryGetStr(trEl, "type") ?? "track";
+            MuseSpotifyItem? item = ParseSingleItem(trEl, kind);
+            if (item is not null) dest.Add(item);
+            if (dest.Count >= limit) break;
+        }
     }
 
     public async Task<List<MuseSpotifyDevice>> GetDevicesAsync(CancellationToken ct = default)
@@ -1162,7 +1222,7 @@ internal sealed class MuseSpotifyClient : IDisposable
             </head>
             <body>
             <div class="now">
-              <img class="cover" id="cover" src="" alt="">
+              <img class="cover" id="cover" src="data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231db954'/%3E%3Cstop offset='100%25' stop-color='%23103622'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23g)'/%3E%3Cpath d='M52 80a10 10 0 1 1-6-9.2V40l36-8v38a10 10 0 1 1-6-9.2V45.5l-24 5.3V80z' fill='%23ffffff'/%3E%3C/svg%3E" alt="Pochette">
               <div class="meta">
                 <div class="title" id="title">Spotify Patate</div>
                 <div class="sub" id="sub">Prêt pour la musique et les histoires !</div>
@@ -1195,16 +1255,31 @@ internal sealed class MuseSpotifyClient : IDisposable
                 return j.access_token || '';
               }
 
-              async function playUriOnTablet(uri, isContext) {
-                if (!deviceId) return;
+              async function playUriOnTablet(uri, isContext, contextUri) {
+                if (!deviceId) {
+                  document.getElementById('status').textContent = 'Lecteur en cours de connexion… réessaie dans 1 s';
+                  return;
+                }
+                try { if (player && player.activateElement) await player.activateElement(); } catch (e) {}
                 const tok = await fetchToken();
-                if (!tok) return;
-                const body = isContext ? { context_uri: uri } : { uris: [uri] };
-                await fetch('https://api.spotify.com/v1/me/player/play?device_id=' + encodeURIComponent(deviceId), {
+                if (!tok) {
+                  document.getElementById('status').textContent = 'Session Spotify expirée — reconnecte dans Paramètres';
+                  return;
+                }
+                const body = isContext
+                  ? { context_uri: uri }
+                  : (contextUri ? { context_uri: contextUri, offset: { uri: uri } } : { uris: [uri] });
+                document.getElementById('status').textContent = 'Lancement de la lecture…';
+                const resp = await fetch('https://api.spotify.com/v1/me/player/play?device_id=' + encodeURIComponent(deviceId), {
                   method: 'PUT',
                   headers: { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' },
                   body: JSON.stringify(body)
                 });
+                if (!resp.ok) {
+                  let detail = '';
+                  try { detail = await resp.text(); } catch (e) {}
+                  document.getElementById('status').textContent = 'Erreur lecture (HTTP ' + resp.status + ')' + (detail ? ' : ' + detail.slice(0, 80) : '');
+                }
               }
 
               window.__patateSpotifyPause = function() {
@@ -1276,7 +1351,23 @@ internal sealed class MuseSpotifyClient : IDisposable
                 player.connect();
               };
 
-              function togglePlay() { if (player) player.togglePlay(); }
+              async function togglePlay() {
+                if (!player) return;
+                try { if (player.activateElement) await player.activateElement(); } catch (e) {}
+                try {
+                  const st = await player.getCurrentState();
+                  if (!st) {
+                    const cur = playlistsData[activePlIdx];
+                    if (cur && cur.uri) {
+                      await playUriOnTablet(cur.uri, true);
+                      return;
+                    }
+                  }
+                  await player.togglePlay();
+                } catch (e) {
+                  document.getElementById('status').textContent = 'Erreur lecture : ' + (e && e.message ? e.message : e);
+                }
+              }
               function nextTrack() { if (player) player.nextTrack(); }
               function prevTrack() { if (player) player.previousTrack(); }
               function changeVol(delta) {
@@ -1307,13 +1398,19 @@ internal sealed class MuseSpotifyClient : IDisposable
                 (cur.tracks || []).forEach(tr => {
                   const row = document.createElement('button');
                   row.className = 'track';
-                  row.onclick = () => playUriOnTablet(tr.uri, false);
+                  row.onclick = () => playUriOnTablet(tr.uri, false, cur.uri);
                   row.innerHTML = (tr.image ? '<img src="' + tr.image + '" alt="">' : '') +
                     '<div class="tmeta"><div class="tn"></div><div class="ta"></div></div>';
                   row.querySelector('.tn').textContent = tr.name;
                   row.querySelector('.ta').textContent = tr.subtitle;
                   list.appendChild(row);
                 });
+                if (!cur.tracks || cur.tracks.length === 0) {
+                  const empty = document.createElement('div');
+                  empty.style.cssText = 'color:#9db2ce;padding:18px 8px;text-align:center;font-size:15px;';
+                  empty.textContent = 'Appuie sur « ▶ Tout jouer » pour lancer cette playlist.';
+                  list.appendChild(empty);
+                }
               }
 
               fetch('/playlists?s=' + encodeURIComponent(SECRET))
