@@ -243,9 +243,10 @@ internal sealed class MuseWebAppOverlay : Panel
         {
             Text = "Parler",
             Dock = DockStyle.Right,
-            Width = 128,
+            Width = 148,
             ChipColor = ChipNormal,
             CornerRadius = 14,
+            ShowMicIcon = true,
             Font = new Font("Segoe UI", 11.5f, FontStyle.Regular),
             ForeColor = Color.White,
         };
@@ -294,10 +295,11 @@ internal sealed class MuseWebAppOverlay : Panel
         if (_disposed) return;
         string nextText = listening ? "Écoute…" : (working ? "Patate…" : "Parler");
         Color nextColor = listening ? ChipListening : (working ? ChipWorking : ChipNormal);
-        if (_talkButton.Text != nextText || _talkButton.ChipColor != nextColor)
+        if (_talkButton.Text != nextText || _talkButton.ChipColor != nextColor || _talkButton.MicActive != listening)
         {
             _talkButton.Text = nextText;
             _talkButton.ChipColor = nextColor;
+            _talkButton.MicActive = listening;
         }
     }
 
@@ -1408,6 +1410,7 @@ internal sealed class MuseWebAppOverlay : Panel
     {
         private Color _chipColor = Color.FromArgb(22, 32, 52);
         private bool _pressed;
+        private bool _micActive;
 
         public Color ChipColor
         {
@@ -1416,6 +1419,12 @@ internal sealed class MuseWebAppOverlay : Panel
         }
 
         public int CornerRadius { get; set; } = 14;
+        public bool ShowMicIcon { get; set; }
+        public bool MicActive
+        {
+            get => _micActive;
+            set { if (_micActive != value) { _micActive = value; Invalidate(); } }
+        }
 
         public RoundedChipButton()
         {
@@ -1464,13 +1473,79 @@ internal sealed class MuseWebAppOverlay : Panel
             using var brush = new SolidBrush(fill);
             g.FillPath(brush, path);
 
-            TextRenderer.DrawText(
-                g,
-                Text,
-                Font,
-                ClientRectangle,
-                ForeColor,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            if (ShowMicIcon)
+            {
+                Size textSize = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                const float iconW = 18f;
+                const float gap = 8f;
+                float totalW = iconW + gap + textSize.Width;
+                float startX = (Width - totalW) * 0.5f;
+                DrawMicIcon(g, startX + iconW * 0.5f, Height * 0.5f, ForeColor, _micActive);
+
+                var textRect = new Rectangle(
+                    (int)Math.Round(startX + iconW + gap),
+                    0,
+                    Math.Max(1, Width - (int)Math.Round(startX + iconW + gap) - 6),
+                    Height);
+                TextRenderer.DrawText(
+                    g,
+                    Text,
+                    Font,
+                    textRect,
+                    ForeColor,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            }
+            else
+            {
+                TextRenderer.DrawText(
+                    g,
+                    Text,
+                    Font,
+                    ClientRectangle,
+                    ForeColor,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            }
+        }
+
+        private static void DrawMicIcon(Graphics g, float cx, float cy, Color color, bool active)
+        {
+            using var fill = new SolidBrush(color);
+            using var pen = new Pen(color, 1.9f)
+            {
+                StartCap = LineCap.Round,
+                EndCap = LineCap.Round,
+            };
+
+            // Capsule micro arrondie
+            float capW = 7.4f;
+            float capH = 12.2f;
+            float capX = cx - capW * 0.5f;
+            float capY = cy - 9.2f;
+            using (var capPath = new GraphicsPath())
+            {
+                capPath.AddArc(capX, capY, capW, capW, 180, 180);
+                capPath.AddArc(capX, capY + capH - capW, capW, capW, 0, 180);
+                capPath.CloseFigure();
+                g.FillPath(fill, capPath);
+            }
+
+            // Support en U + pied
+            float arcR = 6.2f;
+            g.DrawArc(pen, cx - arcR, cy - 3.6f, arcR * 2f, arcR * 2f - 1.5f, 15, 150);
+            g.DrawLine(pen, cx, cy + 5.6f, cx, cy + 9.2f);
+            g.DrawLine(pen, cx - 4.2f, cy + 9.2f, cx + 4.2f, cy + 9.2f);
+
+            // Petites ondes sonores en mode écoute active
+            if (active)
+            {
+                using var wavePen = new Pen(Color.FromArgb(215, color), 1.6f)
+                {
+                    StartCap = LineCap.Round,
+                    EndCap = LineCap.Round,
+                };
+                g.DrawArc(wavePen, cx - 10.5f, cy - 8.5f, 6f, 10f, 130, 100);
+                g.DrawArc(wavePen, cx + 4.5f, cy - 8.5f, 6f, 10f, -50, 100);
+            }
         }
     }
 }
