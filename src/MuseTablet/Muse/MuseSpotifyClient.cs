@@ -1309,12 +1309,68 @@ internal sealed class MuseSpotifyClient : IDisposable
               .cover {
                 width: 92px; height: 92px; min-width: 92px; border-radius: 12px;
                 object-fit: cover; background: linear-gradient(135deg, #1db954, #143624);
+                cursor: pointer; transition: transform 0.15s ease, box-shadow 0.2s ease;
               }
+              .cover:active { transform: scale(0.96); }
               .meta { flex: 1; min-width: 0; }
               .title { font-size: 20px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
               .sub { font-size: 14px; color: #9ecbb0; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
               .status { font-size: 12.5px; color: #7be8a2; margin-top: 4px; }
               .controls { display: flex; gap: 10px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+              .btn-exit-fs {
+                display: none; margin-top: 18px; align-self: flex-start;
+                padding: 13px 22px; border-radius: 999px; font-size: 16px;
+                background: rgba(255,255,255,0.14); border: 1px solid rgba(255,255,255,0.22); color: #eef5ff;
+              }
+              body.fullscreen {
+                padding: 20px 28px;
+                justify-content: center;
+              }
+              body.fullscreen .tabs,
+              body.fullscreen .tracks {
+                display: none;
+              }
+              body.fullscreen .now {
+                flex: 1;
+                gap: 38px;
+                padding: 28px 36px;
+                border-radius: 28px;
+                background: radial-gradient(circle at 24% 50%, rgba(29, 185, 84, 0.20), rgba(14, 22, 38, 0.96) 62%);
+                border-color: rgba(30, 215, 96, 0.45);
+              }
+              body.fullscreen .cover {
+                width: min(68vh, 460px);
+                height: min(68vh, 460px);
+                min-width: min(68vh, 460px);
+                border-radius: 26px;
+                box-shadow: 0 22px 60px rgba(0, 0, 0, 0.65), 0 0 0 2px rgba(255, 255, 255, 0.12);
+              }
+              body.fullscreen .meta {
+                display: flex; flex-direction: column; justify-content: center;
+              }
+              body.fullscreen .title {
+                font-size: 32px; line-height: 1.2;
+                white-space: normal; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+              }
+              body.fullscreen .sub {
+                font-size: 20px; margin-top: 10px; white-space: normal;
+                display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+              }
+              body.fullscreen .status {
+                font-size: 15px; margin-top: 12px;
+              }
+              body.fullscreen .controls {
+                margin-top: 22px; gap: 14px;
+              }
+              body.fullscreen .controls button {
+                padding: 16px 22px; font-size: 22px; border-radius: 18px;
+              }
+              body.fullscreen .controls .btn-play {
+                min-width: 96px; font-size: 26px;
+              }
+              body.fullscreen .btn-exit-fs {
+                display: inline-flex; align-items: center; gap: 8px;
+              }
               button {
                 border: none; border-radius: 14px; padding: 10px 15px;
                 font-size: 16px; font-weight: 700; cursor: pointer;
@@ -1380,7 +1436,7 @@ internal sealed class MuseSpotifyClient : IDisposable
             </head>
             <body>
             <div class="now">
-              <img class="cover" id="cover" src="data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231db954'/%3E%3Cstop offset='100%25' stop-color='%23103622'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23g)'/%3E%3Cpath d='M52 80a10 10 0 1 1-6-9.2V40l36-8v38a10 10 0 1 1-6-9.2V45.5l-24 5.3V80z' fill='%23ffffff'/%3E%3C/svg%3E" alt="Pochette">
+              <img class="cover" id="cover" onclick="toggleFullscreen()" title="Appuie pour agrandir / réduire" src="data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231db954'/%3E%3Cstop offset='100%25' stop-color='%23103622'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23g)'/%3E%3Cpath d='M52 80a10 10 0 1 1-6-9.2V40l36-8v38a10 10 0 1 1-6-9.2V45.5l-24 5.3V80z' fill='%23ffffff'/%3E%3C/svg%3E" alt="Pochette">
               <div class="meta">
                 <div class="title" id="title">Spotify Patate</div>
                 <div class="sub" id="sub">Prêt pour la musique et les histoires !</div>
@@ -1392,6 +1448,7 @@ internal sealed class MuseSpotifyClient : IDisposable
                   <button onclick="changeVol(-0.12)">🔉</button>
                   <button onclick="changeVol(0.12)">🔊</button>
                 </div>
+                <button class="btn-exit-fs" id="btnExitFs" onclick="setFullscreen(false)">← Voir les playlists &amp; histoires</button>
               </div>
             </div>
             <div class="tabs" id="tabs"></div>
@@ -1415,6 +1472,42 @@ internal sealed class MuseSpotifyClient : IDisposable
               let storiesLoaded = false;
               let activePlIdx = 0; // -1 = onglet Histoires
               let currentTrackUri = '';
+              let isPlayingNow = false;
+              let isFullscreen = false;
+              let autoFsTimer = null;
+              const AUTO_FS_DELAY_MS = 10000;
+
+              function clearAutoFullscreenTimer() {
+                if (autoFsTimer) {
+                  clearTimeout(autoFsTimer);
+                  autoFsTimer = null;
+                }
+              }
+
+              function scheduleAutoFullscreenIfPlaying() {
+                clearAutoFullscreenTimer();
+                if (isPlayingNow && !isFullscreen) {
+                  autoFsTimer = setTimeout(() => {
+                    if (isPlayingNow && !isFullscreen) {
+                      setFullscreen(true);
+                    }
+                  }, AUTO_FS_DELAY_MS);
+                }
+              }
+
+              function setFullscreen(on) {
+                isFullscreen = !!on;
+                document.body.classList.toggle('fullscreen', isFullscreen);
+                if (isFullscreen) {
+                  clearAutoFullscreenTimer();
+                } else {
+                  scheduleAutoFullscreenIfPlaying();
+                }
+              }
+
+              function toggleFullscreen() {
+                setFullscreen(!isFullscreen);
+              }
 
               async function fetchToken() {
                 const r = await fetch('/token?s=' + encodeURIComponent(SECRET));
@@ -1510,9 +1603,17 @@ internal sealed class MuseSpotifyClient : IDisposable
                     document.getElementById('title').textContent = tr.name || 'Spotify';
                     const artists = (tr.artists || []).map(a => a.name).join(', ');
                     document.getElementById('sub').textContent = artists || (tr.album && tr.album.name) || '';
-                    const img = tr.album && tr.album.images && tr.album.images[0] && tr.album.images[0].url;
-                    if (img) document.getElementById('cover').src = img;
+                    const imgs = (tr.album && tr.album.images) || [];
+                    const bestImg = imgs.reduce((best, cur) => (!best || (cur.width || 0) > (best.width || 0)) ? cur : best, null);
+                    if (bestImg && bestImg.url) document.getElementById('cover').src = bestImg.url;
                     highlightPlayingCard();
+                  }
+                  const wasPlaying = isPlayingNow;
+                  isPlayingNow = !state.paused;
+                  if (isPlayingNow && !wasPlaying && !isFullscreen) {
+                    scheduleAutoFullscreenIfPlaying();
+                  } else if (!isPlayingNow) {
+                    clearAutoFullscreenTimer();
                   }
                   document.getElementById('btnPlay').textContent = state.paused ? '▶' : '⏸';
                   document.getElementById('status').textContent = state.paused ? 'En pause' : 'En lecture sur la tablette';
@@ -1826,12 +1927,20 @@ internal sealed class MuseSpotifyClient : IDisposable
               }
 
               document.getElementById('tracks').addEventListener('scroll', function() {
+                if (isPlayingNow && !isFullscreen) scheduleAutoFullscreenIfPlaying();
                 if (this.scrollTop + this.clientHeight < this.scrollHeight - 280) return;
                 if (activePlIdx === -1) {
                   if (storiesHasMore && !storiesLoading) loadMoreStories();
                 } else if (activePlIdx >= 0) {
                   loadMorePlaylistTracks(activePlIdx);
                 }
+              });
+
+              document.getElementById('tabs').addEventListener('pointerdown', function() {
+                if (isPlayingNow && !isFullscreen) scheduleAutoFullscreenIfPlaying();
+              });
+              document.getElementById('tracks').addEventListener('pointerdown', function() {
+                if (isPlayingNow && !isFullscreen) scheduleAutoFullscreenIfPlaying();
               });
 
               fetch('/playlists?s=' + encodeURIComponent(SECRET))

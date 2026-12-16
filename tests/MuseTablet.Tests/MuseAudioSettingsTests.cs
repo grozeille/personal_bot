@@ -1646,6 +1646,9 @@ public sealed class MuseAudioSettingsTests
         Assert.Contains("&offset=", html);
         Assert.Contains("loadMoreStories", html);
         Assert.Contains("loadMorePlaylistTracks", html);
+        Assert.Contains("toggleFullscreen()", html);
+        Assert.Contains("AUTO_FS_DELAY_MS = 10000", html);
+        Assert.Contains("btnExitFs", html);
         Assert.Contains("Histoires", html);
         Assert.Contains("spotify_story_started", html);
         Assert.Contains("aspect-ratio: 1 / 1", html);
