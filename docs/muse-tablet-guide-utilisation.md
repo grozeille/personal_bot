@@ -1,0 +1,123 @@
+# MuseTablet (« Patate ») — Guide des fonctionnalités et invariants UX
+
+> Guide fonctionnel à double usage : mode d'emploi quotidien pour la famille **et** carte de contexte rapide pour tout LLM ou développeur intervenant sur le projet (déclencheurs voix/tactile, outils Muse associés et **invariants à ne jamais régresser**).  
+> Voir aussi : [Architecture et décisions d'implantation](muse-tablet-architecture-et-suivi.md).
+
+---
+
+## 1. Voix, réveil « Hey Patate » et conversations
+
+- **Déclencheurs** :
+  - **À la voix** : dire *« Hey Patate »* (détection locale ONNX continue sur le micro interne Intel SST).
+  - **Au tactile** : tap court sur le visage EVE, ou clic sur le bouton **Parler** (icône micro en haut à droite des overlays Web/Spotify).
+- **Transcription (STT) & voix** :
+  - Chaîne automatique configurable dans **Paramètres → STT** : serveur PC local Whisper CUDA (`MuseSttServer`) ↔ Meta Voice ASR (avec compteur & plafond quotidien) → fallback WAV natif Muse.
+  - Patate répond toujours avec la **même voix Muse** (pitch `1.28x`), y compris en secours via `VoiceRepeat` si Muse répond en texte seul. Le texte affiché est nettoyé (suppression du markdown `**` et des caractères de contrôle).
+- **Gestes & capteurs sur le visage EVE** :
+  - **Caresser** l'écran → `Love` + son `wow` ; **chatouiller** → `Laugh` + `giggle`.
+  - **Secouer** la tablette → `Dizzy` + `oops`.
+  - **Retourner face contre table** → `Sleep` + mode silencieux.
+  - **Pièce sombre** (`< 5 lux` pendant 12 s) → `Sleep` doux (réveillable au tap ou à la voix) ; retour lumière (`≥ 15 lux`) → `Happy`.
+  - **Caméra** : bouton photo en barre haute ou demande vocale (`camera.capture`).
+- **Invariants UX à préserver** :
+  - Session enfant isolée (`sideChatSessionId` + `guide.md` ≤ 4096 o) : Patate ne doit **jamais** accéder aux emails, agenda ou Drive du parent.
+  - Si Muse lance une tâche asynchrone (*« je regarde et je te reviens »*, `task.status` actif), **ne pas ouvrir l'écoute de suivi** et différer les routines (75 s) pour éviter toute interruption (`Interrupted`).
+  - L'écoute de suivi est **coupée** après le lancement d'une musique/histoire Spotify, d'une mini-app/URL Web, d'un tour Uno joué, ou d'un `conversation.stop` / *« bye bye »*. Elle reste active après une question de Muse (12 s) ou une réponse conversationnelle simple (7,5 s).
+
+---
+
+## 2. Spotify — Musique & Histoires (mode lecture seule)
+
+- **Exemples vocaux** :
+  - *« Mets de la musique »* / *« Mets ma playlist KPOP »* → `spotify.play`
+  - *« Raconte-moi une histoire »* (choisit au hasard dans *Histoire Enfant*) ou *« Mets une histoire de Passe-Partout »* → `spotify.play_story`
+  - *« Pause »*, *« Suivant »*, *« Baisse le volume »* → `spotify.control`
+  - *« Ajoute cette playlist aux favoris »* / *« Quelles sont mes playlists ? »* / *« Supprime cette playlist »* → `spotify.add_favorite_playlist`, `spotify.list_favorite_playlists`, `spotify.remove_favorite_playlist`
+- **Interface tactile (overlay `WebView2`)** :
+  - **Onglets** : playlists favorites locales (`KPOP`, `Mayssam`, etc.) + onglet **`Histoires`** (*Histoire Enfant* + bouton *Histoire au hasard*).
+  - **Grille visuelle** : grandes vignettes carrées (~150×150 px) avec **pagination infinie au scroll** sur les histoires et sur les playlists.
+  - **Mode plein écran automatique** : bascule avec fondu fluide au bout de **30 s** pendant la lecture (ou au clic sur la pochette), affichant la pochette en grand et les contrôles essentiels ; retour par clic sur la pochette ou `← Voir les playlists & histoires`.
+  - **Volume** : boutons `🔉` / `%` / `🔊` (pas de 8 %), niveau persisté dans `spotify.json` (synchronisé avec la voix) pour rester équilibré face à la voix de Patate.
+- **Invariants UX à préserver** :
+  - **Lecture seule stricte** : OAuth PKCE sans `CLIENT_SECRET` et sans aucun scope `playlist-modify-*` ; les playlists du compte Spotify parent ne peuvent jamais être altérées (les favoris sont stockés localement dans `spotify.json`, max 16).
+  - **OAuth embarqué** : la connexion Spotify s'ouvre dans `MuseWebAppOverlay` (jamais dans un navigateur externe qui serait caché par le kiosk `TopMost`).
+  - **Timer d'histoire 30 min** : toute histoire lancée (voix ou onglet `Histoires`) s'arrête après 30 min et demande *« Veux-tu continuer ? »* ; sans réponse, la lecture reste en pause.
+  - **Ducking conversationnel** : dire *« Hey Patate »* ou toucher **Parler** met Spotify en pause automatiquement ; à la fin de l'échange, la lecture reprend automatiquement (sauf si l'utilisateur a demandé `pause`, changé de piste ou atteint le timer 30 min).
+  - **Démarrage à froid Atom** : conserver le budget d'attente SDK `28 s` / `link.invoke` `45 s`.
+  - **API 2026** : lire les pistes via `/v1/playlists/{id}/items` (`entry.item`, avec repli `entry.track`).
+
+---
+
+## 3. Mini-apps interactives, navigation Web enfant & médias
+
+- **Mini-apps Web (`ui.show_html`, `ui.save_app`, `ui.list_apps`, `ui.open_app`, `ui.get_logs`)** :
+  - Patate peut générer, sauvegarder et rouvrir des mini-jeux/apps HTML interactives dans `WebView2`, avec résolution transparente des assets `sandbox://` et `/media/raw/` via le proxy `musefs.musetablet.local`.
+  - Après ouverture d'une mini-app, Muse peut appeler `ui.get_logs` pour lire les erreurs console JS et se corriger.
+- **Navigation Web sécurisée (`ui.open_url`)** :
+  - Permet d'ouvrir un site Web adapté (ex. mini-jeu en ligne) avec bouton **Retour** dans la barre supérieure.
+  - **Filtrage enfant (Option 1)** : bloque les contenus adultes/inappropriés et **bloque volontairement tout streaming vidéo** (YouTube, Netflix, Twitch, etc.) sans imposer de blocage 403 hors-ligne qui casserait les webapps.
+- **Images & vidéos (`ui.show_image`, `ui.show_video`, `ui.close`)** :
+  - Affichage plein cadre sur fond noir. Option `keep_open=true` pour garder une image affichée (modèle de dessin/coloriage) sans minuterie courte.
+- **Invariants UX à préserver** :
+  - **Retour automatique au visage EVE** en cas d'inactivité : **10 min** pour Spotify en pause, WebApps, URLs Web et Paramètres ; **30 min** pour les images épinglées (`keep_open=true`) et le jeu de Uno ; **jamais** pendant une lecture Spotify en cours.
+  - Ne jamais laisser l'écoute de suivi ouverte juste après le lancement d'une WebApp ou d'une URL.
+
+---
+
+## 4. Jeu de Uno natif
+
+- **Outils Muse** : `uno.new_game`, `uno.set_players`, `uno.play_turn`, `uno.undo_turn`, `uno.end_game`.
+- **Usage** : partie jouée sur la table native SkiaSharp avec atlas de cartes réel ; bouton `Ranger Uno` en barre haute.
+- **Invariants UX à préserver** :
+  - Muse doit **toujours** utiliser les outils natifs `uno.*` et jamais générer un Espace HTML Uno.
+  - Quand Patate vient de jouer son tour (`UnoTurnCompleted`), **ne pas laisser le micro en écoute de suivi** (c'est au joueur humain de jouer puis de rappeler Patate). En revanche, l'écoute de suivi reste active juste après `uno.new_game` (pour annoncer le jeu / les joueurs).
+  - La table Uno bénéficie du délai d'inactivité étendu à **30 min** avant retour au visage.
+
+---
+
+## 5. Impression & mode coloriage
+
+- **Outil Muse** : `printer.print_image` (format US Letter couleur sur l'imprimante Windows de la tablette).
+- **Usage** :
+  - *« Imprime cette image »* : imprime en couleur avec détection automatique **portrait / paysage** selon le ratio de l'image.
+  - *« Imprime la version coloriage »* : convertit d'abord l'image en dessin au trait noir et blanc adapté au coloriage avant d'imprimer.
+- **Invariant UX à préserver** :
+  - Ne jamais réciter ni afficher du base64 à l'oral ou à l'écran lors de la préparation/impression d'une image.
+
+---
+
+## 6. Chromecast & Google TV (« Télé du haut » / « Télé du bas »)
+
+- **Caster une image (`cast.list_devices`, `cast.show_image`, `cast.stop`)** :
+  - Permet d'afficher une image de Patate directement sur *Télé du haut* ou *Télé du bas* en Google Cast v2 natif (en filtrant les groupes Cast parasites).
+- **Contrôle Google TV via ADB (`tv.now_playing`, `tv.launch_show`)** :
+  - **Détection de lecture** : identifie l'application et le contenu en cours (notamment YouTube enfant) via `dumpsys media_session`.
+  - **Lancement direct** : ouvre une série/épisode sur **Netflix** ou **Crunchyroll** directement sur la TV par deep-link ADB.
+- **Invariant UX à préserver** :
+  - Sur Netflix, privilégier le **profil enfant** (et non le profil adulte).
+
+---
+
+## 7. Routines & boîte à messages différés (`inbox`)
+
+- **Routines génériques (`routine.list`, `routine.set`, `routine.delete`)** :
+  - **Planifiées (`schedule`)** : ex. *Briefing du matin* à `07:15`, expirant à `08:00` (heure d'école), avec garde chambre sombre et détection de présence.
+  - **Événementielles (`tv_youtube`)** : déclenchées automatiquement lorsqu'une vidéo YouTube enfant est détectée sur la TV pour proposer une alternative plus intéressante.
+  - Chaque routine peut soit **parler immédiatement**, soit **mettre son message en file d'attente** (`inbox`).
+- **Boîte à messages (`inbox.list`, `inbox.add`, `inbox.consume`)** :
+  - Lorsqu'un ou plusieurs messages attendent, EVE affiche un **indicateur visuel orange clignotant** qui invite à cliquer.
+  - Si personne ne clique mais qu'une discussion a lieu, Patate propose à la fin : *« J'ai des messages pour toi, veux-tu les écouter ? »*.
+- **Invariant UX à préserver** :
+  - Ne jamais réintroduire de routine hardcodée qui incite proactivement à allumer la TV hors demande ou hors événement `tv_youtube`.
+
+---
+
+## 8. Paramètres tactiles & maintenance
+
+- **Accès** : icône **engrenage** en haut à droite du visage EVE, ou à la voix (*« montre-moi les paramètres »* → `ui.show_settings`).
+- **4 onglets natifs SkiaSharp** :
+  1. **Audio** : choix Speaker (A2DP) / Micro (Intel SST) à chaud avec refresh auto `WM_DEVICECHANGE`, boutons *Tester le son*, *Reset audio* (`--reset-audio` sans UAC), *Reconnecter* et *MAJ Velopack* (`P:\MuseMaj`).
+  2. **STT** : ordre des fournisseurs (PC Whisper CUDA ↔ Meta Voice ASR), affichage de la conso / quota Meta ASR, test wake word.
+  3. **Routines** : liste des routines actives, bannière des messages en attente, suppression sécurisée en **2 taps**.
+  4. **Spotify** : connexion OAuth PKCE embarquée (avec bouton *Coller* pour le `Client ID`), liste scrollable des playlists favorites avec boutons **Lire** et **Suppr** (2 taps) et noms mis en cache.
+- **Sortie de l'application** : bouton `×` en haut à gauche en **double-tap** (évite les fermetures accidentelles par un enfant).

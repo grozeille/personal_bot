@@ -1,106 +1,185 @@
-# MuseTablet — Architecture, problèmes résolus et reste à faire
+# MuseTablet — Architecture, décisions d'implantation et suivi
 
-> Document de synthèse et de reprise pour la branche `grozeille/muse-charm` (état au commit `863bb87` + travail non commité du 11 décembre 2026 : panneau Paramètres, MAJ NAS Velopack).
-
-## 1. Cible et périmètre
-
-- **Appareil** : Dell Venue 8 Pro 5830 (`DESKTOP-T1C6RA8`, IP locale `192.168.0.52`, SSH `mathi@192.168.0.52`, clé `~/.ssh/id_robot_ed25519`), Windows 10 **32 bits (`win-x86`)**, Intel Atom Z3745D (4 cœurs), 2 Go RAM, Edge WebView2 `x86` installé, 7 capteurs WinRT (`HID\SMO91D0`), Bluetooth 4.0/BLE Central uniquement (`IsPeripheralRoleSupported=False`).
-- **Exécutable** : `src/MuseTablet/MuseTablet.csproj` compilé en single-file autonome `win-x86` (`publish-musetablet/MuseTablet.exe`), déployé dans `C:\Users\mathi\MuseTablet\MuseTablet.exe`, autostart Windows configuré (`MuseTablet.lnk`) + raccourci Bureau `Patate (MuseTablet).lnk`. Cible Velopack après migration : `%LOCALAPPDATA%\MuseTablet\MuseTablet.exe` installé par `Setup.exe` (voir §2.5).
-- **NAS** : lecteur `P:` monté au même chemin sur le PC et la tablette ; flux Velopack `P:\MuseMaj` (MuseTablet) à côté du flux historique `P:\RobotMaj` (TabletApp).
-- **Contrainte de repo** : `src/TabletApp/` et `src/LocalVoiceServer/` n'ont jamais été modifiés (réutilisation uniquement par `<Compile Include>` / `<EmbeddedResource>` dans `MuseTablet.csproj`). Le nouveau code Muse (panneau Paramètres, prefs audio, updater) est volontairement **sans couplage** `TabletApp` pour faciliter le §4.3.
+> Document de référence technique et de reprise pour la branche `grozeille/muse-charm` (mis à jour le **16 décembre 2026**, basé sur le commit `438114a`).  
+> Voir aussi : [Guide d'utilisation des fonctionnalités (voix, tactile, invariants UX)](muse-tablet-guide-utilisation.md) et [README technique `src/MuseTablet`](../src/MuseTablet/README.md).
 
 ---
 
-## 2. Choix d'architecture retenus
+## 1. Cible, périmètre et contraintes
 
-### 2.1 Client natif Meta Muse 100 % C# (zéro Python / WSL sur la tablette)
-- **Transport chiffré natif** (`src/MuseTablet/Protocol/` : `X25519`, `NoiseXX`, `NoiseProto`, `NoiseTransport`) : réimplémentation pure C# du tunnel `Noise_XX_25519_AESGCM_SHA256` sur WebSocket vers la VM Meta Muse (`wss://hatch.metaaivm.com/v1/noise`).
-- **Appairage BLE** : comme la puce Bluetooth de la Dell ne supporte pas le rôle périphérique BLE, l'appairage initial se fait une seule fois depuis le PC via WSL (`Appairer-MuseWsl.ps1`), puis `pairing.json`, `identity.json` et `sdk_token` sont copiés dans `%LOCALAPPDATA%\MuseTablet\`.
-- **Token rotatif** : ne jamais lancer `MuseTablet.exe` sur le PC avec une copie du `pairing.json` de la tablette (le `refresh_token` est à usage unique). `MuseApiClient` rafraîchit proactivement le token toutes les 12 h.
-- **Session enfant isolée (« Patate »)** : discussion dédiée (`sideChatSessionId` déterministe) + règles strictes dans `MuseCredentialStore.DefaultGuideMarkdown` (≤ 4096 octets UTF-8) interdisant à Muse d'accéder aux emails, Google Calendar/Tasks/Drive et autres conversations, et imposant la personnalité Patate. Le guide expose `ui.show_settings` ; les `guide.md` gérés par l'app mais antérieurs sont migrés automatiquement, les guides personnalisés sont préservés tels quels.
-
-### 2.2 Pipeline vocal & wake word « Hey Patate » 100 % local
-- **Micro 16 kHz unique et continu** (`MuseWakeWordListener.cs`) : un seul `WaveInEvent` 16 kHz mono ouvert en continu, avec routage purement logiciel (`ModeWakeWord` / `ModeRecording` / `ModeMuted`) pour éviter les erreurs WinMM `AlreadyAllocated` du pilote Intel SST.
-- **Détection ONNX native** (`OpenWakeWordEngine.cs`) : pipeline `melspectrogram.onnx` → `embedding_model.onnx` → `hey_patate.onnx` (fenêtre glissante ~1,96 s évaluée toutes les 80 ms) avec gain doux `2.4x`, `threshold = 0.52`, `patience = 2` (2 trames consécutives).
-- **Audit des déclenchements** : tampon circulaire RAM de 2,56 s (zéro écriture disque au repos), sauvegardé uniquement au déclenchement dans `%LOCALAPPDATA%\MuseTablet\wake-debug\wake_YYYYMMDD_HHmmss_<score>.wav` (rotation max 10 fichiers).
-- **Conversation fluide** : envoi de la note vocale WAV sur `/chat/stream` + flux temps réel `/chat/subscribe` + téléchargement TTS MP3 `/voice/tts-stream` avec pitch shift `1.28x` (`robotMix = 0`). Écoute de suivi automatique après chaque réponse (`12 s` après une question, `7,5 s` sinon), interrompue immédiatement par l'outil `conversation.stop`, un « bye bye » ou le silence.
-- **Sélection speaker/micro persistée** (`MuseAudioPrefs.cs`) : préférence utilisateur dans `%LOCALAPPDATA%\MuseTablet\audio-prefs.json`, résolution exact → inclusion → sélection auto (micro interne `Intel SST`, sortie Bluetooth **Stereo A2DP**, jamais `Hands-Free`/`Headset` sauf choix explicite), avec repli auto silencieux si le périphérique préféré est absent (Bluetooth débranché).
-
-### 2.3 Visage EVE, capteurs, UI et mini-apps Web
-- **Visage EVE SkiaSharp** (`MuseCanvasRenderer.cs`) : réutilisation de `FacePainter` / `SvgFaceLoader` + contrôleurs clignement, regard, expressions (`11-thinking` pendant la réflexion), sommeil par inactivité, sommeil automatique dans le noir (`LightSensor` < 5 lux pendant 12 s → `Sleep`, ≥ 15 lux → réveil `Happy`), mode silencieux face contre table, chatouille (`Laugh` + `giggle`), caresse (`Love` + `wow`), secousse (`Dizzy` à `0.95 g` + `oops`), réactions chargeur/batterie faible.
-- **Mini-apps Web interactives & médias** (`MuseWebAppOverlay.cs`) : `WebView2` intégré (header noir + boutons arrondis bleu foncé pour parler / revenir au visage), préchauffé de manière asynchrone 15 s après le boot. Proxy `musefs.musetablet.local` + cache disque `%LOCALAPPDATA%\MuseTablet\musefs-cache\` + préchargement en arrière-plan pour résoudre les assets `sandbox://` et `/media/raw/` via le tunnel Noise_XX. Support des overlays image (ajustés en hauteur sur fond noir, fermeture au clic ou minuterie) et lecture vidéo.
-- **Outils locaux exposés via `link.register` (`MuseDeviceTools.cs`)** : `face.set_expression`, `device.time`, `device.location`, `device.weather`, `sound.play` (`prout` aléatoire, etc.), `camera.capture` (+ bouton photo tactile), `uno.*` (jeu de Uno natif avec atlas de cartes), `ui.show_html` / `ui.close` / `ui.show_image` / `ui.show_video`, `ui.show_settings` (panneau Paramètres à la voix), `conversation.stop`, et `head.gesture` / `head.move` (tête motorisée Raspberry Pi via `MuseHeadController.cs`).
-- **Barre haute réduite + panneau Paramètres** (`MuseCanvasRenderer.cs`, `MuseSettingsPanel.cs`) : barre = `×` (double-tap), pastille en ligne, photo, **engrenage** (Paramètres) + bouton contextuel `Fermer`/`Ranger Uno` ; switch de visage tactile supprimé (EVE uniquement, `--avatar`/`V` réservés au dev). Le panneau Paramètres SkiaSharp regroupe 2 colonnes scrollables Speakers/Micros (bascule à chaud, refresh auto via `WM_DEVICECHANGE` anti-rebond 0,5 s), les boutons `Tester le son` / `Reset audio` / `Reconnecter` et le bouton MAJ Velopack pleine largeur.
-
-### 2.4 Récupération audio 100 % pur .NET (zéro `.ps1` sur la tablette)
-- **Niveau 1** (< 0,4 s, sans admin) : dé-mute / volume CoreAudio (`MMDeviceEnumerator`) + fermeture/réouverture WinMM.
-- **Niveau 2** (~8 s, sans UAC) : tâche planifiée `SYSTEM` `MuseTabletResetAudio` exécutant `MuseTablet.exe --reset-audio`, qui désactive la veille D3 d'Intel SST dans le registre, arrête `Audiosrv`, cycle `Intel SST Audio Device (WDM)` et `Realtek I2S Audio Codec` via `cfgmgr32.dll`, puis redémarre `Audiosrv`.
-
-### 2.5 Mise à jour OTA via NAS (Velopack)
-- **Côté tablette** (`MuseUpdater.cs`, `Velopack 1.2.161`, `VelopackApp.Build().Run()` en tête de `Program.cs`) : flux `SimpleFileSource` sur `P:\MuseMaj` (surchargé par `--update-source`), vérification silencieuse toutes les 5 min (NAS hors-ligne = on garde la version courante), bouton MAJ dans le panneau Paramètres avec progression (`Téléchargement N %…`), redémarrage auto par Velopack après application.
-- **Côté PC** (`Publier-MuseMaj.ps1 -Version x.y.z`) : `dotnet test` (sauf `-SkipTests`) → `dotnet publish win-x86` → `vpk pack -u MuseTablet -e MuseTablet.exe` → copie vers `P:\MuseMaj` + contrôle de `releases.win.json`. Version strictement croissante à chaque publication.
-- **Migration initiale (1 fois)** : après la 1re publication, lancer `P:\MuseMaj\Setup.exe` sur la tablette puis repointer `MuseTablet.lnk` (démarrage) vers `%LOCALAPPDATA%\MuseTablet\MuseTablet.exe` ; l'exe historique `C:\Users\mathi\MuseTablet\` reste déployable via SSH jusque-là.
+- **Appareil cible** : Dell Venue 8 Pro 5830 (`DESKTOP-T1C6RA8`, IP locale `192.168.0.52`, SSH `mathi@192.168.0.52`, clé `~/.ssh/id_robot_ed25519`), Windows 10 **32 bits (`win-x86`)**, Intel Atom Z3745D (4 cœurs), 2 Go RAM, Edge WebView2 `x86` installé, 7 capteurs WinRT (`HID\SMO91D0`), Bluetooth 4.0/BLE Central uniquement (`IsPeripheralRoleSupported=False`).
+- **Exécutable** : `src/MuseTablet/MuseTablet.csproj` compilé en single-file autonome `win-x86` (`publish-musetablet/MuseTablet.exe`), déployé dans `C:\Users\mathi\MuseTablet\MuseTablet.exe`, autostart Windows (`MuseTablet.lnk`) + raccourci Bureau `Patate (MuseTablet).lnk`. Cible Velopack après migration : `%LOCALAPPDATA%\MuseTablet\MuseTablet.exe` via `P:\MuseMaj\Setup.exe`.
+- **Service compagnon PC (optionnel)** : `src/MuseSttServer/` — serveur STT local Windows (tray app + WebSocket, Whisper CUDA sur GPU du PC fixe, archive vocale glissante 24 h).
+- **NAS** : lecteur `P:` monté sur le PC et la tablette ; flux Velopack `P:\MuseMaj` (MuseTablet) distinct de `P:\RobotMaj` (TabletApp).
+- **Isolation historique** : `src/TabletApp/` et `src/LocalVoiceServer/` ne doivent **jamais** être modifiés (réutilisation uniquement via `<Compile Include>` / `<EmbeddedResource>` dans `MuseTablet.csproj`). Tout le code ajouté côté Muse est autonome et sans couplage `TabletApp`.
+- **Contraintes de sécurité & confidentialité** :
+  - `MuseCredentialStore.DefaultGuideMarkdown` doit rester **≤ 4096 octets UTF-8** (limite serveur Muse).
+  - Ne jamais commiter ni logguer `SPOTIFY_CLIENTID`, `spotify.json`, `pairing.json`, `identity.json`, `sdk_token`, `adbkey`, `audio-prefs.json` ou `publish-musetablet/`.
+  - Ne jamais lancer `MuseTablet.exe` sur le PC avec une copie du `pairing.json` de la tablette (le `refresh_token` Meta Muse est à usage unique).
 
 ---
 
-## 3. Problèmes rencontrés et solutions appliquées
+## 2. Vue d'ensemble de l'architecture
+
+### 2.1 Découpage des modules (`src/MuseTablet/` et `src/MuseSttServer/`)
+
+| Couche | Fichiers principaux | Rôle |
+|---|---|---|
+| **Protocole Noise_XX** | `Protocol/X25519.cs`, `NoiseXX.cs`, `NoiseProto.cs`, `NoiseTransport.cs` | Tunnel chiffré pur C# `Noise_XX_25519_AESGCM_SHA256` sur WebSocket vers `wss://hatch.metaaivm.com/v1/noise`, fragmentation/multiplexage des flux Protobuf. |
+| **Session & API Muse** | `Muse/MuseCredentials.cs`, `MuseApiClient.cs`, `MuseNoiseSession.cs`, `MuseLiveLink.cs`, `MuseAvatarSync.cs` | Chargement `pairing.json`/`identity.json`/`sdk_token`, auto-réveil VM (`502`/`SUSPENDED`), rotation proactive du token (12 h), `link.register` (43 outils locaux + `guide.md` enfant), gestion side-chat « Patate », suivi séparé `task.status` vs `agent.status`. |
+| **Pipeline vocal & STT** | `Muse/MuseWakeWordListener.cs`, `OpenWakeWordEngine.cs`, `MusePcSttClient.cs`, `MuseMetaAsrClient.cs`, `MuseVoiceNoteClient.cs`, `MuseVoiceCall.cs`, `MuseAudioDevices.cs`, `MuseAudioPrefs.cs`, `MuseVoiceHistoryStore.cs` | Micro 16 kHz unique continu, wake word « Hey Patate » ONNX natif + gain adaptatif + vérificateur, chaîne STT hybride à 3 niveaux, synthèse vocale `/voice/tts-stream` avec pitch `1.28x` + fallback `VoiceRepeat` (même voix), sélection speaker A2DP / micro interne, récupération audio 2 niveaux sans `.ps1`. |
+| **Outils locaux (43)** | `Muse/MuseDeviceTools.cs` (+ `face.set_expression` dans `MuseLiveLink.cs`) | Exécution des appels `link.invoke` : visage, météo/heure/lieu, sons, caméra, Uno, mini-apps & URL child-safe, médias, impression, Chromecast, Android TV ADB, routines, boîte à messages, Spotify, tête motorisée, paramètres, fin de conversation. |
+| **Médias, réseau & domotique** | `Muse/MuseUrlSafetyFilter.cs`, `MuseImagePrinter.cs`, `MuseChromecastClient.cs`, `MuseAndroidTvAdbClient.cs`, `MuseSpotifyClient.cs`, `MuseHeadController.cs` | Filtrage Web enfant + blocage streaming vidéo, impression couleur/coloriage Letter US, Google Cast v2 (mDNS/ARP + Protobuf TLS), client ADB TCP + RSA pur .NET, Spotify lecture seule (PKCE + Web API 2026 `/items` + histoires), tête Raspberry Pi TCP JSONL. |
+| **Routines & notifications** | `Muse/MuseRoutineStore.cs`, `MuseInboxStore.cs` | Routines planifiées (`schedule`, avec garde noirceur/expiration/présence) et événementielles (`tv_youtube`), file de messages différés (`inbox.json`) avec indicateur visuel orange sur le visage. |
+| **Interface & capteurs** | `UI/MuseTabletForm.cs`, `MuseCanvasRenderer.cs`, `MuseSettingsPanel.cs`, `MuseWebAppOverlay.cs`, `MuseTabletSensors.cs`, `MuseWakeCollectorForm.cs` | Visage EVE SkiaSharp (FPS adaptatif), barre haute réduite, panneau Paramètres 4 onglets (`Audio`, `STT`, `Routines`, `Spotify`), overlay `WebView2` (mini-apps, navigateur enfant, lecteur Spotify plein écran avec fondu, OAuth PKCE embarqué), capteurs WinRT (lumière, accéléromètre, orientation), collecteur 5 essais wake word. |
+| **Mise à jour OTA** | `Muse/MuseUpdater.cs`, `Program.cs` | Velopack `1.2.161` sur `P:\MuseMaj`, vérification silencieuse toutes les 5 min, bouton MAJ dans Paramètres. |
+| **Serveur STT PC** | `src/MuseSttServer/` (`WhisperCudaEngine.cs`, `SttWebSocketHandler.cs`, `VoiceArchive24h.cs`, `SttTrayContext.cs`) | Transcription Whisper CUDA locale pour la tablette via WebSocket LAN, avec archive glissante 24 h. |
+
+### 2.2 Pipeline vocal & conversationnel
+
+```text
+[Micro Intel SST 16 kHz continu]
+   │
+   ├──► OpenWakeWord ONNX (melspectrogram → embedding → hey_patate, gain adaptatif, seuil 0.52, patience 2)
+   │        └─► Détection "Hey Patate" (ou tap / bouton Parler)
+   │               ├─► Pause auto Spotify si en lecture (ducking conversationnel)
+   │               └─► Capture utterance (VAD + garde préfixe wake word)
+   │
+   ├──► Chaîne STT hybride (priorité configurable dans Paramètres → STT)
+   │        1. Serveur PC local Whisper CUDA (MuseSttServer via WebSocket LAN)
+   │        2. Meta Voice ASR (suivi conso / plafond budget quotidien)
+   │        3. Fallback natif : envoi WAV brut vers Muse (/chat/stream)
+   │
+   ├──► Tunnel Noise_XX → Muse VM (session side-chat "Patate", guide enfant ≤ 4096 o)
+   │        ├─► Appels d'outils locaux (link.invoke, budget 45 s)
+   │        ├─► Réponses texte/voix (/chat/subscribe + /voice/tts-stream, pitch 1.28x)
+   │        └─► Si réponse sans audio : fallback VoiceRepeat (même voix Muse, texte nettoyé)
+   │
+   └──► Fin de tour : décision d'écoute de suivi
+            ├─► Si tâche async / handoff ("je reviens", task.status actif) → PAS d'écoute, routines différées 75 s
+            ├─► Si action terminale (Spotify play/story, WebApp/URL, tour Uno joué, conversation.stop) → PAS d'écoute
+            ├─► Sinon → écoute de suivi (12 s après question, 7,5 s après affirmation)
+            └─► Au retour Idle → reprise auto Spotify si mis en pause par Patate, ou annonce messages en attente (inbox)
+```
+
+### 2.3 Inventaire des 43 outils locaux exposés à Muse (`link.register`)
+
+- **Visage & conversation (2)** : `face.set_expression`, `conversation.stop` (avec drapeau `silent`).
+- **Contexte & matériel (6)** : `device.time`, `device.location`, `device.weather`, `sound.play` (dont 5 `prout` embarqués sans répétition immédiate), `camera.capture`, `head.gesture` / `head.move` (total 7 avec `head.move`).
+- **Interface, Web & médias (10)** : `ui.show_html`, `ui.save_app`, `ui.list_apps`, `ui.open_app`, `ui.open_url`, `ui.get_logs`, `ui.show_image` (avec `keep_open`), `ui.show_video`, `ui.show_settings`, `ui.close`.
+- **Jeu de Uno natif (5)** : `uno.new_game`, `uno.set_players`, `uno.play_turn`, `uno.undo_turn`, `uno.end_game`.
+- **Impression (1)** : `printer.print_image` (mode couleur ou coloriage N&B, orientation auto).
+- **Chromecast & Google TV (5)** : `cast.list_devices`, `cast.show_image`, `cast.stop`, `tv.now_playing`, `tv.launch_show` (Netflix / Crunchyroll via ADB).
+- **Routines & boîte à messages (6)** : `routine.list`, `routine.set`, `routine.delete`, `inbox.list`, `inbox.add`, `inbox.consume`.
+- **Spotify lecture seule (7)** : `spotify.search`, `spotify.play`, `spotify.play_story`, `spotify.control`, `spotify.list_favorite_playlists`, `spotify.add_favorite_playlist`, `spotify.remove_favorite_playlist`.
+
+---
+
+## 3. Décisions d'architecture et d'implantation (ADR)
+
+| # | Sujet | Décision retenue | Pourquoi / Compromis |
+|---|---|---|---|
+| **ADR-01** | **Client 100 % C# natif `win-x86`** | Réimplémentation complète `X25519` + `Noise_XX` + Protobuf + `OpenWakeWord` en C# single-file, zéro Python/WSL sur la tablette. | L'Atom Z3745D (2 Go RAM, Windows 10 32 bits) ne supporte pas WSL2 ni les wheels Python x64 ; un seul `.exe` simplifie drastiquement le déploiement SSH et Velopack. |
+| **ADR-02** | **Session enfant isolée & migration `guide.md`** | `sideChatSessionId` dédié + `DefaultGuideMarkdown` (≤ 4096 o) interdisant emails/agenda/Drive ; migration auto des guides par défaut antérieurs tout en préservant les guides custom. | Protège les données personnelles du parent sur le compte Muse tout en garantissant que les nouveaux outils (`ui.show_settings`, Spotify, Uno, etc.) sont connus de Muse après mise à jour. |
+| **ADR-03** | **Réveil automatique VM (`502` / `SUSPENDED`)** | Détection de la mise en pause VM (`502` / `SUSPENDED`) au boot et sur requêtes, avec réveil automatique sans intervention manuelle dans le navigateur. | Meta Muse met en veille la VM après inactivité prolongée ; la tablette doit récupérer seule au réveil du matin. |
+| **ADR-04** | **STT hybride à 3 niveaux + quota Meta ASR** | Ordre configurable dans Paramètres (`PC Whisper CUDA` ↔ `Meta Voice ASR` → fallback `Muse WAV`) avec compteur d'utilisation et plafond journalier Meta ASR. | Réduit la latence sur réseau local (GPU du PC fixe), garde une transcription rapide même PC éteint via Meta Voice ASR tout en maîtrisant son quota, et garantit un fallback sans dépendance externe. |
+| **ADR-05** | **Même voix en fallback (`VoiceRepeat`) + nettoyage** | Si Muse répond en texte sans flux audio, génération TTS avec la **même voix Muse** (mécanisme `VoiceRepeat` sur texte assaini : suppression markdown `**`, retours ligne contrôlés, zéro glyph carré). | Évite de casser l'illusion de Patate avec une voix Windows SAPI robotique différente, et empêche l'affichage de carrés sur les caractères de contrôle ou le markdown brut. |
+| **ADR-06** | **Protection des tâches async & fin d'écoute contextuelle** | 1) Suivi séparé `task.status` (par `task_id`, purge stale 90 s, états `pending_init`/`scheduled`/`waiting` non-bloquants) vs `agent.status`.<br>2) `LooksLikeWorkingHandoff(reply.Text)` bloque l'écoute de suivi et retarde les routines de 75 s.<br>3) `SuppressFollowUpAfterToolAction` (fenêtre 30 s) coupe l'écoute après lancement Spotify, WebApp/URL ou tour Uno joué (`UnoTurnCompleted`). | Résout les interruptions matinales observées dans les logs (`Interrupted`) où l'écoute de suivi captait le bruit ambiant pendant une tâche en cours ou après un lancement Spotify/Uno. Garde l'écoute active après `uno.new_game` ou si Muse pose explicitement une question. |
+| **ADR-07** | **Retour automatique au visage (10 min / 30 min)** | Minuteur d'inactivité universel ramenant au visage EVE : **10 min** (`AppInactivityTimeout`) pour Spotify en pause, WebApps/URL (suivi d'activité JS passif dans `BridgeScript`), Paramètres ; **30 min** (`ExtendedInactivityTimeout`) pour images épinglées (`keep_open=true`) et table Uno. Jamais déclenché pendant une lecture Spotify active. | Évite qu'un écran oublié reste figé toute la journée tout en laissant suffisamment de temps pour dessiner/colorier un modèle ou jouer une partie de Uno. |
+| **ADR-08** | **Navigation Web enfant (Option 1) + blocage streaming + diagnostics** | Ouverture d'URLs via `ui.open_url` dans `WebView2` avec filtrage enfant modéré (pas de mode 100 % hors-ligne bloquant les webapps par 403), **blocage volontaire des sites de streaming vidéo** (YouTube, Netflix, etc.), bouton retour navigateur, et outil `ui.get_logs` permettant à Muse d'inspecter les erreurs console JS après lancement d'une mini-app. | Permet à une enfant d'âge scolaire d'ouvrir des mini-jeux Web tout en bloquant le binge-watching vidéo sur la tablette, et donne à Muse une boucle d'auto-correction sur ses mini-apps générées. |
+| **ADR-09** | **Impression & mode coloriage** | `MuseImagePrinter` imprime en couleur sur l'imprimante Windows configurée (feuille US Letter), déduit automatiquement portrait/paysage selon le ratio de l'image, et supporte la conversion préalable en dessin de coloriage N&B. Garde anti-base64 dans le prompt/tool pour éviter que Muse ne récite du base64. | Répond à l'usage quotidien de coloriage sans PC ; l'orientation auto évite le rognage. |
+| **ADR-10** | **Chromecast v2 & Android TV ADB 100 % pur .NET** | Découverte mDNS/ARP + protocole Cast v2 TLS/Protobuf en C# (en ignorant les groupes Cast / ports dynamiques erronés) et client ADB TCP + authentification RSA (`adbkey`) sans binaire `adb.exe`. Détection YouTube via `dumpsys media_session` et lancement direct Netflix/Crunchyroll par deep-link. | Zéro dépendance externe sur la tablette ; contourne les bugs CEC/barre de son et les groupes Google Home qui cassaient le cast vers « Télé du haut ». |
+| **ADR-11** | **Routines génériques & boîte à messages (`inbox`)** | Abandon des routines de séries codées en dur au profit de routines génériques (`schedule` avec fenêtre horaire ex. 7h15–8h00, `tv_youtube` événementielle) et d'un mode de livraison différée (`inbox.json`) matérialisé par une pastille/expression orange clignotante sur EVE + proposition en fin de discussion. | Évite d'inciter à regarder la TV au mauvais moment ; reproduit le confort asynchrone des notifications tout en gardant un déclenchement proactif sur YouTube enfant. |
+| **ADR-12** | **Spotify lecture seule, PKCE embarqué & API 2026** | OAuth 2.0 PKCE sans `CLIENT_SECRET` (uniquement `CLIENT_ID`), ouvert dans `WebView2` embarqué (pour ne pas être masqué par le kiosk `TopMost`), scopes strictement **lecture seule** (aucun scope `playlist-modify-*`), favoris stockés localement dans `spotify.json` (max 16), migration vers `/v1/playlists/{id}/items` (`entry.item`), lecteur Web Playback SDK avec onglet `Histoires`, pagination infinie, mode plein écran avec fondu après 30 s, timer histoire 30 min, volume persisté et ducking conversationnel. | Empêche toute modification accidentelle des playlists du compte parent, survit au changement cassant Spotify Web API 2026, et absorbe le démarrage à froid lent de l'Atom (timeout SDK 28 s / `link.invoke` 45 s). |
+| **ADR-13** | **UI Paramètres 4 onglets & icônes vectorielles SkiaSharp** | Panneau tactile natif SkiaSharp (`Audio`, `STT`, `Routines`, `Spotify`) avec icônes dessinées en vecteurs SkiaSharp / GDI+ (micro sur le bouton `Parler`, play/note dans Spotify) au lieu de glyphes Unicode (`▶`, `♫`). | Windows 10 Segoe UI ne contient pas certains glyphes (affichés en carrés `□`) ; le rendu vectoriel est net à toute taille et coûte < 1 ms. |
+| **ADR-14** | **Récupération audio & CPU Atom** | `WaveInEvent` unique continu + tâche planifiée SYSTEM `--reset-audio` désactivant la veille D3 Intel SST ; désactivation du flou gaussien `enableGlow` et FPS adaptatif (30 / 15 / 5 FPS). | Stabilise le micro Intel SST sur > 24 h sans `.ps1` et ramène le CPU total autour de ~22 % sur l'Atom. |
+
+---
+
+## 4. Fichiers d'état locaux (`%LOCALAPPDATA%\MuseTablet\`)
+
+| Fichier / Dossier | Rôle | Sensible / Git |
+|---|---|---|
+| `identity.json`, `pairing.json`, `sdk_token` | Clés Noise_XX, jeton SDK et `refresh_token` rotatif Meta Muse | **Secret** (jamais commiter ni copier sur le PC) |
+| `guide.md` | Personnalité Patate et consignes outils (≤ 4096 o, migré auto si géré par l'app) | Local |
+| `audio-prefs.json` | Speaker/micro sélectionnés, config STT hybride, compteurs quota Meta ASR | Local |
+| `spotify.json` | `client_id`, tokens PKCE, `volume_percent`, playlists favorites locales & noms en cache | **Secret** (tokens OAuth) |
+| `routines.json` | Routines `schedule` et `tv_youtube` (horaires, expiration, état) | Local |
+| `inbox.json` | Messages différés en attente d'annonce | Local |
+| `url-filter.json` | Surcharges locales éventuelles de la politique de filtrage URL | Local |
+| `adbkey`, `adbkey.pub` | Paire RSA d'authentification ADB avec les Google TV | **Secret** |
+| `avatar-meta.json`, `musefs-cache/` | Cache avatar Muse et assets `sandbox://` / `/media/raw/` | Cache |
+| `wake-debug/wake_*.wav` | Tampon circulaire 2,56 s sauvegardé au déclenchement (max 10 fichiers) | Debug |
+| `muse.log` | Journal principal (rotatif, diag micro/STT/tâches/Spotify/TV/MAJ) | Debug |
+
+---
+
+## 5. Problèmes rencontrés et solutions appliquées
 
 | Problème rencontré | Cause racine | Solution implémentée |
 |---|---|---|
-| **Session Muse expirée (401) après ~24 h** alors que l'appareil est toujours appairé | `POST /device_token/refresh` envoyait `hatch-link:<mac>` au lieu de `node_id` (`gadget-540d1e`) | Envoi de `node_id` (aligné sur `musegadget/service.py`) + rotation proactive toutes les 12 h (`93bb5db`). |
-| **`AlreadyAllocated calling waveInOpen`** | Fermeture/réouverture répétée du micro entre wake word et enregistrement sur Intel SST | Flux `WaveInEvent` unique 16 kHz ouvert en continu avec bascule logicielle (`ModeWakeWord`/`ModeRecording`/`ModeMuted`). |
-| **Micro muet après ~1 min ou au démarrage** (`peakRms=0`, aucun `near-miss`, pas de réaction au tap) | 1) Le pilote `Intel SST Audio Device (WDM)` avait `ConservationIdleTime=30`, `PerformanceIdleTime=30`, `IdlePowerState=3` (D3), figeant l'ADC Realtek en **bruit 1-bit `±1` (`rms=0,48`)** qui trompait les watchdogs `!= 0` et `peakRms == 0`.<br>2) Handles CoreAudio/`WaveOut` encore ouverts pendant `--reset-audio` (`CR_REMOVE_VETOED`). | 1) `--reset-audio` passe les 3 clés `PowerSettings` à `0` (D0 permanent), attend l'arrêt d'`Audiosrv` et utilise `CM_DISABLE_HARDWARE` (`1d12ce6`).<br>2) Libération de `_speaker.ReleaseDevice()` + aucun appel `MMDeviceEnumerator` avant le reset.<br>3) Watchdogs recalibrés sur signal analogique réel (`\|sample\| >= 4`, `peakRms >= 1,5`) + watchdog 0-trame + log `WakeWord health (5s)` (`c02c3c1`). |
-| **Charge CPU ~196 % sur l'Atom** (UI 128 % + ONNX 68 %) | `FacePainter.DrawFace(..., enableGlow: true)` appliquait un flou gaussien logiciel 26 px à 60 FPS | `enableGlow: false` + framerate adaptatif (`30 FPS` actif, `15 FPS` repos, `5 FPS` veille/app web) → CPU ramené à ~87 % d'un cœur (~22 % total) et inférence ONNX à ~40 ms (`c02c3c1`). |
-| **Faux positif « Hey Patate » en discutant à côté** | `threshold = 0.42` + `patience = 1` laissait passer un pic isolé sur 1 fenêtre de 80 ms | Passé à `threshold = 0.52` + `patience = 2` + sauvegarde WAV automatique dans `wake-debug` (`aebeb44`). |
-| **Halo bloqué au démarrage ou après « Bye bye »** | `ConnectionChanged` ne remettait `Idle` que depuis `Connecting` ; `_agentBusy` pouvait rester `true` après `conversation.stop`/au revoir | Remise systématique `_agentBusy = false` / `CallState = Idle` sur `link.register ACCEPTED`, au revoir, bruit ignoré, annulation, plus garde-fou 45 s sur `Working` et nettoyage `Connecting` résiduel (`aebeb44`, `654336d`). |
-| **Réponses parlées en double** (« Bye bye ! » ×2) | Muse réémettait parfois le même texte sur deux événements / tours outils | Déduplication sur texte normalisé (fenêtre 22 s) dans `MuseLiveLink.cs` (`697a2ba`). |
-| **Bruits de fond → réponse anglaise « Icelandic »** | Hallucinations Whisper sur bruit ambiant | Interception `IsUnsupportedLanguageReply` + gestion silencieuse `[SILENCE]` (`7cac56b`). |
-| **Images cassées dans les mini-apps Web** (*Bingo Demon Slayer*) | URLs `sandbox://` et `/media/raw/` inaccessibles directement depuis WebView2 | Proxy virtuel `musefs.musetablet.local` over Noise_XX + cache disque + préchargement asynchrone (`35cf47a`, `3bd66c4`). |
-| **Muse créait un Espace HTML Uno** au lieu d'utiliser le jeu natif | Absence d'interdiction explicite dans le contexte vocal | Consigne stricte dans `BuildVoiceContextNote()` et `DefaultGuideMarkdown` forçant `uno.new_game` (`052e62e`). |
-| **Espaces « Lettres » (ex. *La Semaine DuckDB*) en 404** | Pas de fichier `ts-spaces/<slug>/index.html` sur la VM | Fallback automatique demandant à Muse un rendu HTML autonome via `ui.show_html`. |
-| **Haut-parleur Bluetooth (Bose) basculé en mode casque HFP basse qualité** | Windows plaçait le micro Bluetooth `Hands-Free` en `WaveIn [0]`, forçant le profil HFP dès l'ouverture du micro | Sélection automatique du micro interne `Intel SST` (jamais `Hands-Free`/`Headset`) et de la sortie Bluetooth **Stereo A2DP** (`309e23e`). |
-| **Blocages SSH `Register-ScheduledTask` / `schtasks /Change`** sur Atom | Appels CIM lents/bloqués + prompt mot de passe | Réutilisation de la tâche existante `MuseTabletLaunchOnce` via `schtasks /Run`, commandes SSH avec `ssh -n` et `powershell -NoProfile -NonInteractive -InputFormat None -EncodedCommand`. |
-| **Liste Speakers/Micros figée** si un Bluetooth est branché/débranché panneau ouvert | Énumération WinMM uniquement à l'ouverture et après chaque action | Refresh auto sur `WM_DEVICECHANGE` (anti-rebond 0,5 s) + notice `Liste mise à jour` si le panneau est ouvert. |
-| **`guide.md` obsolète** sur tablettes existantes ignorant le nouveau tool vocal | `EnsureAndLoadGuideMarkdown` ne réécrivait le défaut qu'à la 1re install | Migration auto des guides gérés par l'app (préfixe `# MuseTablet — Patate`) sans la ligne `ui.show_settings` ; guides personnalisés préservés (contrat testé). |
+| **Session Muse expirée (401) après ~24 h** | `POST /device_token/refresh` envoyait `hatch-link:<mac>` au lieu de `node_id` | Envoi de `node_id` + rotation proactive toutes les 12 h (`93bb5db`). |
+| **VM Muse en pause (`502` / `SUSPENDED`)** | Mise en veille serveur après inactivité | Détection auto et séquence de réveil VM au lancement et sur erreur `502`. |
+| **`AlreadyAllocated` & micro Intel SST muet après ~1 min** | Réouvertures WinMM + veille D3 du pilote Intel SST produisant un bruit 1-bit `±1` (`rms=0,48`) | `WaveInEvent` unique continu + `--reset-audio` désactivant D3 + watchdogs recalibrés (`\|sample\| >= 4`, `peakRms >= 1,5`) (`1d12ce6`, `c02c3c1`). |
+| **Charge CPU ~196 % sur l'Atom** | Flou gaussien logiciel 26 px à 60 FPS sur EVE | `enableGlow: false` + FPS adaptatif (`30 / 15 / 5 FPS`) → ~22 % CPU total (`c02c3c1`). |
+| **Faux positifs « Hey Patate » / voix faible** | Seuil trop bas (`0.42`, `patience = 1`) ou niveau micro variable | `threshold = 0.52`, `patience = 2`, gain adaptatif, collecteur 5 essais (`--wake-collect`) et audit `wake-debug/`. |
+| **Réponses parlées manquantes, doublons ou carrés à l'écran** | Réponse texte sans flux audio, doublons multi-événements, markdown `**` et retours ligne bruts | Fallback `VoiceRepeat` (même voix Muse), déduplication 22 s (`697a2ba`), `SanitizeTextForVoiceRepeat` et nettoyage du wrap des sous-titres. |
+| **Tâches Muse `Interrupted` & écoute qui reste ouverte (Spotify, WebApp, Uno)** | `agent.status: idle` écrasait un `task.status` actif ; micro de suivi ouvert pendant un handoff ou après un outil terminal ; routine matinale tirée en pleine tâche | Suivi `task.status` par `task_id` (états `pending_init`/`scheduled`/`waiting` non-bloquants), `LooksLikeWorkingHandoff` (hold routines 75 s), `SuppressFollowUpAfterToolAction` (30 s) sur Spotify/WebApp/Uno (`39526dc`, `c5e9f2f`, `8a271f3`, `438114a`). |
+| **Bluetooth (Bose) basculé en HFP basse qualité** | Micro Bluetooth `Hands-Free` choisi par défaut par Windows | Sélection auto micro interne `Intel SST` + sortie Bluetooth Stereo A2DP (`309e23e`). |
+| **Cast échoué vers « Télé du haut »** | Confusion avec un groupe Google Cast / port dynamique | Filtrage des groupes Cast et résolution IP/port ciblée dans `MuseChromecastClient`. |
+| **Spotify OAuth caché derrière Patate** | Fenêtre kiosk `TopMost = true` masquant Edge | Flux PKCE exécuté dans `MuseWebAppOverlay` embarqué (`406052e`). |
+| **Playlists Spotify vides & icône cassée** | Changement API Spotify 2026 (`/tracks` → `/items`, champ `entry.item`) + `<img src="">` + `togglePlay` inactif sans contexte | Migration `/v1/playlists/{id}/items` + fallback legacy, placeholder SVG inline, auto-lancement de la playlist active (`4908062`). |
+| **Démarrage à froid Spotify en échec à la voix** | L'Atom met ~12,8 s à initialiser le Web Playback SDK (> timeout initial 10 s) | Timeout `WaitForTabletDeviceReadyAsync` porté à `28 s`, `link.invoke` à `45 s`, retry 900 ms après `ready` (`1f64041`). |
+| **Glyphes `▶`/`♫` affichés en carrés `□`** | Glyphes absents de Segoe UI sur Windows 10 | Remplacement par icônes vectorielles SkiaSharp / GDI+ (`c27a5f7`, `904fabe`). |
+| **`CloseApp()` ne signalait pas la fermeture Spotify** | `_currentMode = "closed"` exécuté avant le test `wasSpotify` | Ordre corrigé dans `MuseWebAppOverlay.CloseApp()` (`1f293ad`). |
 
 ---
 
-## 4. Ce qui reste à faire pour remplacer définitivement `TabletApp`
+## 6. Stratégie de tests et couverture actuelle
 
-Côté usage quotidien sur la tablette, **toutes les fonctionnalités utiles sont déjà migrées** (et la Dell démarre déjà sur `MuseTablet`). Il reste uniquement :
+### 6.1 Suite active : `tests/MuseTablet.Tests/` (**69 tests automatisés**, 100 % verts)
 
-1. **Validation terrain (24–48 h)** :
-   - Confirmer la stabilité du micro après > 1 h d'inactivité et sortie de veille (grâce à la désactivation D3),
-   - Vérifier le taux de déclenchement / absence de faux positifs « Hey Patate » (auditer `%LOCALAPPDATA%\MuseTablet\wake-debug\` si besoin),
-   - Vérifier la rotation du token Muse sur > 24 h et tester la tête motorisée une fois le Raspberry Pi connecté.
-2. **Écran tactile « Paramètres » (✅ implémenté le 11/12/2026)** :
-   - Panneau **SkiaSharp natif** (ouverture < 10 ms, scroll tactile au doigt, bouton `×` en haut à gauche) avec **2 colonnes** : liste des **Speakers** à gauche, liste des **Micros** à droite (bouton actif mis en évidence, non sélectionnés grisés, bascule à chaud sans redémarrer, **refresh auto via `WM_DEVICECHANGE`** si un appareil apparaît/disparaît panneau ouvert).
-   - Boutons du panneau : **Tester le son** (bip), **Reset audio** (`--reset-audio`), **Reconnecter** (ex-bouton `↻` de la barre haute) + bouton **MAJ Velopack** pleine largeur ; persistance du choix son dans `%LOCALAPPDATA%\MuseTablet\audio-prefs.json` avec repli auto si le Bluetooth est débranché.
-   - Tool local **`ui.show_settings`** dans `MuseDeviceTools` + 1 ligne dans `DefaultGuideMarkdown` (≤ 4096 octets UTF-8) pour l'ouvrir à la voix (*« montre-moi les paramètres »*).
-   - **Icône engrenage** dans la barre en haut à droite comme filet de sécurité tactile si Patate n'écoute plus (barre réduite à `×`, photo, engrenage + bouton contextuel `Fermer/Ranger Uno` ; le switch de visage tactile est supprimé, on reste sur EVE).
-3. **Découpler `MuseTablet.csproj` de `src/TabletApp/`** *(indispensable avant toute suppression de `TabletApp`)* :
-   - Déplacer les ~15 fichiers actuellement liés par `<Compile Include="..\TabletApp\...">` (`FacePainter`, `SvgFaceLoader`, `Blink/Gaze/Expression/Sleep/IdleController`, `UnoEngine`/`UnoTable`/`UnoAtlas`, `RobotSounds`, `CameraCapture`, `LocalContextTools`, `HeadTcpClient`/`GestureLibrary` + ressources SVG/atlas/sons) dans `src/MuseTablet/` ou une bibliothèque partagée.
-   - Note : tout le code ajouté le 11/12/2026 (`MuseSettingsPanel`, `MuseAudioPrefs`, `MuseUpdater`, tests) est déjà sans couplage `TabletApp` — seuls les ~15 liens historiques restent à déplacer.
-4. **Finaliser Git et le nettoyage** :
-   - Mettre à jour le `README.md` racine (remplacer les instructions `TabletApp`/`LocalVoiceServer` par `MuseTablet`),
-   - Merger `grozeille/muse-charm` dans `master`,
-   - Supprimer l'ancien dossier `TabletApp` sur la Dell une fois la stabilité confirmée.
-5. **Mise à jour OTA via NAS (✅ implémenté le 11/12/2026, migration tablette restante)** :
-   - `MuseUpdater` + `VelopackFileUpdateSource` propres à MuseTablet (sans couplage `TabletApp`), flux `P:\MuseMaj`, vérif auto toutes les 5 min + bouton MAJ dans le panneau Paramètres, publication via `Publier-MuseMaj.ps1 -Version x.y.z`.
-   - Reste : lancer une fois `P:\MuseMaj\Setup.exe` sur la tablette après la 1re publication, puis repointer l'autostart vers `%LOCALAPPDATA%\MuseTablet\MuseTablet.exe` (l'exe historique `C:\Users\mathi\MuseTablet\` reste en place jusque-là).
+| Fichier de tests | Nb | Domaines couverts |
+|---|---:|---|
+| `MuseProtocolAndClientTests.cs` | **30** | Cryptographie `X25519` (vecteurs RFC 7748 + rejet point nul), `Noise_XX` AEAD + anti-altération, fragmentation `NoiseTransport`, `CredentialStore`, rafraîchissement 401 `MuseApiClient`, `MuseAvatarSync`, cycle `MuseVoiceCall`/barge-in, `MuseVoiceNoteClient` (WAV/TTS/pitch/robot), `MuseLiveLink` (register, guide ≤ 4096 o, side-chat, dédup, fallback Lettres 404, contexte Uno), `OpenWakeWordEngine`, `LooksLikeQuestion`, `MuseDeviceTools` (heure/lieu/météo/Uno/WebApp/Image/Vidéo/Prout/Caméra/Tête), hystérésis `LightSensor`, normalisation audio / filtre langues non supportées, ring buffer `wake-debug`. |
+| `MuseAudioSettingsTests.cs` | **30** | Persistance/repli `audio-prefs.json`, sélection speaker A2DP / micro interne, migration `guide.md`, panneau Paramètres (4 onglets `Audio`/`STT`/`Routines`/`Spotify`, hit-test, scroll, anti-rebond `WM_DEVICECHANGE`, rendu SkiaSharp), STT multi-fournisseurs (priorité, fallback croisé, plafond Meta ASR, archive 24 h), routines (`schedule`, `tv_youtube`, noirceur, expiration, présence, suppression 2-taps), `conversation.stop(silent)`, gain adaptatif wake word & détection 502 VM, wrap sous-titres, filtre URL child-safe & `ui.get_logs`, `MuseImagePrinter`, `MuseChromecastClient`, `MuseAndroidTvAdbClient`, `MuseInboxStore`, `MuseSpotifyClient` (PKCE, scopes lecture seule, recherche histoires, favoris, pagination, fullscreen, volume), `MuseSpotifyConversationDucking`, `LooksLikeWorkingHandoff`, `UnoTurnCompleted`, délais 10 min / 30 min. |
+| `MuseUpdateTests.cs` | **9** | Cycle Velopack `CheckAsync` / `DownloadAndApply`, résilience NAS hors-ligne, défaut `P:\MuseMaj` (5 min), layout & hit-test des boutons Reconnecter / MAJ. |
+
+> **Projets de tests legacy (intacts, hors périmètre `MuseTablet`)** : `tests/LocalVoiceServer.Tests/` (55 tests) et `tests/TabletApp.Tests/` (32 tests).
+
+### 6.2 Limites assumées (vérification terrain sur Dell)
+
+Les tests unitaires ne simulent pas le matériel physique ; les éléments suivants restent validés par déploiement SSH + lecture de `muse.log` sur la Dell :
+- Pilote audio WinMM / Intel SST et tâche planifiée `--reset-audio`.
+- Rendu réel `WebView2` / DRM Widevine Spotify Web Playback SDK / gestes tactiles multipoints.
+- Tunnel réseau live vers la VM Meta Muse, appareils Chromecast/Google TV et imprimante sur le LAN.
 
 ---
 
-## 5. Commandes de référence
+## 7. Reste à faire & backlog
 
-- **Tests + build `win-x86`** :
-  ```powershell
-  dotnet test tests\MuseTablet.Tests\MuseTablet.Tests.csproj -c Release
-  dotnet publish src\MuseTablet\MuseTablet.csproj -c Release -r win-x86 --self-contained -o .\publish-musetablet
-  ```
-- **Déploiement sur la tablette** : `.\Deploy-MuseTablet.ps1` (ou `scp` + `schtasks /Run /TN "MuseTabletLaunchOnce"`).
-- **Publication MAJ NAS** : `.\Publier-MuseMaj.ps1 -Version 1.0.1` (flux `P:\MuseMaj`, AppId `MuseTablet`) ; sur la tablette : panneau Paramètres → bouton MAJ (ou attente du cycle 5 min). Dépôt alternatif : `MuseTablet.exe --update-source <chemin>`.
-- **Logs & debug sur la Dell** :
-  - `C:\Users\mathi\AppData\Local\MuseTablet\muse.log` (lignes `Settings`, `Update available`, `WM_DEVICECHANGE`, `WakeWord health`)
-  - `C:\Users\mathi\AppData\Local\MuseTablet\wake-debug\wake_*.wav`
-  - `C:\Users\mathi\AppData\Local\MuseTablet\audio-prefs.json` (choix speaker/micro) et `guide.md` (guide courant ≤ 4096 o)
+1. **Migration Velopack sur la Dell** : lancer une fois `P:\MuseMaj\Setup.exe` puis repointer `MuseTablet.lnk` vers `%LOCALAPPDATA%\MuseTablet\MuseTablet.exe`.
+2. **Découpler `MuseTablet.csproj` de `src/TabletApp/`** : rapatrier les ~15 fichiers liés par `<Compile Include="..\TabletApp\...">` (`FacePainter`, contrôleurs EVE, `Uno*`, `RobotSounds`, `CameraCapture`, `HeadTcpClient`, etc.) avant toute suppression de `TabletApp`.
+3. **Finalisation Git** : mettre à jour le `README.md` racine, clôturer l'issue `#33` (Spotify, implémentée et testée sur tablette) après validation finale, puis merger `grozeille/muse-charm` dans `master`.
+4. **Évolutions futures suivies en issues GitHub** : notamment `#47` (*Reconnaissance du locuteur par empreinte vocale locale ONNX*), mode danse, histoires interactives, compagnon Minecraft/Hytale.
+
+---
+
+## 8. Commandes de référence
+
+```powershell
+# 1. Exécuter les 69 tests MuseTablet
+dotnet test tests\MuseTablet.Tests\MuseTablet.Tests.csproj -c Release
+
+# 2. Compiler le binaire autonome win-x86
+dotnet publish src\MuseTablet\MuseTablet.csproj -c Release -r win-x86 --self-contained -o .\publish-musetablet
+
+# 3. Déployer en SSH sur la Dell (192.168.0.52)
+.\Deploy-MuseTablet.ps1
+
+# 4. Publier une mise à jour Velopack sur le NAS (P:\MuseMaj)
+.\Publier-MuseMaj.ps1 -Version 1.0.1
+
+# 5. Lancer le serveur STT Whisper CUDA sur le PC fixe
+.\Lancer-MuseSttServer.ps1
+```
