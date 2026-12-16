@@ -1300,6 +1300,19 @@ internal sealed class MuseSpotifyClient : IDisposable
                 display: flex; flex-direction: column;
                 padding: 12px 16px 14px;
               }
+              .stage {
+                flex: 1; min-height: 0;
+                display: flex; flex-direction: column;
+                will-change: opacity, transform;
+                opacity: 1; transform: scale(1);
+                transition: opacity 240ms ease-out, transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+              }
+              .stage.fading {
+                opacity: 0;
+                transform: scale(0.972);
+                transition: opacity 140ms ease-in, transform 140ms ease-in;
+                pointer-events: none;
+              }
               .now {
                 display: flex; gap: 14px; align-items: center; flex-shrink: 0;
                 background: rgba(18, 28, 44, 0.94);
@@ -1435,6 +1448,7 @@ internal sealed class MuseSpotifyClient : IDisposable
             </style>
             </head>
             <body>
+            <div class="stage" id="stage">
             <div class="now">
               <img class="cover" id="cover" onclick="toggleFullscreen()" title="Appuie pour agrandir / réduire" src="data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231db954'/%3E%3Cstop offset='100%25' stop-color='%23103622'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23g)'/%3E%3Cpath d='M52 80a10 10 0 1 1-6-9.2V40l36-8v38a10 10 0 1 1-6-9.2V45.5l-24 5.3V80z' fill='%23ffffff'/%3E%3C/svg%3E" alt="Pochette">
               <div class="meta">
@@ -1453,6 +1467,7 @@ internal sealed class MuseSpotifyClient : IDisposable
             </div>
             <div class="tabs" id="tabs"></div>
             <div class="tracks" id="tracks"></div>
+            </div>
 
             <script src="https://sdk.scdn.co/spotify-player.js"></script>
             <script>
@@ -1475,6 +1490,7 @@ internal sealed class MuseSpotifyClient : IDisposable
               let isPlayingNow = false;
               let isFullscreen = false;
               let autoFsTimer = null;
+              let fsFadeTimer = null;
               const AUTO_FS_DELAY_MS = 30000;
 
               function clearAutoFullscreenTimer() {
@@ -1496,13 +1512,33 @@ internal sealed class MuseSpotifyClient : IDisposable
               }
 
               function setFullscreen(on) {
-                isFullscreen = !!on;
-                document.body.classList.toggle('fullscreen', isFullscreen);
+                const next = !!on;
+                if (next === isFullscreen) return;
+                isFullscreen = next;
                 if (isFullscreen) {
                   clearAutoFullscreenTimer();
                 } else {
                   scheduleAutoFullscreenIfPlaying();
                 }
+                const stage = document.getElementById('stage');
+                if (!stage) {
+                  document.body.classList.toggle('fullscreen', isFullscreen);
+                  return;
+                }
+                if (fsFadeTimer) {
+                  clearTimeout(fsFadeTimer);
+                  fsFadeTimer = null;
+                }
+                stage.classList.add('fading');
+                fsFadeTimer = setTimeout(() => {
+                  fsFadeTimer = null;
+                  document.body.classList.toggle('fullscreen', isFullscreen);
+                  requestAnimationFrame(() => {
+                    requestAnimationFrame(() => {
+                      stage.classList.remove('fading');
+                    });
+                  });
+                }, 145);
               }
 
               function toggleFullscreen() {
