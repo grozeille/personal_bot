@@ -24,7 +24,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
 {
     public const string DefaultSideChatSessionId = "muse-tablet";
     private const int MaxControlMessageBytes = 4 * 1024 * 1024;
-    private static readonly string[] TerminalStatuses = { "completed", "failed", "errored", "cancelled", "canceled" };
+    private static readonly string[] TerminalStatuses = { "completed", "done", "failed", "errored", "cancelled", "canceled", "interrupted", "stopped", "timeout" };
 
     private readonly MuseCredentialStore _store;
     private readonly MuseApiClient _api;
@@ -44,6 +44,10 @@ internal sealed class MuseLiveLink : IAsyncDisposable
     private readonly Func<string, CancellationToken, Task>? _textSenderOverride;
     private readonly object _seenLock = new();
     private readonly object _logLock = new();
+    private readonly object _activityLock = new();
+    private readonly Dictionary<string, DateTime> _activeTasks = new(StringComparer.Ordinal);
+    private bool _agentStatusBusy;
+    private string _lastActivityText = "";
     private readonly string _logPath;
 
     private volatile MuseNoiseSession? _session;
@@ -1228,13 +1232,43 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             if (evName is "agent.status" or "task.status")
             {
                 string? actCode = TryGetString(payload, "activity_code");
-                string? actText = TryGetString(payload, "activity_text");
+                string? actText = TryGetString(payload, "activity_text") ?? TryGetString(payload, "title");
                 string? st = TryGetString(payload, "status");
-                bool terminal = !string.IsNullOrWhiteSpace(st) && TerminalStatuses.Contains(st);
-                bool busy = !terminal
-                    && ((actCode is not null && actCode is not ("" or "idle" or "online") && !TerminalStatuses.Contains(actCode))
+                string taskId = TryGetString(payload, "task_id") ?? TryGetString(payload, "id") ?? "__default__";
+                bool terminal = (!string.IsNullOrWhiteSpace(st) && TerminalStatuses.Contains(st, StringComparer.OrdinalIgnoreCase))
+                    || (!string.IsNullOrWhiteSpace(actCode) && TerminalStatuses.Contains(actCode, StringComparer.OrdinalIgnoreCase));
+                bool evBusy = !terminal
+                    && ((actCode is not null && actCode is not ("" or "idle" or "online"))
                         || (st is not null && st is not ("" or "idle")));
-                AgentActivityChanged?.Invoke(actText ?? "", busy);
+
+                bool combinedBusy;
+                string reportedText;
+                lock (_activityLock)
+                {
+                    DateTime now = DateTime.UtcNow;
+                    // Purge d'éventuelles tâches orphelines (> 90 s sans mise à jour)
+                    foreach (string staleKey in _activeTasks.Where(kv => (now - kv.Value).TotalSeconds > 90.0).Select(kv => kv.Key).ToList())
+                    {
+                        _activeTasks.Remove(staleKey);
+                    }
+
+                    if (evName == "task.status")
+                    {
+                        if (evBusy) _activeTasks[taskId] = now;
+                        else _activeTasks.Remove(taskId);
+                        Log($"Muse task.status id={taskId} status={st ?? ""} code={actCode ?? ""} busy={evBusy} activeTasks={_activeTasks.Count}");
+                    }
+                    else
+                    {
+                        _agentStatusBusy = evBusy;
+                    }
+
+                    combinedBusy = _agentStatusBusy || _activeTasks.Count > 0;
+                    if (!string.IsNullOrWhiteSpace(actText)) _lastActivityText = actText;
+                    else if (!combinedBusy) _lastActivityText = "";
+                    reportedText = combinedBusy ? _lastActivityText : "";
+                }
+                AgentActivityChanged?.Invoke(reportedText, combinedBusy);
                 return;
             }
 

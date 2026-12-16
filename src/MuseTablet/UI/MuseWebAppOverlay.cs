@@ -96,6 +96,18 @@ internal sealed class MuseWebAppOverlay : Panel
               sendLog('error', 'Unhandled promise rejection: ' + fmtArg(r), 'promise');
             } catch (e) {}
           });
+
+          var lastActMs = 0;
+          function pingActivity() {
+            var now = Date.now();
+            if (now - lastActMs >= 10000) {
+              lastActMs = now;
+              post({ type: 'activity' });
+            }
+          }
+          ['pointerdown', 'touchstart', 'wheel', 'keydown'].forEach(function(evt) {
+            window.addEventListener(evt, pingActivity, { passive: true, capture: true });
+          });
         })();
         """;
 
@@ -163,10 +175,13 @@ internal sealed class MuseWebAppOverlay : Panel
     private string _currentMode = "closed";
     private bool _isOpen;
     private bool _isVideoPlaying;
+    private DateTime _lastActivityUtc = DateTime.UtcNow;
     private bool _disposed;
 
     public bool IsOpen => _isOpen;
     public bool IsVideoPlaying => _isOpen && _isVideoPlaying;
+    public DateTime LastActivityUtc => _lastActivityUtc;
+    public void TouchActivity() => _lastActivityUtc = DateTime.UtcNow;
     public bool IsSpotifyOpen => _isOpen && string.Equals(_currentMode, "spotify", StringComparison.Ordinal);
     public bool IsSpotifyOAuthOpen => _isOpen && string.Equals(_currentMode, "spotify_oauth", StringComparison.Ordinal);
     public MuseUrlSafetyFilter UrlFilter => _urlFilter;
@@ -233,6 +248,7 @@ internal sealed class MuseWebAppOverlay : Panel
         };
         _navBackButton.Click += (_, _) =>
         {
+            TouchActivity();
             if (_webView?.CoreWebView2 is { CanGoBack: true } core)
             {
                 core.GoBack();
@@ -250,7 +266,11 @@ internal sealed class MuseWebAppOverlay : Panel
             Font = new Font("Segoe UI", 11.5f, FontStyle.Regular),
             ForeColor = Color.White,
         };
-        _talkButton.Click += (_, _) => TalkRequested?.Invoke();
+        _talkButton.Click += (_, _) =>
+        {
+            TouchActivity();
+            TalkRequested?.Invoke();
+        };
 
         _titleLabel = new Label
         {
@@ -307,6 +327,7 @@ internal sealed class MuseWebAppOverlay : Panel
     {
         if (_disposed) return;
         NotifyIfLeavingSpotifyMode();
+        TouchActivity();
         _isOpen = true;
         _isVideoPlaying = false;
         _currentMode = "html";
@@ -352,6 +373,7 @@ internal sealed class MuseWebAppOverlay : Panel
         if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out Uri? uri)) return;
 
         NotifyIfLeavingSpotifyMode();
+        TouchActivity();
         _isOpen = true;
         _isVideoPlaying = false;
         _currentMode = "url";
@@ -392,6 +414,7 @@ internal sealed class MuseWebAppOverlay : Panel
         if (_disposed || string.IsNullOrWhiteSpace(loopbackPlayerUrl)) return;
 
         bool alreadyShowingSpotify = _isOpen && string.Equals(_currentMode, "spotify", StringComparison.Ordinal) && _webView?.CoreWebView2 is not null;
+        TouchActivity();
         _isOpen = true;
         _isVideoPlaying = false;
         _currentMode = "spotify";
@@ -463,6 +486,7 @@ internal sealed class MuseWebAppOverlay : Panel
     {
         if (_disposed || string.IsNullOrWhiteSpace(authUrl)) return;
         NotifyIfLeavingSpotifyMode();
+        TouchActivity();
 
         _isOpen = true;
         _isVideoPlaying = false;
@@ -696,6 +720,7 @@ internal sealed class MuseWebAppOverlay : Panel
     {
         if (_disposed || videoBytes is not { Length: > 0 }) return;
         NotifyIfLeavingSpotifyMode();
+        TouchActivity();
         _isOpen = true;
         _isVideoPlaying = true;
         _currentMode = "video";
@@ -1090,6 +1115,10 @@ internal sealed class MuseWebAppOverlay : Panel
             if (type == "close")
             {
                 CloseApp();
+            }
+            else if (type == "activity")
+            {
+                TouchActivity();
             }
             else if (type == "say"
                 && root.TryGetProperty("text", out JsonElement txt)

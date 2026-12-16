@@ -1544,6 +1544,7 @@ internal sealed class MuseSpotifyClient : IDisposable
               let isFullscreen = false;
               let autoFsTimer = null;
               let fsFadeTimer = null;
+              let lastPlayTapMs = 0;
               const AUTO_FS_DELAY_MS = 30000;
 
               function clearAutoFullscreenTimer() {
@@ -1605,6 +1606,9 @@ internal sealed class MuseSpotifyClient : IDisposable
               }
 
               async function playUriOnTablet(uri, isContext, contextUri, isStory) {
+                const nowMs = Date.now();
+                if (nowMs - lastPlayTapMs < 850) return;
+                lastPlayTapMs = nowMs;
                 if (!deviceId) {
                   document.getElementById('status').textContent = 'Lecteur en cours de connexion… réessaie dans 1 s';
                   return;

@@ -94,7 +94,11 @@ internal sealed class MuseTabletForm : Form
     private bool _awaitingStoryContinueAnswer;
     private readonly MuseSpotifyConversationDucking _spotifyDucking = new();
     private volatile bool _ttsReplyInFlight;
+    private DateTime _suppressFollowUpUntilUtc = DateTime.MinValue;
+    private DateTime _handoffHoldUntilUtc = DateTime.MinValue;
+    private DateTime _lastSettingsActivityUtc = DateTime.UtcNow;
     internal static readonly TimeSpan StorySessionDuration = TimeSpan.FromMinutes(30);
+    internal static readonly TimeSpan AppInactivityTimeout = TimeSpan.FromMinutes(10);
     private int _updateCheckInProgress;
     private int _updateApplyInProgress;
     private PowerLineStatus? _lastPowerLine;
@@ -272,6 +276,30 @@ internal sealed class MuseTabletForm : Form
                 {
                     _storyAutoPauseDeadlineUtc = null;
                     TriggerStoryTimeoutCheck();
+                }
+
+                // Retour auto sur le visage EVE après 10 min d'inactivité sur une app ouverte (Spotify en pause, webapp, site web, Paramètres)
+                if (_webAppOverlay.IsOpen)
+                {
+                    if (_webAppOverlay.IsVideoPlaying || _spotifyDucking.IsPlaying || _recording || _speaking || _agentBusy)
+                    {
+                        _webAppOverlay.TouchActivity();
+                    }
+                    else if ((DateTime.UtcNow - _webAppOverlay.LastActivityUtc) >= AppInactivityTimeout)
+                    {
+                        AppendLog($"WebApp auto-closed after {AppInactivityTimeout.TotalMinutes:F0} min of inactivity -> returning to EVE face");
+                        _webAppOverlay.CloseApp();
+                    }
+                }
+                else if (_renderer.SettingsOpen
+                    && !_recording && !_speaking && !_agentBusy
+                    && (DateTime.UtcNow - _lastSettingsActivityUtc) >= AppInactivityTimeout)
+                {
+                    AppendLog($"Settings auto-closed after {AppInactivityTimeout.TotalMinutes:F0} min of inactivity -> returning to EVE face");
+                    _renderer.SettingsOpen = false;
+                    _renderer.SettingsPanel.RevealMetaApiKey = false;
+                    _renderer.SettingsPanel.RevealSpotifyClientId = false;
+                    _canvas.Invalidate();
                 }
             }
 
@@ -630,6 +658,20 @@ internal sealed class MuseTabletForm : Form
         link.DeviceTools.SpotifyPlaybackControlled += action =>
         {
             _spotifyDucking.OnSpotifyToolAction(action);
+            string a = (action ?? "").Trim().ToLowerInvariant();
+            if (a is "play" or "play_story" or "resume" or "next" or "previous" or "prev")
+            {
+                _suppressFollowUpUntilUtc = DateTime.UtcNow.AddSeconds(25);
+                _handoffHoldUntilUtc = DateTime.MinValue;
+                Ui(() =>
+                {
+                    _webAppOverlay.TouchActivity();
+                    if (_recording && _isFollowUpListening && !_heardSpeechInRecording)
+                    {
+                        try { _recordCts?.Cancel(); } catch { }
+                    }
+                });
+            }
         };
         link.DeviceTools.Spotify.LogMessage += AppendLog;
         link.DeviceTools.Inbox.CountChanged += count => Ui(() =>
@@ -948,8 +990,27 @@ internal sealed class MuseTabletForm : Form
                         _agentBusy = false;
                     }
 
+                    bool workingHandoff = !stopNow && LooksLikeWorkingHandoff(reply.Text);
+                    if (workingHandoff)
+                    {
+                        _handoffHoldUntilUtc = DateTime.UtcNow.AddSeconds(75);
+                        AppendLog($"Follow-up suppressed: Muse working handoff detected (holding routines 75s): \"{reply.Text}\"");
+                    }
+                    else
+                    {
+                        _handoffHoldUntilUtc = DateTime.MinValue;
+                    }
+
+                    bool spotifyPlaybackActive = _spotifyDucking.IsPlaying || DateTime.UtcNow < _suppressFollowUpUntilUtc;
+                    if (spotifyPlaybackActive && !stopNow)
+                    {
+                        AppendLog("Follow-up suppressed: Spotify playback active/just launched");
+                    }
+
                     bool shouldFollowUp = playedToEnd
                         && !stopNow
+                        && !workingHandoff
+                        && !spotifyPlaybackActive
                         && !_faceDown
                         && !_recording
                         && !_agentBusy
@@ -970,7 +1031,7 @@ internal sealed class MuseTabletForm : Form
                     else
                     {
                         ResumeWakeWordIfIdle();
-                        if (!_agentBusy && !_recording && !_speaking)
+                        if (!workingHandoff && !_agentBusy && !_recording && !_speaking)
                         {
                             TryResumeSpotifyAfterConversation(stopNow ? "conversation_stop" : "speech_finished", fromTtsLoopExit: true);
                         }
@@ -978,9 +1039,14 @@ internal sealed class MuseTabletForm : Form
                         {
                             if (!_recording)
                             {
-                                _renderer.CallState = _agentBusy ? MuseCallState.Working : MuseCallState.Idle;
-                                _renderer.StatusText = _agentBusy
-                                    ? $"{_renderer.MuseName} travaille encore…"
+                                bool showWorking = !spotifyPlaybackActive && (_agentBusy || workingHandoff);
+                                if (workingHandoff && !spotifyPlaybackActive)
+                                {
+                                    _lastAgentActivityUtc = DateTime.UtcNow;
+                                }
+                                _renderer.CallState = showWorking ? MuseCallState.Working : MuseCallState.Idle;
+                                _renderer.StatusText = showWorking
+                                    ? (workingHandoff ? $"{_renderer.MuseName} s'en occupe…" : $"{_renderer.MuseName} travaille encore…")
                                     : "En ligne — dis « Hey Patate » ou appuie";
                             }
                         });
@@ -1010,6 +1076,7 @@ internal sealed class MuseTabletForm : Form
         if (e.Button != MouseButtons.Left) return;
         if (_renderer.SettingsOpen)
         {
+            _lastSettingsActivityUtc = DateTime.UtcNow;
             _pointerDown = true;
             _downPoint = e.Location;
             _lastDragPoint = e.Location;
@@ -1240,6 +1307,7 @@ internal sealed class MuseTabletForm : Form
 
     private void OpenSettings(SettingsTab? tab = null)
     {
+        _lastSettingsActivityUtc = DateTime.UtcNow;
         if (_webAppOverlay.IsOpen)
         {
             _webAppOverlay.CloseApp();
@@ -1639,6 +1707,7 @@ internal sealed class MuseTabletForm : Form
 
     private bool IsCalmForRoutine() =>
         !_recording && !_speaking && !_agentBusy && !_faceDown
+        && DateTime.UtcNow >= _handoffHoldUntilUtc
         && !_webAppOverlay.IsOpen && !_renderer.SettingsOpen
         && _renderer.UnoTable is null
         && !_renderer.HasOverlayImage;
@@ -2172,6 +2241,48 @@ internal sealed class MuseTabletForm : Form
             || s.Contains("en veille");
     }
 
+    internal static bool LooksLikeWorkingHandoff(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        if (LooksLikeQuestion(text)) return false;
+        string s = text.Trim().ToLowerInvariant();
+        return s.Contains("je regarde")
+            || s.Contains("je vais regarder")
+            || s.Contains("je vérifie")
+            || s.Contains("je verifie")
+            || s.Contains("je vais vérifier")
+            || s.Contains("je vais verifier")
+            || s.Contains("je cherche")
+            || s.Contains("je vais chercher")
+            || s.Contains("je m'en occupe")
+            || s.Contains("je m'occupe")
+            || s.Contains("je te reviens")
+            || s.Contains("je reviens vers toi")
+            || s.Contains("un instant")
+            || s.Contains("une seconde")
+            || s.Contains("quelques secondes")
+            || s.Contains("patiente")
+            || s.Contains("je lance")
+            || s.Contains("je vais lancer")
+            || s.Contains("je te lance")
+            || s.Contains("je te mets")
+            || s.Contains("je mets en route")
+            || s.Contains("je prépare")
+            || s.Contains("je prepare")
+            || s.Contains("je vais préparer")
+            || s.Contains("je vais preparer")
+            || s.Contains("je crée")
+            || s.Contains("je cree")
+            || s.Contains("je vais créer")
+            || s.Contains("je vais creer")
+            || s.Contains("je t'imprime")
+            || s.Contains("je vais imprimer")
+            || s.Contains("j'imprime")
+            || s.Contains("en train de")
+            || s.Contains("je vais voir")
+            || s.Contains("je check");
+    }
+
     internal static bool LooksLikeQuestion(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
@@ -2199,6 +2310,8 @@ internal sealed class MuseTabletForm : Form
         if (!isFollowUp)
         {
             _inboxOfferedThisSession = false;
+            _suppressFollowUpUntilUtc = DateTime.MinValue;
+            _handoffHoldUntilUtc = DateTime.MinValue;
             string pauseReason = wakePrefixPcm16k is { Length: > 0 } ? "wake_word" : "manual_tap";
             Ui(() => PauseSpotifyForConversation(pauseReason));
         }
@@ -3104,7 +3217,16 @@ internal sealed class MuseTabletForm : Form
                 if (root.TryGetProperty("playing", out JsonElement playEl)
                     && (playEl.ValueKind == JsonValueKind.True || playEl.ValueKind == JsonValueKind.False))
                 {
-                    _spotifyDucking.OnPlayerStateChanged(playEl.GetBoolean());
+                    bool playing = playEl.GetBoolean();
+                    _spotifyDucking.OnPlayerStateChanged(playing);
+                    if (playing)
+                    {
+                        _webAppOverlay.TouchActivity();
+                        if (_recording && _isFollowUpListening && !_heardSpeechInRecording)
+                        {
+                            try { _recordCts?.Cancel(); } catch { }
+                        }
+                    }
                 }
             }
             else if (string.Equals(actionName, "spotify_story_started", StringComparison.OrdinalIgnoreCase))

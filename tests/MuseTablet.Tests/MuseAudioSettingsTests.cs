@@ -1662,6 +1662,14 @@ public sealed class MuseAudioSettingsTests
         Assert.True(MuseWebAppOverlay.IsTrustedSpotifyOAuthHost("http://127.0.0.1:8771/callback?code=123"));
         Assert.True(MuseWebAppOverlay.IsTrustedSpotifyOAuthHost("https://accounts.google.com/o/oauth2/auth"));
         Assert.False(MuseWebAppOverlay.IsTrustedSpotifyOAuthHost("https://www.youtube.com/watch?v=123"));
+
+        // 10. Handoff de tâche asynchrone Muse -> supprime l'écoute de suivi (sauf si Muse pose une question !)
+        Assert.True(MuseTabletForm.LooksLikeWorkingHandoff("D'accord, je regarde les activités à l'école aujourd'hui et je te reviens !"));
+        Assert.True(MuseTabletForm.LooksLikeWorkingHandoff("Je m'en occupe tout de suite, un instant !"));
+        Assert.True(MuseTabletForm.LooksLikeWorkingHandoff("Je te lance une histoire sur Spotify !"));
+        Assert.False(MuseTabletForm.LooksLikeWorkingHandoff("Je regarde ça, tu préfères Passe-Partout ou Pat'Patrouille ?"));
+        Assert.False(MuseTabletForm.LooksLikeWorkingHandoff("Il fait 12 degrés et grand soleil aujourd'hui."));
+        Assert.Equal(TimeSpan.FromMinutes(10), MuseTabletForm.AppInactivityTimeout);
     }
 
     private static string NewTempDir() =>
