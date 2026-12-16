@@ -78,6 +78,8 @@ internal sealed class MuseDeviceTools
     public event Action<bool>? StopConversationRequested;
     public event Action<string?>? SettingsRequested;
     public event Action<string>? SpotifyPlayerRequested;
+    public event Action<bool>? SpotifyStoryTimerChanged; // true = démarrer/relancer 30 min, false = annuler
+    private bool _spotifyStoryModeActive;
 
     public MuseDeviceTools(
         IDeviceLocationService? location = null,
@@ -1131,7 +1133,13 @@ internal sealed class MuseDeviceTools
             displayTitle ??= "Playlist de Mayssam";
         }
 
-        return await ExecuteSpotifyPlayWithTabletWakeAsync(rawUri, device, shuffle, displayTitle, ct).ConfigureAwait(false);
+        Dictionary<string, object?> res = await ExecuteSpotifyPlayWithTabletWakeAsync(rawUri, device, shuffle, displayTitle, ct).ConfigureAwait(false);
+        if (res.TryGetValue("ok", out object? okObj) && okObj is true)
+        {
+            _spotifyStoryModeActive = false;
+            SpotifyStoryTimerChanged?.Invoke(false);
+        }
+        return res;
     }
 
     private async Task<Dictionary<string, object?>> HandleSpotifyPlayStoryAsync(JsonElement paramsEl, CancellationToken ct)
@@ -1161,7 +1169,13 @@ internal sealed class MuseDeviceTools
         }
 
         string label = string.IsNullOrWhiteSpace(story.Subtitle) ? story.Name : $"{story.Name} ({story.Subtitle})";
-        return await ExecuteSpotifyPlayWithTabletWakeAsync(story.Uri, device, shuffle: false, label, ct).ConfigureAwait(false);
+        Dictionary<string, object?> res = await ExecuteSpotifyPlayWithTabletWakeAsync(story.Uri, device, shuffle: false, label, ct).ConfigureAwait(false);
+        if (res.TryGetValue("ok", out object? okObj) && okObj is true)
+        {
+            _spotifyStoryModeActive = true;
+            SpotifyStoryTimerChanged?.Invoke(true);
+        }
+        return res;
     }
 
     private async Task<Dictionary<string, object?>> ExecuteSpotifyPlayWithTabletWakeAsync(
@@ -1238,6 +1252,17 @@ internal sealed class MuseDeviceTools
 
         int? vol = ReadInt(paramsEl, "volume");
         MuseSpotifyActionResult res = await _spotify.ControlPlaybackAsync(action, vol, ct).ConfigureAwait(false);
+        if (res.Ok)
+        {
+            if (action is "resume" or "play" && _spotifyStoryModeActive)
+            {
+                SpotifyStoryTimerChanged?.Invoke(true);
+            }
+            else if (action == "pause")
+            {
+                SpotifyStoryTimerChanged?.Invoke(false);
+            }
+        }
         return res.Ok
             ? Ok(new Dictionary<string, object?> { ["message"] = res.Message })
             : new Dictionary<string, object?> { ["ok"] = false, ["error"] = res.Message };

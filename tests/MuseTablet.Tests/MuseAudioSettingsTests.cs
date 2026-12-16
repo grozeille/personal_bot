@@ -1447,14 +1447,18 @@ public sealed class MuseAudioSettingsTests
             sp.NotifyTabletPlayerReady("dev-tablet-1");
 
             var tools = new MuseDeviceTools(appsDirectory: Path.Combine(dir, "apps"), spotifyClient: sp, rng: new Random(7));
+            bool? lastStoryTimerActive = null;
+            tools.SpotifyStoryTimerChanged += active => lastStoryTimerActive = active;
 
-            // Histoire avec sujet ("Passe-Partout") -> choisit ep2
+            // Histoire avec sujet ("Passe-Partout") -> choisit ep2 et arme le minuteur 30 min
             using (JsonDocument doc = JsonDocument.Parse("""{"topic":"Passe-Partout"}"""))
             {
                 var r = await tools.TryExecuteAsync("spotify.play_story", doc.RootElement, CancellationToken.None);
                 Assert.Equal(true, r!["ok"]);
                 Assert.Contains("histoire%20enfant%20Passe-Partout", lastSearchUrl, StringComparison.OrdinalIgnoreCase);
                 Assert.Contains("spotify:episode:ep2", lastPlayBody);
+                Assert.Equal(true, lastStoryTimerActive);
+                Assert.Equal(TimeSpan.FromMinutes(30), MuseTabletForm.StorySessionDuration);
             }
 
             // Histoire sans sujet -> cherche "histoire enfant" et choisit un épisode au hasard
@@ -1465,13 +1469,14 @@ public sealed class MuseAudioSettingsTests
                 Assert.Contains("histoire%20enfant", lastSearchUrl, StringComparison.OrdinalIgnoreCase);
             }
 
-            // Musique sans query -> joue une des playlists par défaut de Mayssam
+            // Musique sans query -> joue une des playlists par défaut de Mayssam et désactive le minuteur histoire
             using (JsonDocument doc = JsonDocument.Parse("{}"))
             {
                 var r = await tools.TryExecuteAsync("spotify.play", doc.RootElement, CancellationToken.None);
                 Assert.Equal(true, r!["ok"]);
                 Assert.Contains("context_uri", lastPlayBody);
                 Assert.Contains("spotify:playlist:", lastPlayBody);
+                Assert.Equal(false, lastStoryTimerActive);
             }
 
             // Chanson précise hors playlist -> cherche dans tout Spotify

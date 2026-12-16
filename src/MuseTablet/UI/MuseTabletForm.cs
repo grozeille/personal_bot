@@ -90,6 +90,9 @@ internal sealed class MuseTabletForm : Form
     private bool _inboxOfferedThisSession;
     private DateTime _lastColoringPrintTapUtc = DateTime.MinValue;
     private int _lastOverlayImageBytesLen;
+    private DateTime? _storyAutoPauseDeadlineUtc;
+    private bool _awaitingStoryContinueAnswer;
+    internal static readonly TimeSpan StorySessionDuration = TimeSpan.FromMinutes(30);
     private int _updateCheckInProgress;
     private int _updateApplyInProgress;
     private PowerLineStatus? _lastPowerLine;
@@ -172,7 +175,12 @@ internal sealed class MuseTabletForm : Form
             ResumeWakeWordIfIdle();
             _canvas.Invalidate();
         };
-        _webAppOverlay.SpotifyPlayerClosed += () => _liveLink?.DeviceTools.Spotify.NotifyTabletPlayerClosed();
+        _webAppOverlay.SpotifyPlayerClosed += () =>
+        {
+            _storyAutoPauseDeadlineUtc = null;
+            _awaitingStoryContinueAnswer = false;
+            _liveLink?.DeviceTools.Spotify.NotifyTabletPlayerClosed();
+        };
         _webAppOverlay.WebMessageToPatate += text =>
         {
             MuseLiveLink? link = _liveLink;
@@ -249,6 +257,13 @@ internal sealed class MuseTabletForm : Form
                 {
                     _lastEventRoutinePollUtc = DateTime.UtcNow;
                     TryPollEventRoutines();
+                }
+
+                // Minuteur 30 min en mode histoire Spotify : pause + "Veux-tu continuer ?"
+                if (_storyAutoPauseDeadlineUtc is DateTime storyEnd && DateTime.UtcNow >= storyEnd)
+                {
+                    _storyAutoPauseDeadlineUtc = null;
+                    TriggerStoryTimeoutCheck();
                 }
             }
 
@@ -594,6 +609,14 @@ internal sealed class MuseTabletForm : Form
             _renderer.ClearOverlayImage();
             _renderer.WakeUp(_clock.Elapsed);
             _ = _webAppOverlay.ShowSpotifyPlayerAsync(playerUrl, "Spotify Patate");
+        });
+        link.DeviceTools.SpotifyStoryTimerChanged += active => Ui(() =>
+        {
+            _awaitingStoryContinueAnswer = false;
+            _storyAutoPauseDeadlineUtc = active ? DateTime.UtcNow + StorySessionDuration : null;
+            AppendLog(active
+                ? $"Spotify story timer armed for {StorySessionDuration.TotalMinutes:F0} min (until {_storyAutoPauseDeadlineUtc:HH:mm} UTC)"
+                : "Spotify story timer cleared");
         });
         link.DeviceTools.Spotify.LogMessage += AppendLog;
         link.DeviceTools.Inbox.CountChanged += count => Ui(() =>
@@ -2494,7 +2517,19 @@ internal sealed class MuseTabletForm : Form
                 });
                 if (isFollowUp)
                 {
-                    TryOfferInboxAtEndOfConversation();
+                    if (_awaitingStoryContinueAnswer)
+                    {
+                        _awaitingStoryContinueAnswer = false;
+                        AppendLog("Spotify story timeout: no reply -> keeping Spotify paused and closing player");
+                        Ui(() =>
+                        {
+                            if (_webAppOverlay.IsSpotifyOpen) _webAppOverlay.CloseApp();
+                        });
+                    }
+                    else
+                    {
+                        TryOfferInboxAtEndOfConversation();
+                    }
                 }
                 return;
             }
@@ -2766,6 +2801,50 @@ internal sealed class MuseTabletForm : Form
             }
             catch
             {
+            }
+        });
+    }
+
+    private void TriggerStoryTimeoutCheck()
+    {
+        MuseLiveLink? link = _liveLink;
+        if (link is not { IsConnected: true, IsRegistered: true }) return;
+
+        AppendLog("Spotify story 30-min timer elapsed -> pausing playback and asking if she wants to continue");
+        _awaitingStoryContinueAnswer = true;
+        _webAppOverlay.PauseSpotifyIfOpen();
+        _wakeListener?.Pause();
+        _agentBusy = true;
+        _lastAgentActivityUtc = DateTime.UtcNow;
+        _renderer.WakeUp(_clock.Elapsed);
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await link.DeviceTools.Spotify.ControlPlaybackAsync("pause", ct: _appCts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                string directive =
+                    "Ça fait 30 minutes que Mayssam écoute des histoires sur Spotify et la lecture vient d'être mise en pause automatiquement. " +
+                    "Demande-lui doucement en une seule phrase courte : « Ça fait 30 minutes qu'on écoute des histoires, veux-tu continuer ? » " +
+                    "Ne reprends PAS la lecture tout de suite : attends sa réponse. Si elle dit oui, appelle `spotify.control(action=\"resume\")`. Si elle dit non, dis simplement bonne nuit / à bientôt sans reprendre.";
+                await link.SendSystemDirectiveAsync("Fin minuteur histoire 30 min", directive, voiceOutput: true, _appCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"Spotify story timeout prompt error: {ex.Message}");
+                _awaitingStoryContinueAnswer = false;
+                Ui(() =>
+                {
+                    _agentBusy = false;
+                    ResumeWakeWordIfIdle();
+                });
             }
         });
     }
