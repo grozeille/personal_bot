@@ -881,12 +881,13 @@ internal sealed class MuseSettingsPanel : IDisposable
 
                 SKRect playBtn = SpotifyPlaylistPlayRect(row);
                 SKRect delBtn = SpotifyPlaylistDeleteRect(row);
-                float textMaxW = Math.Max(60f, playBtn.Left - row.Left - 20f);
-                canvas.DrawText(Ellipsize($"♫ {pl.Name}", _itemFont, textMaxW),
-                    row.Left + 12f, row.MidY + 6f, SKTextAlign.Left, _itemFont, _whitePaint);
+                DrawMusicNoteIcon(canvas, row.Left + 14f, row.MidY, _okTextPaint);
+                float textMaxW = Math.Max(60f, playBtn.Left - (row.Left + 36f) - 10f);
+                canvas.DrawText(Ellipsize(pl.Name, _itemFont, textMaxW),
+                    row.Left + 36f, row.MidY + 6f, SKTextAlign.Left, _itemFont, _whitePaint);
 
                 canvas.DrawRoundRect(playBtn, 10f, 10f, SpotifyConnected ? _onBgPaint : _chipBgPaint);
-                canvas.DrawText("▶", playBtn.MidX, playBtn.MidY + 6f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+                DrawPlayIcon(canvas, playBtn, SpotifyConnected ? _whitePaint : _idleTextPaint);
 
                 bool armed = IsDeleteArmed("sp:" + pl.Uri);
                 canvas.DrawRoundRect(delBtn, 10f, 10f, armed ? _dangerConfirmBgPaint : _resetBgPaint);
@@ -913,8 +914,13 @@ internal sealed class MuseSettingsPanel : IDisposable
         SKRect openBtn = SpotifyOpenPlayerRect(width, height);
         canvas.DrawRoundRect(openBtn, 14f, 14f, SpotifyConnected ? _onBgPaint : _chipBgPaint);
         canvas.DrawRoundRect(openBtn, 14f, 14f, SpotifyConnected ? _onBorderPaint : _idleBorderPaint);
-        canvas.DrawText("♫ Ouvrir le lecteur Spotify tactile", openBtn.MidX, openBtn.MidY + 6f,
-            SKTextAlign.Center, _bonusFont, SpotifyConnected ? _whitePaint : _idleTextPaint);
+        const string openLabel = "Ouvrir le lecteur Spotify tactile";
+        float openTextW = _bonusFont.MeasureText(openLabel);
+        float openStartX = openBtn.MidX - (openTextW + 24f) * 0.5f;
+        SKPaint openPaint = SpotifyConnected ? _whitePaint : _idleTextPaint;
+        DrawMusicNoteIcon(canvas, openStartX, openBtn.MidY, openPaint);
+        canvas.DrawText(openLabel, openStartX + 24f, openBtn.MidY + 6f,
+            SKTextAlign.Left, _bonusFont, openPaint);
 
         string footer = _notice is not null && (DateTime.UtcNow - _noticeUtc).TotalSeconds < 5.0
             ? _notice
@@ -1073,6 +1079,48 @@ internal sealed class MuseSettingsPanel : IDisposable
             canvas.DrawLine(cx - 9f, cy + 7f, cx + 9f, cy - 7f, _iconStroke);
         }
         canvas.DrawText(revealed ? "Masquer" : "Voir", rect.Left + 36f, rect.MidY + 6f, SKTextAlign.Left, _cardActionFont, _whitePaint);
+    }
+
+    private static void DrawPlayIcon(SKCanvas canvas, SKRect rect, SKPaint fillPaint)
+    {
+        float cx = rect.MidX + 1.5f;
+        float cy = rect.MidY;
+        using var path = new SKPath();
+        path.MoveTo(cx - 6f, cy - 7.5f);
+        path.LineTo(cx + 7.5f, cy);
+        path.LineTo(cx - 6f, cy + 7.5f);
+        path.Close();
+        canvas.DrawPath(path, fillPaint);
+    }
+
+    private static void DrawMusicNoteIcon(SKCanvas canvas, float leftX, float midY, SKPaint paint)
+    {
+        using var stemPaint = new SKPaint
+        {
+            Color = paint.Color,
+            IsAntialias = true,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 2f,
+            StrokeCap = SKStrokeCap.Round,
+        };
+        // Deux croches liées (vectoriel pur, zéro glyphe manquant sous Segoe UI)
+        float x1 = leftX + 3.5f;
+        float y1 = midY + 5.5f;
+        float x2 = leftX + 13.5f;
+        float y2 = midY + 3.5f;
+        canvas.DrawCircle(x1, y1, 3.0f, paint);
+        canvas.DrawCircle(x2, y2, 3.0f, paint);
+        canvas.DrawLine(x1 + 2.5f, y1, x1 + 2.5f, midY - 6.0f, stemPaint);
+        canvas.DrawLine(x2 + 2.5f, y2, x2 + 2.5f, midY - 8.0f, stemPaint);
+        using var beamPaint = new SKPaint
+        {
+            Color = paint.Color,
+            IsAntialias = true,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 3f,
+            StrokeCap = SKStrokeCap.Butt,
+        };
+        canvas.DrawLine(x1 + 2.5f, midY - 6.0f, x2 + 2.5f, midY - 8.0f, beamPaint);
     }
 
     private void DrawRoutinesTab(SKCanvas canvas, int width, int height)
