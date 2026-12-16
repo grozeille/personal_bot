@@ -1475,7 +1475,7 @@ internal sealed class MuseSpotifyClient : IDisposable
               let isPlayingNow = false;
               let isFullscreen = false;
               let autoFsTimer = null;
-              const AUTO_FS_DELAY_MS = 10000;
+              const AUTO_FS_DELAY_MS = 30000;
 
               function clearAutoFullscreenTimer() {
                 if (autoFsTimer) {
