@@ -1226,7 +1226,7 @@ internal sealed class MuseTabletForm : Form
     private void HandleSettingsPanelTap(Point at)
     {
         SettingsHit hit = _renderer.SettingsPanel.HitTest(at.X, at.Y, ClientSize.Width, ClientSize.Height);
-        if (hit.Kind != SettingsHitKind.RoutineDelete)
+        if (hit.Kind is not (SettingsHitKind.RoutineDelete or SettingsHitKind.SpotifyDeleteFavorite))
         {
             _renderer.SettingsPanel.ClearDeleteConfirm();
         }
@@ -1259,6 +1259,7 @@ internal sealed class MuseTabletForm : Form
                 _renderer.SettingsPanel.RevealMetaApiKey = false;
                 _renderer.SettingsPanel.ActiveTab = SettingsTab.Spotify;
                 _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify);
+                RefreshSpotifyPlaylistNamesInBackground();
                 break;
             case SettingsHitKind.SpotifyPasteClientId:
                 PasteSpotifyClientIdFromClipboard();
@@ -1274,6 +1275,12 @@ internal sealed class MuseTabletForm : Form
                 break;
             case SettingsHitKind.SpotifyPastePlaylist:
                 PasteSpotifyPlaylistFromClipboard();
+                break;
+            case SettingsHitKind.SpotifyPlayFavorite:
+                PlaySpotifyFavoriteFromPanel(hit.TargetId);
+                break;
+            case SettingsHitKind.SpotifyDeleteFavorite:
+                DeleteSpotifyFavoriteFromPanel(hit.TargetId);
                 break;
             case SettingsHitKind.SpotifyOpenPlayer:
                 OpenSpotifyPlayerFromPanel();
@@ -2895,6 +2902,7 @@ internal sealed class MuseTabletForm : Form
                 _renderer.SettingsPanel.ShowNotice(msg);
                 _canvas.Invalidate();
             });
+            if (ok) RefreshSpotifyPlaylistNamesInBackground();
         });
     }
 
@@ -2907,6 +2915,30 @@ internal sealed class MuseTabletForm : Form
         _renderer.SettingsPanel.SpotifyStatusLine = "Spotify déconnecté.";
         _renderer.SettingsPanel.ShowNotice("Compte Spotify déconnecté");
         AppendLog("Settings: Spotify disconnected");
+    }
+
+    private void RefreshSpotifyPlaylistNamesInBackground()
+    {
+        MuseSpotifyClient? sp = _liveLink?.DeviceTools.Spotify;
+        if (sp is null || !sp.IsConnected) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                bool changed = await sp.RefreshMissingPlaylistNamesAsync(_appCts.Token).ConfigureAwait(false);
+                if (changed)
+                {
+                    Ui(() =>
+                    {
+                        _renderer.SettingsPanel.SyncSpotifyState(sp);
+                        _canvas.Invalidate();
+                    });
+                }
+            }
+            catch
+            {
+            }
+        });
     }
 
     private void PasteSpotifyPlaylistFromClipboard()
@@ -2922,13 +2954,53 @@ internal sealed class MuseTabletForm : Form
                 return;
             }
             _renderer.SettingsPanel.SyncSpotifyState(sp);
-            _renderer.SettingsPanel.ShowNotice("Playlist par défaut ajoutée !");
-            AppendLog("Settings: Spotify default playlist added");
+            _renderer.SettingsPanel.ShowNotice("Playlist favorite ajoutée !");
+            AppendLog("Settings: Spotify favorite playlist added");
+            RefreshSpotifyPlaylistNamesInBackground();
         }
         catch (Exception ex)
         {
             _renderer.SettingsPanel.ShowNotice($"Erreur collage playlist : {ex.Message}");
         }
+    }
+
+    private void PlaySpotifyFavoriteFromPanel(string? uri)
+    {
+        MuseLiveLink? link = _liveLink;
+        if (link is null || string.IsNullOrWhiteSpace(uri)) return;
+        if (!link.DeviceTools.Spotify.IsConnected)
+        {
+            _renderer.SettingsPanel.ShowNotice("Connecte d'abord Spotify Premium");
+            return;
+        }
+        _renderer.SettingsOpen = false;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(new { uri, shuffle = true }));
+                await link.DeviceTools.TryExecuteAsync("spotify.play", doc.RootElement, _appCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"Settings Spotify play favorite error: {ex.Message}");
+            }
+        });
+    }
+
+    private void DeleteSpotifyFavoriteFromPanel(string? uri)
+    {
+        MuseSpotifyClient? sp = _liveLink?.DeviceTools.Spotify;
+        if (sp is null || string.IsNullOrWhiteSpace(uri)) return;
+        if (!_renderer.SettingsPanel.ConsumeOrArmDeleteConfirm("sp:" + uri))
+        {
+            _renderer.SettingsPanel.ShowNotice("Appuie une 2ᵉ fois pour retirer la playlist");
+            return;
+        }
+        var (removed, msg) = sp.RemoveFavoritePlaylist(uri);
+        _renderer.SettingsPanel.SyncSpotifyState(sp);
+        _renderer.SettingsPanel.ShowNotice(msg);
+        AppendLog($"Settings Spotify remove favorite (removed={removed}): {msg}");
     }
 
     private void OpenSpotifyPlayerFromPanel()

@@ -1389,9 +1389,25 @@ public sealed class MuseAudioSettingsTests
             {
                 return StubHttpHandler.Json("""{"access_token":"tok-123","expires_in":3600}""");
             }
+            if (url.Contains("/v1/playlists/"))
+            {
+                return StubHttpHandler.Json("""{"name":"Disney en français"}""");
+            }
             if (url.Contains("/v1/search"))
             {
                 lastSearchUrl = url;
+                if (url.Contains("type=playlist"))
+                {
+                    return StubHttpHandler.Json("""
+                    {
+                      "playlists": {
+                        "items": [
+                          { "uri": "spotify:playlist:999abc", "name": "Histoires Disney VF", "owner": { "display_name": "Disney" } }
+                        ]
+                      }
+                    }
+                    """);
+                }
                 if (url.Contains("type=episode"))
                 {
                     return StubHttpHandler.Json("""
@@ -1494,7 +1510,34 @@ public sealed class MuseAudioSettingsTests
                 Assert.Equal(true, r!["ok"]);
             }
 
-            // 4. Onglet Paramètres Spotify (hit-test + rendu Skia sans erreur)
+            // Outils favoris : ajout par URL (nom résolu via API), ajout par recherche, liste, suppression
+            using (JsonDocument doc = JsonDocument.Parse("""{"url":"https://open.spotify.com/playlist/777xyz"}"""))
+            {
+                var r = await tools.TryExecuteAsync("spotify.add_favorite_playlist", doc.RootElement, CancellationToken.None);
+                Assert.Equal(true, r!["ok"]);
+                var p = (Dictionary<string, object?>)r["payload"]!;
+                Assert.Equal("Disney en français", p["name"]);
+            }
+            using (JsonDocument doc = JsonDocument.Parse("""{"query":"Disney VF"}"""))
+            {
+                var r = await tools.TryExecuteAsync("spotify.add_favorite_playlist", doc.RootElement, CancellationToken.None);
+                Assert.Equal(true, r!["ok"]);
+            }
+            using (JsonDocument doc = JsonDocument.Parse("{}"))
+            {
+                var r = await tools.TryExecuteAsync("spotify.list_favorite_playlists", doc.RootElement, CancellationToken.None);
+                Assert.Equal(true, r!["ok"]);
+                var p = (Dictionary<string, object?>)r["payload"]!;
+                Assert.Equal(4, p["count"]);
+            }
+            using (JsonDocument doc = JsonDocument.Parse("""{"name":"Disney en français"}"""))
+            {
+                var r = await tools.TryExecuteAsync("spotify.remove_favorite_playlist", doc.RootElement, CancellationToken.None);
+                Assert.Equal(true, r!["ok"]);
+            }
+            Assert.Equal(3, sp.GetFavoritePlaylists().Count);
+
+            // 4. Onglet Paramètres Spotify (hit-test + liste favoris Jouer/Suppr. + rendu Skia sans erreur)
             using var panel = new MuseSettingsPanel();
             panel.SyncSpotifyState(sp);
             SKRect spTab = MuseSettingsPanel.TabRect(W, SettingsTab.Spotify);
@@ -1504,6 +1547,14 @@ public sealed class MuseAudioSettingsTests
             Assert.Equal(SettingsHitKind.SpotifyPasteClientId, panel.HitTest(pasteBtn.MidX, pasteBtn.MidY, W, H).Kind);
             SKRect connBtn = MuseSettingsPanel.SpotifyConnectRect(W);
             Assert.Equal(SettingsHitKind.SpotifyConnect, panel.HitTest(connBtn.MidX, connBtn.MidY, W, H).Kind);
+            SKRect firstRow = panel.SpotifyPlaylistRowRect(0, W, H);
+            SKRect rowPlay = MuseSettingsPanel.SpotifyPlaylistPlayRect(firstRow);
+            SKRect rowDel = MuseSettingsPanel.SpotifyPlaylistDeleteRect(firstRow);
+            Assert.Equal(SettingsHitKind.SpotifyPlayFavorite, panel.HitTest(rowPlay.MidX, rowPlay.MidY, W, H).Kind);
+            SettingsHit delHit = panel.HitTest(rowDel.MidX, rowDel.MidY, W, H);
+            Assert.Equal(SettingsHitKind.SpotifyDeleteFavorite, delHit.Kind);
+            Assert.False(panel.ConsumeOrArmDeleteConfirm("sp:" + delHit.TargetId));
+            Assert.True(panel.ConsumeOrArmDeleteConfirm("sp:" + delHit.TargetId));
 
             using var surface = SKSurface.Create(new SKImageInfo(W, H));
             panel.Draw(surface.Canvas, W, H);

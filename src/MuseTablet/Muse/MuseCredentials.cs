@@ -94,7 +94,7 @@ internal sealed class MuseCredentialStore
         ## Écran Web, TV, Spotify & Routines
         - **Web / Lettre** : `ui.show_html(html, title, save_as?)` (`ui.list_apps`, `ui.open_app`, `ui.close`, `ui.get_logs`) ; `ui.open_url(url, title?)` (HTTPS child-safe).
         - **Image / Cast / TV / Imprimante** : `ui.show_image(keep_open=true)` ; `cast.show_image`/`stop` ; `tv.launch_show`/`now_playing` (Netflix/Crunchyroll) ; `printer.print_image` (coloriage = N&B fond blanc `color=false`).
-        - **Spotify (lecture seule)** : `spotify.play_story(topic?)` (histoire enfant), `spotify.play(query?)` (playlists Mayssam ou chanson), `spotify.search`/`control`.
+        - **Spotify (lecture seule)** : `spotify.play_story(topic?)` (histoire enfant), `spotify.play(query?)` (favoris ou chanson), `spotify.add/list/remove_favorite_playlist`, `spotify.search`/`control`.
         - **Routines & Messages** : `ui.show_video`, `ui.show_settings`, `routine.set(id, prompt, trigger?, delivery?, time?, days?)`, `inbox.add`/`list`/`consume`.
         """;
 

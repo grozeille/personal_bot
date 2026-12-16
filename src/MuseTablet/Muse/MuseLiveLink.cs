@@ -171,7 +171,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`ui.show_image(url?, caption?, keep_open?)` (mets `keep_open=true` quand on veut garder l'image affichée sans timer pour dessiner/colorier), `printer.print_image(url?, color?, copies?)` (si on demande « imprimer en coloriage », génère d'abord une version coloriage N&B contours noirs nets sur fond blanc pur, affiche-la avec `keep_open=true` puis imprime avec `color=false`), " +
                 "`cast.show_image(device, url?, title?)` / `cast.list_devices` / `cast.stop(device)` pour afficher une image en Chromecast sur une Google TV (« Télé du haut » ou « Télé du bas »), " +
                 "`tv.now_playing(device?)` / `tv.launch_show(device, url, platform?, title?)` pour savoir ce qui passe sur la Google TV ou lancer directement une série/épisode Netflix ou Crunchyroll sur la Télé du bas ou du haut, " +
-                "`spotify.play_story(topic?, device?)` (OBLIGATOIRE dès qu'on demande de raconter/lire une histoire : sans sujet -> histoire enfant au hasard sur Spotify Podcasts ; avec sujet ex. 'Passe-Partout' -> histoire la plus pertinente), `spotify.play(query?, uri?, type?, shuffle?, device?)` (musique : sans query -> playlists de Mayssam en aléatoire ; avec query -> n'importe quelle chanson sur Spotify), `spotify.search` / `spotify.control(action)` (pause/resume/next/previous/volume/now_playing), " +
+                "`spotify.play_story(topic?, device?)` (OBLIGATOIRE dès qu'on demande de raconter/lire une histoire : sans sujet -> histoire enfant au hasard sur Spotify Podcasts ; avec sujet ex. 'Passe-Partout' -> histoire la plus pertinente), `spotify.play(query?, uri?, type?, shuffle?, device?)` (musique : sans query -> playlists favorites de Mayssam en aléatoire ; avec query -> n'importe quelle chanson sur Spotify), `spotify.add_favorite_playlist(url?, query?, name?)` / `spotify.list_favorite_playlists` / `spotify.remove_favorite_playlist(uri_or_name)` (gestion locale des playlists favorites), `spotify.search` / `spotify.control(action)` (pause/resume/next/previous/volume/now_playing), " +
                 "`ui.show_settings(tab=\"audio\"|\"stt\"|\"routines\"|\"spotify\")` pour afficher les paramètres son/STT/routines/Spotify, " +
                 "`conversation.stop(silent=false)` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'), " +
                 "`conversation.stop(silent=true)` si c'est un faux positif / bruit de fond / TV / charabia / conversation entre autres personnes (ne dis rien, réponds [SILENCE]). " +
@@ -2081,6 +2081,36 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                             ["volume"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Volume 0-100 when action='volume'." },
                         },
                         ["timeout_ms"] = 10000,
+                    },
+                    ["spotify.add_favorite_playlist"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Add a Spotify playlist to the tablet's local favorites list (read-only on the Spotify account). Accepts an open.spotify.com/playlist/... URL, a spotify:playlist:... URI, or a search query.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Spotify playlist URL (https://open.spotify.com/playlist/...) or URI (spotify:playlist:...)." },
+                            ["query"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Search query to find a playlist by name when no URL is provided." },
+                            ["name"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional friendly display name (fetched automatically from Spotify if omitted)." },
+                        },
+                        ["timeout_ms"] = 15000,
+                    },
+                    ["spotify.list_favorite_playlists"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "List all favorite Spotify playlists saved locally on the tablet.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["spotify.remove_favorite_playlist"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Remove a playlist from the tablet's local favorites list (does NOT modify the Spotify account).",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["uri"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Playlist URI or URL." },
+                            ["name"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Playlist name (partial match)." },
+                        },
+                        ["timeout_ms"] = 5000,
                     },
                 },
             },

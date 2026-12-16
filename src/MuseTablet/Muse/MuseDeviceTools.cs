@@ -277,6 +277,15 @@ internal sealed class MuseDeviceTools
             case "spotify.control":
                 return await HandleSpotifyControlAsync(paramsEl, ct).ConfigureAwait(false);
 
+            case "spotify.add_favorite_playlist":
+                return await HandleSpotifyAddFavoritePlaylistAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "spotify.list_favorite_playlists":
+                return HandleSpotifyListFavoritePlaylists();
+
+            case "spotify.remove_favorite_playlist":
+                return HandleSpotifyRemoveFavoritePlaylist(paramsEl);
+
             case "ui.show_video":
                 return await HandleUiShowVideoAsync(paramsEl, ct).ConfigureAwait(false);
 
@@ -1266,6 +1275,58 @@ internal sealed class MuseDeviceTools
         return res.Ok
             ? Ok(new Dictionary<string, object?> { ["message"] = res.Message })
             : new Dictionary<string, object?> { ["ok"] = false, ["error"] = res.Message };
+    }
+
+    private async Task<Dictionary<string, object?>> HandleSpotifyAddFavoritePlaylistAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? url = ReadString(paramsEl, "url") ?? ReadString(paramsEl, "uri");
+        string? query = ReadString(paramsEl, "query");
+        string? name = ReadString(paramsEl, "name") ?? ReadString(paramsEl, "label");
+
+        var (ok, msg, pl) = await _spotify.AddFavoritePlaylistAsync(url, query, name, ct).ConfigureAwait(false);
+        if (!ok)
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = msg };
+        }
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = msg,
+            ["uri"] = pl?.Uri,
+            ["name"] = pl?.Name,
+            ["count"] = _spotify.GetFavoritePlaylists().Count,
+        });
+    }
+
+    private Dictionary<string, object?> HandleSpotifyListFavoritePlaylists()
+    {
+        IReadOnlyList<MuseSpotifyFavoritePlaylist> list = _spotify.GetFavoritePlaylists();
+        return Ok(new Dictionary<string, object?>
+        {
+            ["count"] = list.Count,
+            ["playlists"] = list.Select(p => new Dictionary<string, object?>
+            {
+                ["uri"] = p.Uri,
+                ["name"] = p.Name,
+            }).ToList(),
+            ["message"] = list.Count == 0
+                ? "Aucune playlist favorite Spotify enregistrée."
+                : $"Playlists favorites : {string.Join(", ", list.Select(p => p.Name))}.",
+        });
+    }
+
+    private Dictionary<string, object?> HandleSpotifyRemoveFavoritePlaylist(JsonElement paramsEl)
+    {
+        string? target = ReadString(paramsEl, "uri") ?? ReadString(paramsEl, "url") ?? ReadString(paramsEl, "name");
+        var (removed, msg) = _spotify.RemoveFavoritePlaylist(target ?? "");
+        if (!removed)
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = msg };
+        }
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = msg,
+            ["count"] = _spotify.GetFavoritePlaylists().Count,
+        });
     }
 
     internal static byte[]? TryDecodeBase64Image(string raw) => TryDecodeBase64Bytes(raw, MaxImageBytes);

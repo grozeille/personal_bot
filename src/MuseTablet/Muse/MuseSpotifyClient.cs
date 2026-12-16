@@ -29,7 +29,12 @@ internal sealed class MuseSpotifyConfig
 
     [JsonPropertyName("default_playlists")]
     public List<string> DefaultPlaylistUris { get; set; } = new();
+
+    [JsonPropertyName("playlist_names")]
+    public Dictionary<string, string> PlaylistNames { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
+
+internal sealed record MuseSpotifyFavoritePlaylist(string Uri, string Name);
 
 internal sealed record MuseSpotifyItem(
     string Uri,
@@ -122,6 +127,23 @@ internal sealed class MuseSpotifyClient : IDisposable
     public string? TabletDeviceId { get { lock (_stateLock) return _tabletDeviceId; } }
     public IReadOnlyList<string> DefaultPlaylistUris { get { lock (_stateLock) return _config.DefaultPlaylistUris.ToList(); } }
 
+    public IReadOnlyList<MuseSpotifyFavoritePlaylist> GetFavoritePlaylists()
+    {
+        lock (_stateLock)
+        {
+            var list = new List<MuseSpotifyFavoritePlaylist>(_config.DefaultPlaylistUris.Count);
+            for (int i = 0; i < _config.DefaultPlaylistUris.Count; i++)
+            {
+                string uri = _config.DefaultPlaylistUris[i];
+                string name = _config.PlaylistNames.TryGetValue(uri, out string? cached) && !string.IsNullOrWhiteSpace(cached)
+                    ? cached
+                    : $"Playlist {i + 1} ({uri.Split(':').Last()})";
+                list.Add(new MuseSpotifyFavoritePlaylist(uri, name));
+            }
+            return list;
+        }
+    }
+
     public string PlayerPageUrl => $"http://127.0.0.1:{LoopbackPort}/player?s={_sessionSecret}";
 
     public event Action<string>? LogMessage;
@@ -175,7 +197,7 @@ internal sealed class MuseSpotifyClient : IDisposable
         }
     }
 
-    public bool AddOrSetDefaultPlaylist(string rawUrlOrUri)
+    public bool AddOrSetDefaultPlaylist(string rawUrlOrUri, string? displayName = null)
     {
         string? norm = NormalizeSpotifyUri(rawUrlOrUri);
         if (norm is null || !norm.StartsWith("spotify:playlist:", StringComparison.Ordinal))
@@ -186,13 +208,157 @@ internal sealed class MuseSpotifyClient : IDisposable
         {
             _config.DefaultPlaylistUris.RemoveAll(u => string.Equals(u, norm, StringComparison.OrdinalIgnoreCase));
             _config.DefaultPlaylistUris.Insert(0, norm);
-            if (_config.DefaultPlaylistUris.Count > 6)
+            if (!string.IsNullOrWhiteSpace(displayName))
             {
-                _config.DefaultPlaylistUris.RemoveRange(6, _config.DefaultPlaylistUris.Count - 6);
+                _config.PlaylistNames[norm] = displayName.Trim();
+            }
+            if (_config.DefaultPlaylistUris.Count > 16)
+            {
+                _config.DefaultPlaylistUris.RemoveRange(16, _config.DefaultPlaylistUris.Count - 16);
             }
             SaveConfigLocked();
         }
         return true;
+    }
+
+    public async Task<(bool Ok, string Message, MuseSpotifyFavoritePlaylist? Playlist)> AddFavoritePlaylistAsync(
+        string? rawUrlOrUri,
+        string? query = null,
+        string? customName = null,
+        CancellationToken ct = default)
+    {
+        string? normUri = NormalizeSpotifyUri(rawUrlOrUri);
+        string? resolvedName = string.IsNullOrWhiteSpace(customName) ? null : customName.Trim();
+
+        if (normUri is null && !string.IsNullOrWhiteSpace(query))
+        {
+            if (!IsConnected)
+            {
+                return (false, "Spotify n'est pas connecté : donne l'URL open.spotify.com/playlist/… ou connecte Spotify dans Paramètres.", null);
+            }
+            List<MuseSpotifyItem> found = await SearchAsync(query.Trim(), "playlist", limit: 6, ct: ct).ConfigureAwait(false);
+            if (found.Count == 0)
+            {
+                return (false, $"Aucune playlist Spotify trouvée pour « {query} ».", null);
+            }
+            normUri = found[0].Uri;
+            resolvedName ??= found[0].Name;
+        }
+
+        if (normUri is null || !normUri.StartsWith("spotify:playlist:", StringComparison.Ordinal))
+        {
+            return (false, "URL ou URI de playlist Spotify attendue (ex. https://open.spotify.com/playlist/…).", null);
+        }
+
+        if (string.IsNullOrWhiteSpace(resolvedName) && IsConnected)
+        {
+            resolvedName = await FetchPlaylistNameAsync(normUri, ct).ConfigureAwait(false);
+        }
+
+        AddOrSetDefaultPlaylist(normUri, resolvedName);
+        MuseSpotifyFavoritePlaylist saved = GetFavoritePlaylists().First(p => string.Equals(p.Uri, normUri, StringComparison.OrdinalIgnoreCase));
+        return (true, $"Playlist « {saved.Name} » ajoutée aux favoris !", saved);
+    }
+
+    public (bool Removed, string Message) RemoveFavoritePlaylist(string uriOrName)
+    {
+        if (string.IsNullOrWhiteSpace(uriOrName))
+        {
+            return (false, "Précise la playlist à retirer.");
+        }
+        string? normUri = NormalizeSpotifyUri(uriOrName);
+        string normName = NormalizeText(uriOrName);
+
+        lock (_stateLock)
+        {
+            string? targetUri = null;
+            if (normUri is not null)
+            {
+                targetUri = _config.DefaultPlaylistUris.FirstOrDefault(u => string.Equals(u, normUri, StringComparison.OrdinalIgnoreCase));
+            }
+            if (targetUri is null)
+            {
+                foreach (string u in _config.DefaultPlaylistUris)
+                {
+                    if (_config.PlaylistNames.TryGetValue(u, out string? n) && NormalizeText(n).Contains(normName, StringComparison.Ordinal))
+                    {
+                        targetUri = u;
+                        break;
+                    }
+                    if (u.Contains(uriOrName.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        targetUri = u;
+                        break;
+                    }
+                }
+            }
+            if (targetUri is null)
+            {
+                return (false, $"Playlist favorite « {uriOrName} » introuvable.");
+            }
+            string removedName = _config.PlaylistNames.TryGetValue(targetUri, out string? rn) && !string.IsNullOrWhiteSpace(rn)
+                ? rn
+                : targetUri;
+            _config.DefaultPlaylistUris.RemoveAll(u => string.Equals(u, targetUri, StringComparison.OrdinalIgnoreCase));
+            _config.PlaylistNames.Remove(targetUri);
+            SaveConfigLocked();
+            return (true, $"Playlist « {removedName} » retirée des favoris.");
+        }
+    }
+
+    public async Task<bool> RefreshMissingPlaylistNamesAsync(CancellationToken ct = default)
+    {
+        if (!IsConnected) return false;
+        List<string> missing;
+        lock (_stateLock)
+        {
+            missing = _config.DefaultPlaylistUris
+                .Where(u => !_config.PlaylistNames.TryGetValue(u, out string? n) || string.IsNullOrWhiteSpace(n))
+                .ToList();
+        }
+        if (missing.Count == 0) return false;
+
+        bool changed = false;
+        foreach (string uri in missing)
+        {
+            string? name = await FetchPlaylistNameAsync(uri, ct).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                lock (_stateLock)
+                {
+                    _config.PlaylistNames[uri] = name;
+                    changed = true;
+                }
+            }
+        }
+        if (changed)
+        {
+            lock (_stateLock) SaveConfigLocked();
+        }
+        return changed;
+    }
+
+    private async Task<string?> FetchPlaylistNameAsync(string playlistUri, CancellationToken ct)
+    {
+        try
+        {
+            string pid = playlistUri.Split(':').Last();
+            string? token = await GetValidAccessTokenAsync(ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(token)) return null;
+            using HttpResponseMessage resp = await SendAuthedAsync(
+                HttpMethod.Get,
+                $"https://api.spotify.com/v1/playlists/{Uri.EscapeDataString(pid)}?fields=name",
+                token,
+                null,
+                ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return null;
+            using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            return TryGetStr(doc.RootElement, "name");
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public void Disconnect()
@@ -1296,6 +1462,9 @@ internal sealed class MuseSpotifyClient : IDisposable
                 if (loaded is not null)
                 {
                     loaded.DefaultPlaylistUris ??= new();
+                    loaded.PlaylistNames = loaded.PlaylistNames is null
+                        ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                        : new Dictionary<string, string>(loaded.PlaylistNames, StringComparer.OrdinalIgnoreCase);
                     if (loaded.DefaultPlaylistUris.Count == 0)
                     {
                         loaded.DefaultPlaylistUris.AddRange(DefaultMayssamPlaylists);

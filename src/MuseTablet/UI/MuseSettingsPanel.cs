@@ -49,6 +49,8 @@ internal enum SettingsHitKind
     SpotifyDisconnect,
     SpotifyPastePlaylist,
     SpotifyOpenPlayer,
+    SpotifyPlayFavorite,
+    SpotifyDeleteFavorite,
 }
 
 internal readonly record struct SettingsHit(SettingsHitKind Kind, int DeviceNumber, string? TargetId = null);
@@ -77,6 +79,9 @@ internal sealed class MuseSettingsPanel : IDisposable
     internal const float RoutineCardHeight = 148f;
     internal const float RoutineCardGap = 12f;
     internal const int RoutinesScrollColumn = 2;
+    internal const int SpotifyPlaylistsScrollColumn = 3;
+    internal const float SpotifyPlaylistRowHeight = 52f;
+    internal const float SpotifyPlaylistRowGap = 8f;
 
     private readonly SKFont _titleFont = new(SKTypeface.Default, 26f);
     private readonly SKFont _subtitleFont = new(SKTypeface.Default, 15f);
@@ -123,6 +128,7 @@ internal sealed class MuseSettingsPanel : IDisposable
     private float _speakerScroll;
     private float _micScroll;
     private float _routineScroll;
+    private float _spotifyPlaylistScroll;
     private string? _notice;
     private DateTime _noticeUtc;
     private string? _confirmDeleteRoutineId;
@@ -156,7 +162,7 @@ internal sealed class MuseSettingsPanel : IDisposable
     public bool RevealSpotifyClientId { get; set; }
     public bool SpotifyConnected { get; private set; }
     public string? SpotifyAccountName { get; private set; }
-    public IReadOnlyList<string> SpotifyDefaultPlaylists { get; private set; } = MuseSpotifyClient.DefaultMayssamPlaylists;
+    public IReadOnlyList<MuseSpotifyFavoritePlaylist> SpotifyFavoritePlaylists { get; private set; } = Array.Empty<MuseSpotifyFavoritePlaylist>();
     public string SpotifyStatusLine { get; set; } = $"Redirect URI : {MuseSpotifyClient.RedirectUri}";
 
     public void SyncSpotifyState(MuseSpotifyClient? spotify)
@@ -165,7 +171,8 @@ internal sealed class MuseSettingsPanel : IDisposable
         SpotifyClientId = spotify.ClientId;
         SpotifyConnected = spotify.IsConnected;
         SpotifyAccountName = spotify.AccountName;
-        SpotifyDefaultPlaylists = spotify.DefaultPlaylistUris;
+        SpotifyFavoritePlaylists = spotify.GetFavoritePlaylists();
+        _spotifyPlaylistScroll = ClampSpotifyPlaylistScroll(_spotifyPlaylistScroll, SpotifyFavoritePlaylists.Count, LastHeight);
     }
 
     public void SetUpdateState(string line, bool actionAvailable)
@@ -424,18 +431,44 @@ internal sealed class MuseSettingsPanel : IDisposable
         return new SKRect(conn.Right + 10f, conn.Top, card.Right - 14f, conn.Bottom);
     }
 
-    public static SKRect SpotifyPlaylistsCardRect(int width) => new(Margin, 290f, width - Margin, 476f);
-
-    public static SKRect SpotifyPastePlaylistRect(int width)
+    public static SKRect SpotifyPlaylistsCardRect(int width, int height)
     {
-        SKRect card = SpotifyPlaylistsCardRect(width);
-        return new SKRect(card.Right - 186f, card.Top + 12f, card.Right - 14f, card.Top + 52f);
+        SKRect openBtn = SpotifyOpenPlayerRect(width, height);
+        return new SKRect(Margin, 288f, width - Margin, Math.Max(430f, openBtn.Top - 12f));
+    }
+
+    public static SKRect SpotifyPastePlaylistRect(int width, int height)
+    {
+        SKRect card = SpotifyPlaylistsCardRect(width, height);
+        return new SKRect(card.Right - 178f, card.Top + 10f, card.Right - 14f, card.Top + 48f);
+    }
+
+    public static SKRect SpotifyPlaylistsViewport(int width, int height)
+    {
+        SKRect card = SpotifyPlaylistsCardRect(width, height);
+        return new SKRect(card.Left + 12f, card.Top + 56f, card.Right - 12f, card.Bottom - 30f);
+    }
+
+    public SKRect SpotifyPlaylistRowRect(int index, int width, int height)
+    {
+        SKRect view = SpotifyPlaylistsViewport(width, height);
+        float y = view.Top + index * (SpotifyPlaylistRowHeight + SpotifyPlaylistRowGap) - _spotifyPlaylistScroll;
+        return new SKRect(view.Left, y, view.Right - 8f, y + SpotifyPlaylistRowHeight);
+    }
+
+    public static SKRect SpotifyPlaylistDeleteRect(SKRect row) =>
+        new(row.Right - 110f, row.Top + 6f, row.Right - 6f, row.Bottom - 6f);
+
+    public static SKRect SpotifyPlaylistPlayRect(SKRect row)
+    {
+        SKRect del = SpotifyPlaylistDeleteRect(row);
+        return new SKRect(del.Left - 72f, row.Top + 6f, del.Left - 8f, row.Bottom - 6f);
     }
 
     public static SKRect SpotifyOpenPlayerRect(int width, int height)
     {
-        float y0 = Math.Min(492f, height - Margin - FooterHeight - 64f);
-        return new SKRect(Margin, y0, width - Margin, y0 + 56f);
+        float y0 = height - Margin - FooterHeight - 62f;
+        return new SKRect(Margin, y0, width - Margin, y0 + 54f);
     }
 
     // --- Géométrie onglet Routines ---
@@ -524,7 +557,11 @@ internal sealed class MuseSettingsPanel : IDisposable
         {
             return RoutinesViewport(width, height).Contains(x, y) ? RoutinesScrollColumn : -1;
         }
-        if (ActiveTab is SettingsTab.Stt or SettingsTab.Spotify) return -1;
+        if (ActiveTab == SettingsTab.Spotify)
+        {
+            return SpotifyPlaylistsViewport(width, height).Contains(x, y) ? SpotifyPlaylistsScrollColumn : -1;
+        }
+        if (ActiveTab == SettingsTab.Stt) return -1;
         for (int col = 0; col < 2; col++)
         {
             if (ListViewport(width, height, col).Contains(x, y))
@@ -584,14 +621,36 @@ internal sealed class MuseSettingsPanel : IDisposable
         return new SettingsHit(SettingsHitKind.None, -1);
     }
 
-    private static SettingsHit HitTestSpotifyTab(float x, float y, int width, int height)
+    private SettingsHit HitTestSpotifyTab(float x, float y, int width, int height)
     {
         if (SpotifyClientPasteRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SpotifyPasteClientId, -1);
         if (SpotifyClientRevealRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SpotifyToggleRevealClientId, -1);
         if (SpotifyConnectRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SpotifyConnect, -1);
         if (SpotifyDisconnectRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SpotifyDisconnect, -1);
-        if (SpotifyPastePlaylistRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SpotifyPastePlaylist, -1);
+        if (SpotifyPastePlaylistRect(width, height).Contains(x, y)) return new SettingsHit(SettingsHitKind.SpotifyPastePlaylist, -1);
         if (SpotifyOpenPlayerRect(width, height).Contains(x, y)) return new SettingsHit(SettingsHitKind.SpotifyOpenPlayer, -1);
+
+        SKRect view = SpotifyPlaylistsViewport(width, height);
+        if (view.Contains(x, y))
+        {
+            int idx = (int)Math.Floor((y - view.Top + _spotifyPlaylistScroll) / (SpotifyPlaylistRowHeight + SpotifyPlaylistRowGap));
+            if (idx >= 0 && idx < SpotifyFavoritePlaylists.Count)
+            {
+                SKRect row = SpotifyPlaylistRowRect(idx, width, height);
+                if (row.Contains(x, y))
+                {
+                    string uri = SpotifyFavoritePlaylists[idx].Uri;
+                    if (SpotifyPlaylistDeleteRect(row).Contains(x, y))
+                    {
+                        return new SettingsHit(SettingsHitKind.SpotifyDeleteFavorite, idx, uri);
+                    }
+                    if (SpotifyPlaylistPlayRect(row).Contains(x, y))
+                    {
+                        return new SettingsHit(SettingsHitKind.SpotifyPlayFavorite, idx, uri);
+                    }
+                }
+            }
+        }
         return new SettingsHit(SettingsHitKind.None, -1);
     }
 
@@ -629,6 +688,11 @@ internal sealed class MuseSettingsPanel : IDisposable
             _routineScroll = ClampRoutineScroll(_routineScroll - dy, Routines.Count, height, PendingRoutine is not null);
             return;
         }
+        if (column == SpotifyPlaylistsScrollColumn)
+        {
+            _spotifyPlaylistScroll = ClampSpotifyPlaylistScroll(_spotifyPlaylistScroll - dy, SpotifyFavoritePlaylists.Count, height);
+            return;
+        }
         int count = column == 0 ? Speakers.Count : Mics.Count;
         float next = (column == 0 ? _speakerScroll : _micScroll) - dy;
         next = ClampScroll(next, count, height);
@@ -648,6 +712,13 @@ internal sealed class MuseSettingsPanel : IDisposable
     {
         SKRect view = RoutinesViewport(800, height, hasPending);
         float contentH = count * (RoutineCardHeight + RoutineCardGap) - RoutineCardGap;
+        return Math.Clamp(value, 0f, Math.Max(0f, contentH - view.Height));
+    }
+
+    private static float ClampSpotifyPlaylistScroll(float value, int count, int height)
+    {
+        SKRect view = SpotifyPlaylistsViewport(800, height);
+        float contentH = count * (SpotifyPlaylistRowHeight + SpotifyPlaylistRowGap) - SpotifyPlaylistRowGap;
         return Math.Clamp(value, 0f, Math.Max(0f, contentH - view.Height));
     }
 
@@ -782,23 +853,61 @@ internal sealed class MuseSettingsPanel : IDisposable
         canvas.DrawRoundRect(discBtn, 12f, 12f, _resetBorderPaint);
         canvas.DrawText("Déconnecter", discBtn.MidX, discBtn.MidY + 6f, SKTextAlign.Center, _cardActionFont, _whitePaint);
 
-        // 2. Carte Playlists de Mayssam (lecture seule)
-        SKRect pCard = SpotifyPlaylistsCardRect(width);
+        // 2. Carte Playlists favorites (scrollable, lecture + suppression 2 taps)
+        SKRect pCard = SpotifyPlaylistsCardRect(width, height);
         canvas.DrawRoundRect(pCard, 16f, 16f, _idleBgPaint);
         canvas.DrawRoundRect(pCard, 16f, 16f, _idleBorderPaint);
-        canvas.DrawText("Playlists par défaut de Mayssam (lecture seule)", pCard.Left + 16f, pCard.Top + 36f, SKTextAlign.Left, _cardTitleFont, _whitePaint);
-        DrawClipboardButton(canvas, SpotifyPastePlaylistRect(width), "Ajouter URL");
+        canvas.DrawText($"Playlists favorites ({SpotifyFavoritePlaylists.Count})", pCard.Left + 16f, pCard.Top + 34f, SKTextAlign.Left, _cardTitleFont, _whitePaint);
+        DrawClipboardButton(canvas, SpotifyPastePlaylistRect(width, height), "Ajouter URL");
 
-        float py = pCard.Top + 74f;
-        for (int i = 0; i < Math.Min(3, SpotifyDefaultPlaylists.Count); i++)
+        SKRect view = SpotifyPlaylistsViewport(width, height);
+        canvas.Save();
+        canvas.ClipRect(view);
+        if (SpotifyFavoritePlaylists.Count == 0)
         {
-            string uri = SpotifyDefaultPlaylists[i];
-            canvas.DrawText(Ellipsize($"• Playlist {i + 1} : {uri}", _subtitleFont, pCard.Width - 36f),
-                pCard.Left + 18f, py, SKTextAlign.Left, _subtitleFont, _mutedPaint);
-            py += 26f;
+            canvas.DrawText("Aucune playlist favorite — ajoute une URL ou demande à Patate à l'oral.",
+                view.MidX, view.MidY + 5f, SKTextAlign.Center, _subtitleFont, _idleTextPaint);
         }
+        else
+        {
+            for (int i = 0; i < SpotifyFavoritePlaylists.Count; i++)
+            {
+                MuseSpotifyFavoritePlaylist pl = SpotifyFavoritePlaylists[i];
+                SKRect row = SpotifyPlaylistRowRect(i, width, height);
+                if (row.Bottom < view.Top - 8f || row.Top > view.Bottom + 8f) continue;
+
+                canvas.DrawRoundRect(row, 12f, 12f, _fieldBgPaint);
+                canvas.DrawRoundRect(row, 12f, 12f, _idleBorderPaint);
+
+                SKRect playBtn = SpotifyPlaylistPlayRect(row);
+                SKRect delBtn = SpotifyPlaylistDeleteRect(row);
+                float textMaxW = Math.Max(60f, playBtn.Left - row.Left - 20f);
+                canvas.DrawText(Ellipsize($"♫ {pl.Name}", _itemFont, textMaxW),
+                    row.Left + 12f, row.MidY + 6f, SKTextAlign.Left, _itemFont, _whitePaint);
+
+                canvas.DrawRoundRect(playBtn, 10f, 10f, SpotifyConnected ? _onBgPaint : _chipBgPaint);
+                canvas.DrawText("▶", playBtn.MidX, playBtn.MidY + 6f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+
+                bool armed = IsDeleteArmed("sp:" + pl.Uri);
+                canvas.DrawRoundRect(delBtn, 10f, 10f, armed ? _dangerConfirmBgPaint : _resetBgPaint);
+                canvas.DrawRoundRect(delBtn, 10f, 10f, armed ? _dangerConfirmBorderPaint : _resetBorderPaint);
+                canvas.DrawText(armed ? "Confirmer ?" : "Suppr.", delBtn.MidX, delBtn.MidY + 6f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+            }
+        }
+        canvas.Restore();
+
+        // Barre de scroll discrète si la liste dépasse
+        float totalH = SpotifyFavoritePlaylists.Count * (SpotifyPlaylistRowHeight + SpotifyPlaylistRowGap) - SpotifyPlaylistRowGap;
+        if (totalH > view.Height + 1f)
+        {
+            float barH = Math.Max(26f, view.Height * (view.Height / totalH));
+            float ratio = _spotifyPlaylistScroll / Math.Max(1f, totalH - view.Height);
+            float barY = view.Top + ratio * (view.Height - barH);
+            canvas.DrawRoundRect(new SKRect(view.Right - 4f, barY, view.Right, barY + barH), 2f, 2f, _scrollPaint);
+        }
+
         canvas.DrawText(Ellipsize(SpotifyStatusLine, _footerFont, pCard.Width - 36f),
-            pCard.Left + 16f, pCard.Bottom - 14f, SKTextAlign.Left, _footerFont, _okTextPaint);
+            pCard.Left + 16f, pCard.Bottom - 10f, SKTextAlign.Left, _footerFont, _okTextPaint);
 
         // 3. Bouton ouvrir le lecteur tactile
         SKRect openBtn = SpotifyOpenPlayerRect(width, height);
