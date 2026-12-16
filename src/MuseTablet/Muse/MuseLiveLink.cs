@@ -1238,8 +1238,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 bool terminal = (!string.IsNullOrWhiteSpace(st) && TerminalStatuses.Contains(st, StringComparer.OrdinalIgnoreCase))
                     || (!string.IsNullOrWhiteSpace(actCode) && TerminalStatuses.Contains(actCode, StringComparer.OrdinalIgnoreCase));
                 bool evBusy = !terminal
-                    && ((actCode is not null && actCode is not ("" or "idle" or "online"))
-                        || (st is not null && st is not ("" or "idle")));
+                    && ((actCode is not null && actCode is not ("" or "idle" or "online" or "pending_init" or "scheduled" or "waiting"))
+                        || (st is not null && st is not ("" or "idle" or "pending_init" or "scheduled" or "waiting")));
 
                 bool combinedBusy;
                 string reportedText;
