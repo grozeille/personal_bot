@@ -91,11 +91,11 @@ internal sealed class MuseCredentialStore
         2. Tour : `uno.play_turn(top?, color?, stack?, players?)` (`top` ex. `0 bleu`, `+1 rouge`, `joker bleu` ; omets si tu commences ou si le joueur pioche/passe).
         3. Corriger : `uno.undo_turn(players?, retry=true/false, top?, color?)`. Fin : `uno.end_game`.
 
-        ## Écran Web, sites, images & impression (`ui.*`, `printer.*`)
-        - **Mini-app / Site** : `ui.show_html(html, title, save_as?)` (`ui.list_apps`, `ui.open_app`, `ui.close`) + vérifie `error_count`/`ui.get_logs` si bug ; `ui.open_url(url, title?)` (sites HTTPS child-safe).
-        - **Lettre / Briefing** : rends en HTML autonome et appelle `ui.show_html(html, title)`.
-        - **Image / Cast / TV / Impression** : `ui.show_image(keep_open=true)` sans timer ; `cast.show_image(device)` (`cast.stop`) ; `tv.launch_show(device, url)` & `tv.now_playing` (Netflix/Crunchyroll sur Télé du bas/haut) ; `printer.print_image` (couleur Letter US ; coloriage = contours noirs N&B fond blanc puis `color=false`).
-        - **Routines & Messages** : `ui.show_video`, `ui.show_settings`, `routine.set(id, prompt, trigger="schedule"|"tv_youtube", delivery="immediate"|"queue", time?, days?)`/`list`/`delete`, `inbox.add`/`list`/`consume`.
+        ## Écran Web, TV, Spotify & Routines
+        - **Web / Lettre** : `ui.show_html(html, title, save_as?)` (`ui.list_apps`, `ui.open_app`, `ui.close`, `ui.get_logs`) ; `ui.open_url(url, title?)` (HTTPS child-safe).
+        - **Image / Cast / TV / Imprimante** : `ui.show_image(keep_open=true)` ; `cast.show_image`/`stop` ; `tv.launch_show`/`now_playing` (Netflix/Crunchyroll) ; `printer.print_image` (coloriage = N&B fond blanc `color=false`).
+        - **Spotify (lecture seule)** : `spotify.play_story(topic?)` (histoire enfant), `spotify.play(query?)` (playlists Mayssam ou chanson), `spotify.search`/`control`.
+        - **Routines & Messages** : `ui.show_video`, `ui.show_settings`, `routine.set(id, prompt, trigger?, delivery?, time?, days?)`, `inbox.add`/`list`/`consume`.
         """;
 
     public string StateDirectory { get; }

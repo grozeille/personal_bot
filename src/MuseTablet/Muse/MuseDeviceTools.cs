@@ -45,6 +45,7 @@ internal sealed class MuseDeviceTools
     private readonly MuseChromecastClient _cast;
     private readonly MuseAndroidTvAdbClient _adb;
     private readonly MuseInboxStore _inbox;
+    private readonly MuseSpotifyClient _spotify;
     private readonly object _unoLock = new();
     private readonly object _lastImageLock = new();
     private byte[]? _lastDisplayedImageBytes;
@@ -56,6 +57,7 @@ internal sealed class MuseDeviceTools
     public MuseChromecastClient Chromecast => _cast;
     public MuseAndroidTvAdbClient AndroidTvAdb => _adb;
     public MuseInboxStore Inbox => _inbox;
+    public MuseSpotifyClient Spotify => _spotify;
 
     /// <summary>Fournisseurs optionnels branchés par MuseTabletForm sur MuseWebAppOverlay pour diagnostiquer les mini-apps.</summary>
     public Func<int, CancellationToken, Task<MuseWebDiagnostics?>>? WebInitialDiagnosticsWaiter { get; set; }
@@ -75,6 +77,7 @@ internal sealed class MuseDeviceTools
     public event Action<MuseCameraCaptureResult>? CameraPhotoCaptured;
     public event Action<bool>? StopConversationRequested;
     public event Action<string?>? SettingsRequested;
+    public event Action<string>? SpotifyPlayerRequested;
 
     public MuseDeviceTools(
         IDeviceLocationService? location = null,
@@ -90,7 +93,8 @@ internal sealed class MuseDeviceTools
         MuseImagePrinter? imagePrinter = null,
         MuseChromecastClient? chromecastClient = null,
         MuseAndroidTvAdbClient? androidTvAdbClient = null,
-        MuseInboxStore? inboxStore = null)
+        MuseInboxStore? inboxStore = null,
+        MuseSpotifyClient? spotifyClient = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -109,6 +113,7 @@ internal sealed class MuseDeviceTools
         _cast = chromecastClient ?? new MuseChromecastClient();
         _adb = androidTvAdbClient ?? new MuseAndroidTvAdbClient(stateDir);
         _inbox = inboxStore ?? new MuseInboxStore(stateDir);
+        _spotify = spotifyClient ?? new MuseSpotifyClient(stateDir, rng: _rng);
     }
 
     public bool IsUnoTableVisible
@@ -258,6 +263,18 @@ internal sealed class MuseDeviceTools
             case "inbox.consume":
                 return HandleInboxConsume(paramsEl);
 
+            case "spotify.search":
+                return await HandleSpotifySearchAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "spotify.play":
+                return await HandleSpotifyPlayAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "spotify.play_story":
+                return await HandleSpotifyPlayStoryAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "spotify.control":
+                return await HandleSpotifyControlAsync(paramsEl, ct).ConfigureAwait(false);
+
             case "ui.show_video":
                 return await HandleUiShowVideoAsync(paramsEl, ct).ConfigureAwait(false);
 
@@ -289,13 +306,14 @@ internal sealed class MuseDeviceTools
             case "ui.show_settings":
             {
                 string? tab = ReadString(paramsEl, "tab")?.Trim().ToLowerInvariant();
-                if (tab is not ("audio" or "stt" or "routines")) tab = null;
+                if (tab is not ("audio" or "stt" or "routines" or "spotify")) tab = null;
                 SettingsRequested?.Invoke(tab);
                 string desc = tab switch
                 {
+                    "spotify" => "Panneau « Paramètres > Spotify » ouvert sur la tablette : Client ID, connexion OAuth lecture seule et playlists par défaut.",
                     "routines" => "Panneau « Paramètres > Routines » ouvert sur la tablette : liste des routines avec boutons ON/OFF, Tester et Supprimer.",
                     "stt" => "Panneau « Paramètres > STT » ouvert sur la tablette : choix Local / Meta Voice Transcribe, clé API, IP et budget.",
-                    _ => "Panneau « Paramètres » ouvert sur la tablette (onglets Audio, STT et Routines).",
+                    _ => "Panneau « Paramètres » ouvert sur la tablette (onglets Audio, STT, Routines et Spotify).",
                 };
                 return Ok(new Dictionary<string, object?>
                 {
@@ -1026,6 +1044,203 @@ internal sealed class MuseDeviceTools
                 ["message"] = m.Message,
             }).ToList(),
         });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleSpotifySearchAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        if (!_spotify.IsConnected)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "Spotify n'est pas encore connecté. Ouvre Paramètres → Spotify pour connecter ton compte Premium.",
+            };
+        }
+
+        string query = ReadString(paramsEl, "query") ?? "";
+        string type = ReadString(paramsEl, "type") ?? "track";
+        int limit = ReadInt(paramsEl, "limit") ?? 6;
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Paramètre requis : query." };
+        }
+
+        List<MuseSpotifyItem> items = await _spotify.SearchAsync(query, type, limit, ct: ct).ConfigureAwait(false);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["count"] = items.Count,
+            ["items"] = items.Select(i => new Dictionary<string, object?>
+            {
+                ["uri"] = i.Uri,
+                ["name"] = i.Name,
+                ["subtitle"] = i.Subtitle,
+                ["type"] = i.Type,
+            }).ToList(),
+            ["message"] = items.Count == 0
+                ? $"Aucun résultat Spotify trouvé pour « {query} »."
+                : $"{items.Count} résultat(s) Spotify trouvé(s) pour « {query} ».",
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleSpotifyPlayAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        if (!_spotify.IsConnected)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "Spotify n'est pas encore connecté. Ouvre Paramètres → Spotify pour connecter ton compte Premium.",
+            };
+        }
+
+        string? rawUri = ReadString(paramsEl, "uri") ?? ReadString(paramsEl, "url");
+        string? query = ReadString(paramsEl, "query");
+        string type = ReadString(paramsEl, "type") ?? "track";
+        string? device = ReadString(paramsEl, "device");
+        bool shuffle = ReadBool(paramsEl, "shuffle") ?? false;
+        string? displayTitle = ReadString(paramsEl, "title");
+
+        if (string.IsNullOrWhiteSpace(rawUri) && !string.IsNullOrWhiteSpace(query))
+        {
+            List<MuseSpotifyItem> found = await _spotify.SearchAsync(query, type, limit: 6, ct: ct).ConfigureAwait(false);
+            if (found.Count == 0)
+            {
+                return new Dictionary<string, object?>
+                {
+                    ["ok"] = false,
+                    ["error"] = $"Impossible de trouver « {query} » sur Spotify.",
+                };
+            }
+            MuseSpotifyItem pick = found[0];
+            rawUri = pick.Uri;
+            displayTitle ??= string.IsNullOrWhiteSpace(pick.Subtitle) ? pick.Name : $"{pick.Name} — {pick.Subtitle}";
+        }
+        else if (string.IsNullOrWhiteSpace(rawUri))
+        {
+            IReadOnlyList<string> defaults = _spotify.DefaultPlaylistUris;
+            if (defaults.Count == 0)
+            {
+                return new Dictionary<string, object?>
+                {
+                    ["ok"] = false,
+                    ["error"] = "Aucune playlist par défaut configurée dans Paramètres → Spotify.",
+                };
+            }
+            rawUri = defaults[_rng.Next(defaults.Count)];
+            shuffle = true;
+            displayTitle ??= "Playlist de Mayssam";
+        }
+
+        return await ExecuteSpotifyPlayWithTabletWakeAsync(rawUri, device, shuffle, displayTitle, ct).ConfigureAwait(false);
+    }
+
+    private async Task<Dictionary<string, object?>> HandleSpotifyPlayStoryAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        if (!_spotify.IsConnected)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "Spotify n'est pas encore connecté. Ouvre Paramètres → Spotify pour connecter ton compte Premium.",
+            };
+        }
+
+        string? topic = ReadString(paramsEl, "topic") ?? ReadString(paramsEl, "query") ?? ReadString(paramsEl, "subject");
+        string? device = ReadString(paramsEl, "device");
+
+        MuseSpotifyItem? story = await _spotify.FindKidStoryAsync(topic, ct).ConfigureAwait(false);
+        if (story is null)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = string.IsNullOrWhiteSpace(topic)
+                    ? "Je n'ai pas trouvé d'histoire enfant sur Spotify Podcasts."
+                    : $"Je n'ai pas trouvé d'histoire sur « {topic} » sur Spotify Podcasts.",
+            };
+        }
+
+        string label = string.IsNullOrWhiteSpace(story.Subtitle) ? story.Name : $"{story.Name} ({story.Subtitle})";
+        return await ExecuteSpotifyPlayWithTabletWakeAsync(story.Uri, device, shuffle: false, label, ct).ConfigureAwait(false);
+    }
+
+    private async Task<Dictionary<string, object?>> ExecuteSpotifyPlayWithTabletWakeAsync(
+        string uri,
+        string? device,
+        bool shuffle,
+        string? displayTitle,
+        CancellationToken ct)
+    {
+        MuseSpotifyActionResult res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct).ConfigureAwait(false);
+        if (res.Ok && res.NeedsTabletPlayer)
+        {
+            _spotify.EnsureLoopbackServerStarted();
+            SpotifyPlayerRequested?.Invoke(_spotify.PlayerPageUrl);
+            string? readyId = await _spotify.WaitForTabletDeviceReadyAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(readyId))
+            {
+                return new Dictionary<string, object?>
+                {
+                    ["ok"] = false,
+                    ["error"] = "Le lecteur Spotify sur la tablette n'a pas pu s'initialiser à temps (vérifie la connexion Spotify Premium).",
+                };
+            }
+            res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct).ConfigureAwait(false);
+        }
+
+        if (!res.Ok)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = res.Message,
+            };
+        }
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = res.Message,
+            ["uri"] = res.PlayUri ?? uri,
+            ["device"] = res.DeviceName,
+            ["title"] = displayTitle,
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleSpotifyControlAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        if (!_spotify.IsConnected)
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "Spotify n'est pas connecté." };
+        }
+
+        string action = (ReadString(paramsEl, "action") ?? "now_playing").Trim().ToLowerInvariant();
+        if (action == "now_playing")
+        {
+            MuseSpotifyNowPlaying? np = await _spotify.GetNowPlayingAsync(ct).ConfigureAwait(false);
+            if (np is null || string.IsNullOrWhiteSpace(np.Title))
+            {
+                return Ok(new Dictionary<string, object?>
+                {
+                    ["playing"] = false,
+                    ["message"] = "Rien ne joue sur Spotify en ce moment.",
+                });
+            }
+            return Ok(new Dictionary<string, object?>
+            {
+                ["playing"] = np.IsPlaying,
+                ["title"] = np.Title,
+                ["subtitle"] = np.Subtitle,
+                ["device"] = np.DeviceName,
+                ["uri"] = np.Uri,
+                ["message"] = $"{(np.IsPlaying ? "En lecture" : "En pause")} : « {np.Title} » ({np.Subtitle}) sur {np.DeviceName}.",
+            });
+        }
+
+        int? vol = ReadInt(paramsEl, "volume");
+        MuseSpotifyActionResult res = await _spotify.ControlPlaybackAsync(action, vol, ct).ConfigureAwait(false);
+        return res.Ok
+            ? Ok(new Dictionary<string, object?> { ["message"] = res.Message })
+            : new Dictionary<string, object?> { ["ok"] = false, ["error"] = res.Message };
     }
 
     internal static byte[]? TryDecodeBase64Image(string raw) => TryDecodeBase64Bytes(raw, MaxImageBytes);

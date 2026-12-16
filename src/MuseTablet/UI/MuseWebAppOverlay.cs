@@ -167,9 +167,11 @@ internal sealed class MuseWebAppOverlay : Panel
 
     public bool IsOpen => _isOpen;
     public bool IsVideoPlaying => _isOpen && _isVideoPlaying;
+    public bool IsSpotifyOpen => _isOpen && string.Equals(_currentMode, "spotify", StringComparison.Ordinal);
     public MuseUrlSafetyFilter UrlFilter => _urlFilter;
 
     public event Action? Closed;
+    public event Action? SpotifyPlayerClosed;
     public event Action? TalkRequested;
     public event Action<string>? WebMessageToPatate;
     public event Action<string, string>? WebActionRequested;
@@ -377,6 +379,75 @@ internal sealed class MuseWebAppOverlay : Panel
             _loadingLabel.Visible = true;
             _loadingLabel.Text = $"Impossible d'ouvrir la page : {ex.Message}\nAppuie sur « ← Retour Patate ».";
         }
+    }
+
+    public async Task ShowSpotifyPlayerAsync(string loopbackPlayerUrl, string title = "Spotify Patate")
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(loopbackPlayerUrl)) return;
+
+        bool alreadyShowingSpotify = _isOpen && string.Equals(_currentMode, "spotify", StringComparison.Ordinal) && _webView?.CoreWebView2 is not null;
+        _isOpen = true;
+        _isVideoPlaying = false;
+        _currentMode = "spotify";
+        _allowedExternalRootHost = null;
+        _currentExternalUrl = loopbackPlayerUrl;
+        UpdateNavBackVisibility(false);
+        _titleLabel.Text = string.IsNullOrWhiteSpace(title) ? "Spotify Patate" : title.Trim();
+        Visible = true;
+        BringToFront();
+
+        if (alreadyShowingSpotify)
+        {
+            return;
+        }
+
+        ResetDiagnostics();
+        _navCompletedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _loadingLabel.Text = "Connexion au lecteur Spotify…";
+        _loadingLabel.Visible = true;
+
+        try
+        {
+            CancelPrefetch();
+            WebView2 wv = await EnsureWebViewAsync().ConfigureAwait(true);
+            if (!_isOpen || _disposed || wv.CoreWebView2 is null) return;
+
+            _loadingLabel.Visible = false;
+            wv.Visible = true;
+            wv.CoreWebView2.Navigate(loopbackPlayerUrl);
+            LogMessage?.Invoke($"Spotify player opened: {loopbackPlayerUrl}");
+        }
+        catch (Exception ex)
+        {
+            AddWebLog("error", $"Spotify player init failed: {ex.Message}", "host");
+            _navCompletedTcs?.TrySetResult(false);
+            LogMessage?.Invoke($"Spotify player init failed: {ex.GetType().Name}: {ex.Message}");
+            _loadingLabel.Visible = true;
+            _loadingLabel.Text = $"Impossible d'ouvrir le lecteur Spotify : {ex.Message}\nAppuie sur « ← Retour Patate ».";
+        }
+    }
+
+    public void PauseSpotifyIfOpen()
+    {
+        if (!IsSpotifyOpen || _webView?.CoreWebView2 is null || _disposed) return;
+        try
+        {
+            _ = _webView.CoreWebView2.ExecuteScriptAsync("window.__patateSpotifyPause && window.__patateSpotifyPause();");
+        }
+        catch
+        {
+        }
+    }
+
+    internal static bool IsTrustedSpotifyHost(string rawUri)
+    {
+        if (!Uri.TryCreate(rawUri, UriKind.Absolute, out Uri? u)) return false;
+        string host = u.IdnHost.ToLowerInvariant();
+        if (host == "127.0.0.1" && u.Port == MuseSpotifyClient.LoopbackPort) return true;
+        return host == "scdn.co" || host.EndsWith(".scdn.co", StringComparison.Ordinal)
+            || host == "spotify.com" || host.EndsWith(".spotify.com", StringComparison.Ordinal)
+            || host == "spotifycdn.com" || host.EndsWith(".spotifycdn.com", StringComparison.Ordinal)
+            || host.EndsWith(".akamaized.net", StringComparison.Ordinal);
     }
 
     public async Task<MuseWebDiagnostics> WaitForInitialDiagnosticsAsync(int settleMs = 1200, CancellationToken ct = default)
@@ -658,7 +729,10 @@ internal sealed class MuseWebAppOverlay : Panel
         Visible = false;
         DestroyWebView();
         CleanupMediaFiles();
+        bool wasSpotify = string.Equals(_currentMode, "spotify", StringComparison.Ordinal);
+        _currentMode = "closed";
         LogMessage?.Invoke("WebApp closed (WebView2 disposed).");
+        if (wasSpotify) SpotifyPlayerClosed?.Invoke();
         Closed?.Invoke();
     }
 
@@ -779,6 +853,17 @@ internal sealed class MuseWebAppOverlay : Panel
                 return;
             }
 
+            if (string.Equals(_currentMode, "spotify", StringComparison.Ordinal))
+            {
+                if (!IsTrustedSpotifyHost(uri))
+                {
+                    e.Cancel = true;
+                    RecordBlockedUrl(uri);
+                    AddWebLog("warn", $"Spotify navigation blocked: {uri}", "nav");
+                }
+                return;
+            }
+
             if (!string.IsNullOrEmpty(_allowedExternalRootHost))
             {
                 if (!_urlFilter.IsAllowedInSiteNavigation(uri, _allowedExternalRootHost))
@@ -851,6 +936,11 @@ internal sealed class MuseWebAppOverlay : Panel
                 {
                     try { deferral.Complete(); } catch { }
                 }
+                return;
+            }
+
+            if (string.Equals(_currentMode, "spotify", StringComparison.Ordinal) && IsTrustedSpotifyHost(uri))
+            {
                 return;
             }
 

@@ -1,0 +1,1352 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+
+namespace MuseTablet.Muse;
+
+internal sealed class MuseSpotifyConfig
+{
+    [JsonPropertyName("client_id")]
+    public string ClientId { get; set; } = "";
+
+    [JsonPropertyName("access_token")]
+    public string? AccessToken { get; set; }
+
+    [JsonPropertyName("refresh_token")]
+    public string? RefreshToken { get; set; }
+
+    [JsonPropertyName("expires_utc")]
+    public DateTime AccessTokenExpiresUtc { get; set; }
+
+    [JsonPropertyName("account_name")]
+    public string? AccountName { get; set; }
+
+    [JsonPropertyName("default_playlists")]
+    public List<string> DefaultPlaylistUris { get; set; } = new();
+}
+
+internal sealed record MuseSpotifyItem(
+    string Uri,
+    string Name,
+    string Subtitle,
+    string Type, // "track" | "playlist" | "episode" | "show" | "album"
+    string? ImageUrl = null,
+    int DurationMs = 0,
+    string? Description = null);
+
+internal sealed record MuseSpotifyDevice(
+    string Id,
+    string Name,
+    string Type,
+    bool IsActive,
+    int VolumePercent);
+
+internal sealed record MuseSpotifyNowPlaying(
+    bool IsPlaying,
+    string? Title,
+    string? Subtitle,
+    string? Uri,
+    string? DeviceName,
+    string? ImageUrl = null);
+
+internal sealed record MuseSpotifyActionResult(
+    bool Ok,
+    string Message,
+    MuseSpotifyItem? Item = null,
+    string? DeviceName = null,
+    bool NeedsTabletPlayer = false,
+    string? PlayUri = null,
+    bool Shuffle = false);
+
+/// <summary>
+/// Client Spotify 100 % natif .NET 8 (OAuth 2.0 PKCE lecture seule + Web API + serveur HTTP loopback
+/// `http://127.0.0.1:8771/` pour le callback OAuth et le lecteur tactile Spotify Web Playback SDK dans WebView2).
+/// Aucun scope de modification de playlist n'est jamais demandé (`playlist-modify-*` absent).
+/// </summary>
+internal sealed class MuseSpotifyClient : IDisposable
+{
+    public const int LoopbackPort = 8771;
+    public const string RedirectUri = "http://127.0.0.1:8771/callback";
+    public const string TabletPlayerName = "Patate (Tablette)";
+    public const string DefaultMarket = "CA";
+
+    // Scopes STRICTEMENT lecture seule + contrôle de lecture (jamais playlist-modify-public / private)
+    public const string ReadOnlyScopes =
+        "streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state user-read-currently-playing playlist-read-private";
+
+    public static readonly string[] DefaultMayssamPlaylists =
+    {
+        "spotify:playlist:0SotIeLMpGSAIMLwaUsszV",
+        "spotify:playlist:1Il3UJgGTrQMzwhce16LT8",
+    };
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    private static readonly Regex OpenSpotifyUrlRegex = new(
+        @"open\.spotify\.com/(?:intl-[a-z]{2}/)?(track|playlist|album|episode|show)/([A-Za-z0-9]+)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex SpotifyUriRegex = new(
+        @"^spotify:(track|playlist|album|episode|show):([A-Za-z0-9]+)$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private readonly object _stateLock = new();
+    private readonly object _serverLock = new();
+    private readonly string _configPath;
+    private readonly HttpClient _http;
+    private readonly Random _rng;
+    private readonly string _sessionSecret;
+    private MuseSpotifyConfig _config;
+    private TcpListener? _listener;
+    private CancellationTokenSource? _serverCts;
+    private TaskCompletionSource<(string? Code, string? State, string? Error)>? _pendingOAuthTcs;
+    private string? _tabletDeviceId;
+    private TaskCompletionSource<string>? _tabletReadyTcs;
+    private bool _disposed;
+
+    public string ConfigPath => _configPath;
+    public string ClientId { get { lock (_stateLock) return _config.ClientId; } }
+    public string? AccountName { get { lock (_stateLock) return _config.AccountName; } }
+    public bool IsConnected { get { lock (_stateLock) return !string.IsNullOrWhiteSpace(_config.ClientId) && !string.IsNullOrWhiteSpace(_config.RefreshToken); } }
+    public bool HasClientId { get { lock (_stateLock) return !string.IsNullOrWhiteSpace(_config.ClientId); } }
+    public string? TabletDeviceId { get { lock (_stateLock) return _tabletDeviceId; } }
+    public IReadOnlyList<string> DefaultPlaylistUris { get { lock (_stateLock) return _config.DefaultPlaylistUris.ToList(); } }
+
+    public string PlayerPageUrl => $"http://127.0.0.1:{LoopbackPort}/player?s={_sessionSecret}";
+
+    public event Action<string>? LogMessage;
+
+    public MuseSpotifyClient(string? stateDirectory = null, HttpMessageHandler? httpHandler = null, Random? rng = null)
+    {
+        string dir = string.IsNullOrWhiteSpace(stateDirectory)
+            ? MuseCredentialStore.DefaultStateDirectory
+            : stateDirectory.Trim();
+        Directory.CreateDirectory(dir);
+        _configPath = Path.Combine(dir, "spotify.json");
+        _http = httpHandler is not null ? new HttpClient(httpHandler) : new HttpClient();
+        _http.Timeout = TimeSpan.FromSeconds(15);
+        _rng = rng ?? new Random();
+        _sessionSecret = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+        _config = LoadConfig();
+    }
+
+    public static string? NormalizeSpotifyUri(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string s = raw.Trim();
+        Match mUri = SpotifyUriRegex.Match(s);
+        if (mUri.Success)
+        {
+            return $"spotify:{mUri.Groups[1].Value.ToLowerInvariant()}:{mUri.Groups[2].Value}";
+        }
+        Match mUrl = OpenSpotifyUrlRegex.Match(s);
+        if (mUrl.Success)
+        {
+            return $"spotify:{mUrl.Groups[1].Value.ToLowerInvariant()}:{mUrl.Groups[2].Value}";
+        }
+        return null;
+    }
+
+    public void SetClientId(string clientId)
+    {
+        string clean = (clientId ?? "").Trim();
+        lock (_stateLock)
+        {
+            if (!string.Equals(_config.ClientId, clean, StringComparison.Ordinal))
+            {
+                _config.ClientId = clean;
+                // Si le Client ID change, l'ancien refresh token n'est plus valide pour cette app
+                _config.AccessToken = null;
+                _config.RefreshToken = null;
+                _config.AccountName = null;
+                _config.AccessTokenExpiresUtc = DateTime.MinValue;
+                SaveConfigLocked();
+            }
+        }
+    }
+
+    public bool AddOrSetDefaultPlaylist(string rawUrlOrUri)
+    {
+        string? norm = NormalizeSpotifyUri(rawUrlOrUri);
+        if (norm is null || !norm.StartsWith("spotify:playlist:", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        lock (_stateLock)
+        {
+            _config.DefaultPlaylistUris.RemoveAll(u => string.Equals(u, norm, StringComparison.OrdinalIgnoreCase));
+            _config.DefaultPlaylistUris.Insert(0, norm);
+            if (_config.DefaultPlaylistUris.Count > 6)
+            {
+                _config.DefaultPlaylistUris.RemoveRange(6, _config.DefaultPlaylistUris.Count - 6);
+            }
+            SaveConfigLocked();
+        }
+        return true;
+    }
+
+    public void Disconnect()
+    {
+        lock (_stateLock)
+        {
+            _config.AccessToken = null;
+            _config.RefreshToken = null;
+            _config.AccountName = null;
+            _config.AccessTokenExpiresUtc = DateTime.MinValue;
+            _tabletDeviceId = null;
+            SaveConfigLocked();
+        }
+    }
+
+    public void NotifyTabletPlayerReady(string deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return;
+        TaskCompletionSource<string>? tcs;
+        lock (_stateLock)
+        {
+            _tabletDeviceId = deviceId.Trim();
+            tcs = _tabletReadyTcs;
+        }
+        tcs?.TrySetResult(deviceId.Trim());
+        LogMessage?.Invoke($"Spotify Web Playback SDK ready: deviceId={deviceId.Trim()}");
+    }
+
+    public void NotifyTabletPlayerClosed()
+    {
+        lock (_stateLock)
+        {
+            _tabletDeviceId = null;
+            _tabletReadyTcs?.TrySetCanceled();
+            _tabletReadyTcs = null;
+        }
+    }
+
+    public async Task<string?> WaitForTabletDeviceReadyAsync(TimeSpan timeout, CancellationToken ct)
+    {
+        TaskCompletionSource<string> tcs;
+        lock (_stateLock)
+        {
+            if (!string.IsNullOrWhiteSpace(_tabletDeviceId))
+            {
+                return _tabletDeviceId;
+            }
+            _tabletReadyTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            tcs = _tabletReadyTcs;
+        }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        linked.CancelAfter(timeout);
+        using var reg = linked.Token.Register(() => tcs.TrySetCanceled());
+        try
+        {
+            return await tcs.Task.ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void EnsureLoopbackServerStarted()
+    {
+        lock (_serverLock)
+        {
+            if (_listener is not null || _disposed) return;
+            var listener = new TcpListener(IPAddress.Loopback, LoopbackPort);
+            listener.Start();
+            _listener = listener;
+            _serverCts = new CancellationTokenSource();
+            CancellationToken ct = _serverCts.Token;
+            _ = Task.Run(() => AcceptLoopAsync(listener, ct), ct);
+            LogMessage?.Invoke($"Spotify loopback server listening on http://127.0.0.1:{LoopbackPort}/");
+        }
+    }
+
+    /// <summary>
+    /// Lance le flux OAuth 2.0 PKCE dans le navigateur système (100 % lecture seule, zéro Client Secret).
+    /// </summary>
+    public async Task<(bool Ok, string Message)> AuthorizeInBrowserAsync(Action<string>? openBrowser = null, CancellationToken ct = default)
+    {
+        string clientId = ClientId;
+        if (string.IsNullOrWhiteSpace(clientId))
+        {
+            return (false, "Colle d'abord ton Client ID Spotify dans l'onglet Spotify.");
+        }
+
+        EnsureLoopbackServerStarted();
+
+        string verifier = GeneratePkceVerifier();
+        string challenge = ComputePkceChallenge(verifier);
+        string state = Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant();
+
+        var tcs = new TaskCompletionSource<(string? Code, string? State, string? Error)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_serverLock)
+        {
+            _pendingOAuthTcs?.TrySetCanceled();
+            _pendingOAuthTcs = tcs;
+        }
+
+        string authUrl =
+            "https://accounts.spotify.com/authorize?" +
+            $"client_id={Uri.EscapeDataString(clientId)}" +
+            "&response_type=code" +
+            $"&redirect_uri={Uri.EscapeDataString(RedirectUri)}" +
+            "&code_challenge_method=S256" +
+            $"&code_challenge={Uri.EscapeDataString(challenge)}" +
+            $"&state={Uri.EscapeDataString(state)}" +
+            $"&scope={Uri.EscapeDataString(ReadOnlyScopes)}";
+
+        if (openBrowser is not null)
+        {
+            openBrowser(authUrl);
+        }
+        else
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = authUrl,
+                UseShellExecute = true,
+            });
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromMinutes(3));
+        using var reg = timeoutCts.Token.Register(() => tcs.TrySetCanceled());
+
+        (string? code, string? returnedState, string? err) cb;
+        try
+        {
+            cb = await tcs.Task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return (false, "Connexion Spotify expirée ou annulée.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(cb.err))
+        {
+            return (false, $"Autorisation Spotify refusée : {cb.err}");
+        }
+        if (string.IsNullOrWhiteSpace(cb.code) || !string.Equals(cb.returnedState, state, StringComparison.Ordinal))
+        {
+            return (false, "Réponse OAuth Spotify invalide (state mismatch).");
+        }
+
+        return await ExchangeAuthCodeAsync(clientId, cb.code, verifier, ct).ConfigureAwait(false);
+    }
+
+    internal async Task<(bool Ok, string Message)> ExchangeAuthCodeAsync(string clientId, string code, string verifier, CancellationToken ct)
+    {
+        using var content = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["client_id"] = clientId,
+            ["grant_type"] = "authorization_code",
+            ["code"] = code,
+            ["redirect_uri"] = RedirectUri,
+            ["code_verifier"] = verifier,
+        });
+        using HttpResponseMessage resp = await _http.PostAsync("https://accounts.spotify.com/api/token", content, ct).ConfigureAwait(false);
+        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            return (false, $"Échec échange token Spotify (HTTP {(int)resp.StatusCode}). Vérifie que {RedirectUri} est dans le Dashboard.");
+        }
+
+        using JsonDocument doc = JsonDocument.Parse(body);
+        JsonElement root = doc.RootElement;
+        string? access = TryGetStr(root, "access_token");
+        string? refresh = TryGetStr(root, "refresh_token");
+        int expiresIn = root.TryGetProperty("expires_in", out JsonElement expEl) && expEl.TryGetInt32(out int e) ? e : 3600;
+        if (string.IsNullOrWhiteSpace(access))
+        {
+            return (false, "Spotify n'a pas renvoyé de token d'accès.");
+        }
+
+        string? displayName = await FetchAccountDisplayNameAsync(access, ct).ConfigureAwait(false);
+        lock (_stateLock)
+        {
+            _config.ClientId = clientId;
+            _config.AccessToken = access;
+            if (!string.IsNullOrWhiteSpace(refresh)) _config.RefreshToken = refresh;
+            _config.AccessTokenExpiresUtc = DateTime.UtcNow.AddSeconds(Math.Max(60, expiresIn));
+            if (!string.IsNullOrWhiteSpace(displayName)) _config.AccountName = displayName;
+            SaveConfigLocked();
+        }
+
+        string who = string.IsNullOrWhiteSpace(displayName) ? "compte connecté" : displayName;
+        return (true, $"Spotify connecté ({who}) !");
+    }
+
+    public async Task<string?> GetValidAccessTokenAsync(CancellationToken ct = default)
+    {
+        string clientId;
+        string? refresh;
+        lock (_stateLock)
+        {
+            if (!string.IsNullOrWhiteSpace(_config.AccessToken)
+                && DateTime.UtcNow < _config.AccessTokenExpiresUtc.AddMinutes(-2))
+            {
+                return _config.AccessToken;
+            }
+            clientId = _config.ClientId;
+            refresh = _config.RefreshToken;
+        }
+
+        if (string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(refresh))
+        {
+            return null;
+        }
+
+        using var content = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["client_id"] = clientId,
+            ["grant_type"] = "refresh_token",
+            ["refresh_token"] = refresh,
+        });
+        using HttpResponseMessage resp = await _http.PostAsync("https://accounts.spotify.com/api/token", content, ct).ConfigureAwait(false);
+        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            LogMessage?.Invoke($"Spotify token refresh failed HTTP {(int)resp.StatusCode}");
+            return null;
+        }
+
+        using JsonDocument doc = JsonDocument.Parse(body);
+        JsonElement root = doc.RootElement;
+        string? access = TryGetStr(root, "access_token");
+        string? newRefresh = TryGetStr(root, "refresh_token");
+        int expiresIn = root.TryGetProperty("expires_in", out JsonElement expEl) && expEl.TryGetInt32(out int e) ? e : 3600;
+        if (string.IsNullOrWhiteSpace(access)) return null;
+
+        lock (_stateLock)
+        {
+            _config.AccessToken = access;
+            if (!string.IsNullOrWhiteSpace(newRefresh)) _config.RefreshToken = newRefresh;
+            _config.AccessTokenExpiresUtc = DateTime.UtcNow.AddSeconds(Math.Max(60, expiresIn));
+            SaveConfigLocked();
+        }
+        return access;
+    }
+
+    public async Task<List<MuseSpotifyItem>> SearchAsync(
+        string query,
+        string types = "track",
+        int limit = 8,
+        string market = DefaultMarket,
+        CancellationToken ct = default)
+    {
+        var results = new List<MuseSpotifyItem>();
+        if (string.IsNullOrWhiteSpace(query)) return results;
+
+        string? token = await GetValidAccessTokenAsync(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(token)) return results;
+
+        int clampedLimit = Math.Clamp(limit, 1, 10);
+        string url =
+            $"https://api.spotify.com/v1/search?q={Uri.EscapeDataString(query.Trim())}" +
+            $"&type={Uri.EscapeDataString(types)}" +
+            $"&market={Uri.EscapeDataString(market)}" +
+            $"&limit={clampedLimit}";
+
+        using HttpResponseMessage resp = await SendAuthedAsync(HttpMethod.Get, url, token, null, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode) return results;
+
+        string json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        using JsonDocument doc = JsonDocument.Parse(json);
+        JsonElement root = doc.RootElement;
+
+        ExtractItems(root, "tracks", "track", results);
+        ExtractItems(root, "episodes", "episode", results);
+        ExtractItems(root, "shows", "show", results);
+        ExtractItems(root, "playlists", "playlist", results);
+        ExtractItems(root, "albums", "album", results);
+        return results;
+    }
+
+    /// <summary>
+    /// Recherche une histoire audio enfant sur Spotify Podcasts :
+    /// - Sans sujet (`topic == null`) : cherche `histoire enfant` en podcasts/épisodes et choisit AU HASARD.
+    /// - Avec sujet (ex. `Passe-Partout`) : cherche `histoire enfant Passe-Partout` et choisit le PLUS PERTINENT.
+    /// </summary>
+    public async Task<MuseSpotifyItem?> FindKidStoryAsync(string? topic, CancellationToken ct = default)
+    {
+        bool hasTopic = !string.IsNullOrWhiteSpace(topic);
+        string query = hasTopic ? $"histoire enfant {topic!.Trim()}" : "histoire enfant";
+
+        List<MuseSpotifyItem> found = await SearchAsync(query, "episode,show", limit: 10, market: DefaultMarket, ct: ct).ConfigureAwait(false);
+        if (found.Count == 0 && hasTopic)
+        {
+            found = await SearchAsync(topic!.Trim(), "episode,show", limit: 10, market: DefaultMarket, ct: ct).ConfigureAwait(false);
+        }
+        if (found.Count == 0) return null;
+
+        MuseSpotifyItem chosen;
+        if (!hasTopic)
+        {
+            // Sans sujet précis : privilégie un podcast/épisode au hasard dans les résultats "histoire enfant"
+            chosen = found[_rng.Next(found.Count)];
+        }
+        else
+        {
+            chosen = PickMostRelevantStory(found, topic!);
+        }
+
+        // Si on a sélectionné un podcast (show), on pioche un épisode concret à lancer
+        if (string.Equals(chosen.Type, "show", StringComparison.OrdinalIgnoreCase))
+        {
+            string showId = chosen.Uri.Split(':').Last();
+            List<MuseSpotifyItem> eps = await GetShowEpisodesAsync(showId, limit: 20, ct: ct).ConfigureAwait(false);
+            if (eps.Count > 0)
+            {
+                return hasTopic ? PickMostRelevantStory(eps, topic!) : eps[_rng.Next(eps.Count)];
+            }
+        }
+        return chosen;
+    }
+
+    internal static MuseSpotifyItem PickMostRelevantStory(IReadOnlyList<MuseSpotifyItem> candidates, string topic)
+    {
+        string normTopic = NormalizeText(topic);
+        string[] tokens = normTopic.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Where(t => t.Length >= 2 && t is not ("de" or "du" or "la" or "le" or "les" or "un" or "une" or "des" or "histoire" or "enfant"))
+            .ToArray();
+
+        MuseSpotifyItem best = candidates[0];
+        int bestScore = int.MinValue;
+        foreach (MuseSpotifyItem item in candidates)
+        {
+            string normName = NormalizeText(item.Name);
+            string normSub = NormalizeText(item.Subtitle);
+            string normDesc = NormalizeText(item.Description ?? "");
+            int score = item.Type == "episode" ? 15 : 5;
+            if (normName.Contains(normTopic, StringComparison.Ordinal)) score += 120;
+            if (normSub.Contains(normTopic, StringComparison.Ordinal)) score += 70;
+            if (normDesc.Contains(normTopic, StringComparison.Ordinal)) score += 40;
+            foreach (string tok in tokens)
+            {
+                if (normName.Contains(tok, StringComparison.Ordinal)) score += 35;
+                if (normSub.Contains(tok, StringComparison.Ordinal)) score += 20;
+                if (normDesc.Contains(tok, StringComparison.Ordinal)) score += 10;
+            }
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = item;
+            }
+        }
+        return best;
+    }
+
+    public async Task<List<MuseSpotifyItem>> GetShowEpisodesAsync(string showId, int limit = 20, CancellationToken ct = default)
+    {
+        var list = new List<MuseSpotifyItem>();
+        string? token = await GetValidAccessTokenAsync(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(token)) return list;
+
+        string url = $"https://api.spotify.com/v1/shows/{Uri.EscapeDataString(showId)}/episodes?market={DefaultMarket}&limit={Math.Clamp(limit, 1, 30)}";
+        using HttpResponseMessage resp = await SendAuthedAsync(HttpMethod.Get, url, token, null, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode) return list;
+
+        using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        if (doc.RootElement.TryGetProperty("items", out JsonElement items) && items.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement el in items.EnumerateArray())
+            {
+                MuseSpotifyItem? item = ParseSingleItem(el, "episode");
+                if (item is not null) list.Add(item);
+            }
+        }
+        return list;
+    }
+
+    public async Task<(string Name, List<MuseSpotifyItem> Tracks)> GetPlaylistTracksAsync(string playlistUriOrUrl, int limit = 40, CancellationToken ct = default)
+    {
+        string? norm = NormalizeSpotifyUri(playlistUriOrUrl);
+        if (norm is null || !norm.StartsWith("spotify:playlist:", StringComparison.Ordinal))
+        {
+            return ("Playlist", new List<MuseSpotifyItem>());
+        }
+        string pid = norm["spotify:playlist:".Length..];
+        string? token = await GetValidAccessTokenAsync(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(token)) return ("Playlist", new List<MuseSpotifyItem>());
+
+        string url = $"https://api.spotify.com/v1/playlists/{Uri.EscapeDataString(pid)}?market={DefaultMarket}&fields=name,tracks.items(track(uri,name,duration_ms,artists(name),album(images)))";
+        using HttpResponseMessage resp = await SendAuthedAsync(HttpMethod.Get, url, token, null, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode) return ("Playlist", new List<MuseSpotifyItem>());
+
+        using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        JsonElement root = doc.RootElement;
+        string name = TryGetStr(root, "name") ?? "Playlist";
+        var tracks = new List<MuseSpotifyItem>();
+        if (root.TryGetProperty("tracks", out JsonElement trObj) && trObj.ValueKind == JsonValueKind.Object
+            && trObj.TryGetProperty("items", out JsonElement items) && items.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement entry in items.EnumerateArray())
+            {
+                if (entry.ValueKind != JsonValueKind.Object || !entry.TryGetProperty("track", out JsonElement trEl)) continue;
+                MuseSpotifyItem? item = ParseSingleItem(trEl, "track");
+                if (item is not null) tracks.Add(item);
+                if (tracks.Count >= limit) break;
+            }
+        }
+        return (name, tracks);
+    }
+
+    public async Task<List<MuseSpotifyDevice>> GetDevicesAsync(CancellationToken ct = default)
+    {
+        var list = new List<MuseSpotifyDevice>();
+        string? token = await GetValidAccessTokenAsync(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(token)) return list;
+
+        using HttpResponseMessage resp = await SendAuthedAsync(HttpMethod.Get, "https://api.spotify.com/v1/me/player/devices", token, null, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode) return list;
+
+        using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        if (doc.RootElement.TryGetProperty("devices", out JsonElement arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement d in arr.EnumerateArray())
+            {
+                string? id = TryGetStr(d, "id");
+                string? name = TryGetStr(d, "name");
+                if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(name)) continue;
+                string type = TryGetStr(d, "type") ?? "";
+                bool active = d.TryGetProperty("is_active", out JsonElement actEl) && actEl.ValueKind == JsonValueKind.True;
+                int vol = d.TryGetProperty("volume_percent", out JsonElement vEl) && vEl.TryGetInt32(out int v) ? v : 70;
+                list.Add(new MuseSpotifyDevice(id, name, type, active, vol));
+            }
+        }
+        return list;
+    }
+
+    public async Task<MuseSpotifyActionResult> PlayUriAsync(
+        string rawUri,
+        string? targetDeviceQuery = null,
+        bool shuffle = false,
+        string? displayTitle = null,
+        CancellationToken ct = default)
+    {
+        string? uri = NormalizeSpotifyUri(rawUri);
+        if (uri is null)
+        {
+            return new MuseSpotifyActionResult(false, $"URI/URL Spotify invalide : {rawUri}");
+        }
+
+        string? token = await GetValidAccessTokenAsync(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return new MuseSpotifyActionResult(false, "Spotify n'est pas connecté : ouvre Paramètres → Spotify pour autoriser ton compte Premium.");
+        }
+
+        string? deviceId = null;
+        string? deviceName = null;
+        bool targetIsOtherDevice = !string.IsNullOrWhiteSpace(targetDeviceQuery)
+            && !targetDeviceQuery.Contains("tablette", StringComparison.OrdinalIgnoreCase)
+            && !targetDeviceQuery.Contains("patate", StringComparison.OrdinalIgnoreCase);
+
+        if (targetIsOtherDevice)
+        {
+            List<MuseSpotifyDevice> devices = await GetDevicesAsync(ct).ConfigureAwait(false);
+            string normQ = NormalizeText(targetDeviceQuery!);
+            MuseSpotifyDevice? match = devices.FirstOrDefault(d => NormalizeText(d.Name).Contains(normQ, StringComparison.Ordinal));
+            if (match is null)
+            {
+                string avail = devices.Count > 0 ? string.Join(", ", devices.Select(d => d.Name)) : "aucun appareil actif";
+                return new MuseSpotifyActionResult(false, $"Appareil Spotify « {targetDeviceQuery} » introuvable ({avail}).");
+            }
+            deviceId = match.Id;
+            deviceName = match.Name;
+        }
+        else
+        {
+            deviceId = TabletDeviceId;
+            deviceName = TabletPlayerName;
+            if (string.IsNullOrWhiteSpace(deviceId))
+            {
+                // Signale à MuseTabletForm d'ouvrir d'abord le WebView2 lecteur Spotify pour enregistrer le deviceId
+                return new MuseSpotifyActionResult(
+                    Ok: true,
+                    Message: "Ouverture du lecteur Spotify sur la tablette…",
+                    DeviceName: TabletPlayerName,
+                    NeedsTabletPlayer: true,
+                    PlayUri: uri,
+                    Shuffle: shuffle);
+            }
+        }
+
+        bool isContext = uri.StartsWith("spotify:playlist:", StringComparison.Ordinal)
+                         || uri.StartsWith("spotify:album:", StringComparison.Ordinal)
+                         || uri.StartsWith("spotify:show:", StringComparison.Ordinal);
+
+        if (isContext && shuffle)
+        {
+            try
+            {
+                await SendAuthedAsync(HttpMethod.Put, $"https://api.spotify.com/v1/me/player/shuffle?state=true&device_id={Uri.EscapeDataString(deviceId!)}", token, null, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        object bodyObj = isContext
+            ? new { context_uri = uri }
+            : new { uris = new[] { uri } };
+
+        string playUrl = $"https://api.spotify.com/v1/me/player/play?device_id={Uri.EscapeDataString(deviceId!)}";
+        using HttpResponseMessage resp = await SendAuthedAsync(HttpMethod.Put, playUrl, token, JsonSerializer.Serialize(bodyObj), ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            string errBody = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if ((int)resp.StatusCode == 403)
+            {
+                return new MuseSpotifyActionResult(false, "Spotify a refusé la lecture (compte Spotify Premium requis).");
+            }
+            if ((int)resp.StatusCode == 404 && !targetIsOtherDevice)
+            {
+                // Le deviceId Web Playback SDK a expiré -> réouvre le lecteur tablette
+                NotifyTabletPlayerClosed();
+                return new MuseSpotifyActionResult(true, "Réouverture du lecteur Spotify…", DeviceName: TabletPlayerName, NeedsTabletPlayer: true, PlayUri: uri, Shuffle: shuffle);
+            }
+            return new MuseSpotifyActionResult(false, $"Erreur lecture Spotify (HTTP {(int)resp.StatusCode}) : {errBody}");
+        }
+
+        string label = string.IsNullOrWhiteSpace(displayTitle) ? "Lecture Spotify" : $"« {displayTitle} »";
+        return new MuseSpotifyActionResult(true, $"{label} lancé sur {deviceName} !", DeviceName: deviceName, PlayUri: uri, Shuffle: shuffle);
+    }
+
+    public async Task<MuseSpotifyActionResult> ControlPlaybackAsync(string action, int? volumePercent = null, CancellationToken ct = default)
+    {
+        string? token = await GetValidAccessTokenAsync(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return new MuseSpotifyActionResult(false, "Spotify n'est pas connecté.");
+        }
+
+        string devQ = string.IsNullOrWhiteSpace(TabletDeviceId) ? "" : $"?device_id={Uri.EscapeDataString(TabletDeviceId)}";
+        HttpMethod method;
+        string url;
+        string okMsg;
+
+        switch (action.Trim().ToLowerInvariant())
+        {
+            case "pause":
+                method = HttpMethod.Put;
+                url = $"https://api.spotify.com/v1/me/player/pause{devQ}";
+                okMsg = "Spotify mis en pause.";
+                break;
+            case "resume":
+            case "play":
+                method = HttpMethod.Put;
+                url = $"https://api.spotify.com/v1/me/player/play{devQ}";
+                okMsg = "Lecture Spotify reprise.";
+                break;
+            case "next":
+                method = HttpMethod.Post;
+                url = $"https://api.spotify.com/v1/me/player/next{devQ}";
+                okMsg = "Morceau suivant sur Spotify.";
+                break;
+            case "previous":
+            case "prev":
+                method = HttpMethod.Post;
+                url = $"https://api.spotify.com/v1/me/player/previous{devQ}";
+                okMsg = "Morceau précédent sur Spotify.";
+                break;
+            case "volume":
+                int vol = Math.Clamp(volumePercent ?? 70, 0, 100);
+                method = HttpMethod.Put;
+                string vDev = string.IsNullOrWhiteSpace(TabletDeviceId) ? "" : $"&device_id={Uri.EscapeDataString(TabletDeviceId)}";
+                url = $"https://api.spotify.com/v1/me/player/volume?volume_percent={vol}{vDev}";
+                okMsg = $"Volume Spotify réglé à {vol} %.";
+                break;
+            default:
+                return new MuseSpotifyActionResult(false, $"Action Spotify inconnue : {action}");
+        }
+
+        using HttpResponseMessage resp = await SendAuthedAsync(method, url, token, null, ct).ConfigureAwait(false);
+        return resp.IsSuccessStatusCode
+            ? new MuseSpotifyActionResult(true, okMsg)
+            : new MuseSpotifyActionResult(false, $"Action Spotify « {action} » échouée (HTTP {(int)resp.StatusCode}).");
+    }
+
+    public async Task<MuseSpotifyNowPlaying?> GetNowPlayingAsync(CancellationToken ct = default)
+    {
+        string? token = await GetValidAccessTokenAsync(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(token)) return null;
+
+        using HttpResponseMessage resp = await SendAuthedAsync(
+            HttpMethod.Get,
+            $"https://api.spotify.com/v1/me/player?market={DefaultMarket}&additional_types=track,episode",
+            token,
+            null,
+            ct).ConfigureAwait(false);
+        if ((int)resp.StatusCode == 204 || !resp.IsSuccessStatusCode) return null;
+
+        using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+        JsonElement root = doc.RootElement;
+        bool isPlaying = root.TryGetProperty("is_playing", out JsonElement ip) && ip.ValueKind == JsonValueKind.True;
+        string? devName = root.TryGetProperty("device", out JsonElement devEl) && devEl.ValueKind == JsonValueKind.Object
+            ? TryGetStr(devEl, "name")
+            : null;
+        if (root.TryGetProperty("item", out JsonElement itemEl) && itemEl.ValueKind == JsonValueKind.Object)
+        {
+            string type = TryGetStr(itemEl, "type") ?? "track";
+            MuseSpotifyItem? parsed = ParseSingleItem(itemEl, type);
+            if (parsed is not null)
+            {
+                return new MuseSpotifyNowPlaying(isPlaying, parsed.Name, parsed.Subtitle, parsed.Uri, devName, parsed.ImageUrl);
+            }
+        }
+        return new MuseSpotifyNowPlaying(isPlaying, null, null, null, devName);
+    }
+
+    // -------------------------------------------------------------------------
+    // Serveur HTTP loopback 127.0.0.1:8771 (callback OAuth + lecteur Web Playback SDK)
+    // -------------------------------------------------------------------------
+
+    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            TcpClient client;
+            try
+            {
+                client = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                break;
+            }
+            _ = Task.Run(() => HandleLoopbackClientAsync(client, ct), ct);
+        }
+    }
+
+    private async Task HandleLoopbackClientAsync(TcpClient client, CancellationToken ct)
+    {
+        using (client)
+        {
+            try
+            {
+                client.ReceiveTimeout = 4000;
+                client.SendTimeout = 8000;
+                using NetworkStream stream = client.GetStream();
+                byte[] buf = new byte[4096];
+                int n = await stream.ReadAsync(buf, ct).ConfigureAwait(false);
+                if (n <= 0) return;
+
+                string req = Encoding.ASCII.GetString(buf, 0, n);
+                string firstLine = req.Split('\n')[0].Trim();
+                string[] parts = firstLine.Split(' ');
+                if (parts.Length < 2) return;
+
+                string rawPathAndQuery = parts[1];
+                string path = rawPathAndQuery;
+                string query = "";
+                int qIdx = rawPathAndQuery.IndexOf('?');
+                if (qIdx >= 0)
+                {
+                    path = rawPathAndQuery[..qIdx];
+                    query = rawPathAndQuery[(qIdx + 1)..];
+                }
+                Dictionary<string, string> qs = ParseQueryString(query);
+
+                if (string.Equals(path, "/callback", StringComparison.OrdinalIgnoreCase))
+                {
+                    qs.TryGetValue("code", out string? code);
+                    qs.TryGetValue("state", out string? state);
+                    qs.TryGetValue("error", out string? err);
+                    TaskCompletionSource<(string?, string?, string?)>? tcs;
+                    lock (_serverLock)
+                    {
+                        tcs = _pendingOAuthTcs;
+                        _pendingOAuthTcs = null;
+                    }
+                    tcs?.TrySetResult((code, state, err));
+
+                    string html = string.IsNullOrWhiteSpace(err)
+                        ? "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Spotify Patate</title></head><body style='background:#0b1120;color:#eaf4ff;font-family:Segoe UI,sans-serif;text-align:center;padding:48px'><h1>Spotify connecté à Patate !</h1><p>Tu peux fermer cet onglet et revenir sur la tablette.</p></body></html>"
+                        : $"<!DOCTYPE html><html><head><meta charset='utf-8'></head><body style='background:#0b1120;color:#ff9b9b;font-family:Segoe UI,sans-serif;text-align:center;padding:48px'><h1>Autorisation annulée</h1><p>{WebUtility.HtmlEncode(err)}</p></body></html>";
+                    await WriteHttpResponseAsync(stream, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html), ct).ConfigureAwait(false);
+                    return;
+                }
+
+                // Endpoints internes protégés par le secret de session
+                if (!qs.TryGetValue("s", out string? sec) || !string.Equals(sec, _sessionSecret, StringComparison.Ordinal))
+                {
+                    await WriteHttpResponseAsync(stream, 403, "text/plain", Encoding.UTF8.GetBytes("Forbidden"), ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (string.Equals(path, "/player", StringComparison.OrdinalIgnoreCase))
+                {
+                    string html = BuildPlayerHtml(_sessionSecret, TabletPlayerName);
+                    await WriteHttpResponseAsync(stream, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html), ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (string.Equals(path, "/token", StringComparison.OrdinalIgnoreCase))
+                {
+                    string? tok = await GetValidAccessTokenAsync(ct).ConfigureAwait(false);
+                    string json = JsonSerializer.Serialize(new { access_token = tok ?? "" });
+                    await WriteHttpResponseAsync(stream, 200, "application/json", Encoding.UTF8.GetBytes(json), ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (string.Equals(path, "/playlists", StringComparison.OrdinalIgnoreCase))
+                {
+                    var playlistsOut = new List<object>();
+                    foreach (string pUri in DefaultPlaylistUris)
+                    {
+                        var (pName, tracks) = await GetPlaylistTracksAsync(pUri, limit: 35, ct: ct).ConfigureAwait(false);
+                        playlistsOut.Add(new
+                        {
+                            uri = pUri,
+                            name = pName,
+                            tracks = tracks.Select(t => new { uri = t.Uri, name = t.Name, subtitle = t.Subtitle, image = t.ImageUrl }).ToList(),
+                        });
+                    }
+                    string json = JsonSerializer.Serialize(new { playlists = playlistsOut });
+                    await WriteHttpResponseAsync(stream, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(json), ct).ConfigureAwait(false);
+                    return;
+                }
+
+                await WriteHttpResponseAsync(stream, 404, "text/plain", Encoding.UTF8.GetBytes("Not Found"), ct).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    internal static string BuildPlayerHtml(string sessionSecret, string deviceName)
+    {
+        string jsSecret = JsonSerializer.Serialize(sessionSecret);
+        string jsName = JsonSerializer.Serialize(deviceName);
+        return $$"""
+            <!DOCTYPE html>
+            <html lang="fr">
+            <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+            <title>Spotify Patate</title>
+            <style>
+              * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+              body {
+                margin: 0; padding: 14px 18px 24px;
+                background: radial-gradient(circle at top, #102a1d 0%, #070b14 70%);
+                color: #f4f7ff; font-family: 'Segoe UI', system-ui, sans-serif;
+                user-select: none;
+              }
+              .now {
+                display: flex; gap: 16px; align-items: center;
+                background: rgba(18, 28, 44, 0.92);
+                border: 1px solid rgba(30, 215, 96, 0.35);
+                border-radius: 20px; padding: 14px;
+              }
+              .cover {
+                width: 118px; height: 118px; min-width: 118px; border-radius: 14px;
+                object-fit: cover; background: linear-gradient(135deg, #1db954, #143624);
+              }
+              .meta { flex: 1; min-width: 0; }
+              .title { font-size: 21px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+              .sub { font-size: 15px; color: #9ecbb0; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+              .status { font-size: 13px; color: #7be8a2; margin-top: 6px; }
+              .controls { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+              button {
+                border: none; border-radius: 14px; padding: 12px 16px;
+                font-size: 16px; font-weight: 700; cursor: pointer;
+                background: rgba(255,255,255,0.11); color: #fff;
+              }
+              button:active { transform: scale(0.95); }
+              .btn-play { background: #1db954; color: #06130b; min-width: 72px; font-size: 18px; }
+              .tabs { display: flex; gap: 8px; margin: 14px 0 10px; flex-wrap: wrap; }
+              .tab { padding: 9px 14px; border-radius: 999px; font-size: 14px; background: rgba(255,255,255,0.09); }
+              .tab.active { background: #1db954; color: #06130b; }
+              .tracks { display: flex; flex-direction: column; gap: 8px; max-height: 46vh; overflow-y: auto; }
+              .track {
+                display: flex; align-items: center; gap: 12px; padding: 10px 12px;
+                border-radius: 14px; background: rgba(20, 30, 48, 0.85);
+                border: 1px solid rgba(255,255,255,0.07); text-align: left; width: 100%;
+              }
+              .track img { width: 44px; height: 44px; border-radius: 8px; object-fit: cover; background: #1c2c46; }
+              .track .tmeta { flex: 1; min-width: 0; }
+              .track .tn { font-size: 15px; font-weight: 600; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+              .track .ta { font-size: 13px; color: #9db2ce; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+            </style>
+            </head>
+            <body>
+            <div class="now">
+              <img class="cover" id="cover" src="" alt="">
+              <div class="meta">
+                <div class="title" id="title">Spotify Patate</div>
+                <div class="sub" id="sub">Prêt pour la musique et les histoires !</div>
+                <div class="status" id="status">Connexion au lecteur Spotify…</div>
+                <div class="controls">
+                  <button onclick="prevTrack()">⏮</button>
+                  <button class="btn-play" id="btnPlay" onclick="togglePlay()">▶</button>
+                  <button onclick="nextTrack()">⏭</button>
+                  <button onclick="changeVol(-0.12)">🔉</button>
+                  <button onclick="changeVol(0.12)">🔊</button>
+                </div>
+              </div>
+            </div>
+            <div class="tabs" id="tabs"></div>
+            <div class="tracks" id="tracks"></div>
+
+            <script src="https://sdk.scdn.co/spotify-player.js"></script>
+            <script>
+              const SECRET = {{jsSecret}};
+              const DEVICE_NAME = {{jsName}};
+              let player = null;
+              let deviceId = null;
+              let curVol = 0.8;
+              let playlistsData = [];
+              let activePlIdx = 0;
+
+              async function fetchToken() {
+                const r = await fetch('/token?s=' + encodeURIComponent(SECRET));
+                const j = await r.json();
+                return j.access_token || '';
+              }
+
+              async function playUriOnTablet(uri, isContext) {
+                if (!deviceId) return;
+                const tok = await fetchToken();
+                if (!tok) return;
+                const body = isContext ? { context_uri: uri } : { uris: [uri] };
+                await fetch('https://api.spotify.com/v1/me/player/play?device_id=' + encodeURIComponent(deviceId), {
+                  method: 'PUT',
+                  headers: { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' },
+                  body: JSON.stringify(body)
+                });
+              }
+
+              window.__patateSpotifyPause = function() {
+                try { if (player) player.pause(); } catch (e) {}
+              };
+
+              window.onSpotifyWebPlaybackSDKReady = () => {
+                player = new Spotify.Player({
+                  name: DEVICE_NAME,
+                  getOAuthToken: cb => { fetchToken().then(cb); },
+                  volume: curVol
+                });
+
+                player.addListener('ready', ({ device_id }) => {
+                  deviceId = device_id;
+                  document.getElementById('status').textContent = 'Lecteur prêt (lecture seule)';
+                  if (window.patate && window.patate.action) {
+                    window.patate.action('spotify_ready', { deviceId: device_id });
+                  }
+                });
+
+                player.addListener('not_ready', () => {
+                  document.getElementById('status').textContent = 'Lecteur en veille…';
+                });
+
+                player.addListener('initialization_error', ({ message }) => {
+                  document.getElementById('status').textContent = 'Erreur DRM/init : ' + message;
+                });
+                player.addListener('authentication_error', ({ message }) => {
+                  document.getElementById('status').textContent = 'Reconnecte Spotify dans Paramètres : ' + message;
+                });
+                player.addListener('account_error', ({ message }) => {
+                  document.getElementById('status').textContent = 'Compte Spotify Premium requis : ' + message;
+                });
+
+                player.addListener('player_state_changed', state => {
+                  if (!state) return;
+                  const tr = state.track_window && state.track_window.current_track;
+                  if (tr) {
+                    document.getElementById('title').textContent = tr.name || 'Spotify';
+                    const artists = (tr.artists || []).map(a => a.name).join(', ');
+                    document.getElementById('sub').textContent = artists || (tr.album && tr.album.name) || '';
+                    const img = tr.album && tr.album.images && tr.album.images[0] && tr.album.images[0].url;
+                    if (img) document.getElementById('cover').src = img;
+                  }
+                  document.getElementById('btnPlay').textContent = state.paused ? '▶' : '⏸';
+                  document.getElementById('status').textContent = state.paused ? 'En pause' : 'En lecture sur la tablette';
+                });
+
+                player.connect();
+              };
+
+              function togglePlay() { if (player) player.togglePlay(); }
+              function nextTrack() { if (player) player.nextTrack(); }
+              function prevTrack() { if (player) player.previousTrack(); }
+              function changeVol(delta) {
+                curVol = Math.max(0.05, Math.min(1.0, curVol + delta));
+                if (player) player.setVolume(curVol);
+              }
+
+              function renderPlaylists() {
+                const tabs = document.getElementById('tabs');
+                const list = document.getElementById('tracks');
+                tabs.innerHTML = '';
+                list.innerHTML = '';
+                playlistsData.forEach((pl, i) => {
+                  const b = document.createElement('button');
+                  b.className = 'tab' + (i === activePlIdx ? ' active' : '');
+                  b.textContent = '♫ ' + pl.name;
+                  b.onclick = () => { activePlIdx = i; renderPlaylists(); };
+                  tabs.appendChild(b);
+                });
+                const cur = playlistsData[activePlIdx];
+                if (!cur) return;
+                const playAll = document.createElement('button');
+                playAll.className = 'tab';
+                playAll.textContent = '▶ Tout jouer';
+                playAll.onclick = () => playUriOnTablet(cur.uri, true);
+                tabs.appendChild(playAll);
+
+                (cur.tracks || []).forEach(tr => {
+                  const row = document.createElement('button');
+                  row.className = 'track';
+                  row.onclick = () => playUriOnTablet(tr.uri, false);
+                  row.innerHTML = (tr.image ? '<img src="' + tr.image + '" alt="">' : '') +
+                    '<div class="tmeta"><div class="tn"></div><div class="ta"></div></div>';
+                  row.querySelector('.tn').textContent = tr.name;
+                  row.querySelector('.ta').textContent = tr.subtitle;
+                  list.appendChild(row);
+                });
+              }
+
+              fetch('/playlists?s=' + encodeURIComponent(SECRET))
+                .then(r => r.json())
+                .then(j => { playlistsData = j.playlists || []; renderPlaylists(); })
+                .catch(() => {});
+            </script>
+            </body>
+            </html>
+            """;
+    }
+
+    private static async Task WriteHttpResponseAsync(Stream stream, int statusCode, string contentType, byte[] body, CancellationToken ct)
+    {
+        string reason = statusCode switch
+        {
+            200 => "OK",
+            403 => "Forbidden",
+            _ => "Not Found",
+        };
+        string hdr = $"HTTP/1.1 {statusCode} {reason}\r\nContent-Type: {contentType}\r\nContent-Length: {body.Length}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        byte[] hdrBytes = Encoding.ASCII.GetBytes(hdr);
+        await stream.WriteAsync(hdrBytes, ct).ConfigureAwait(false);
+        if (body.Length > 0) await stream.WriteAsync(body, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private static Dictionary<string, string> ParseQueryString(string query)
+    {
+        var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(query)) return dict;
+        foreach (string part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = part.IndexOf('=');
+            if (eq <= 0) continue;
+            string k = Uri.UnescapeDataString(part[..eq]);
+            string v = Uri.UnescapeDataString(part[(eq + 1)..]);
+            dict[k] = v;
+        }
+        return dict;
+    }
+
+    private async Task<HttpResponseMessage> SendAuthedAsync(HttpMethod method, string url, string token, string? jsonBody, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(method, url);
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        if (jsonBody is not null)
+        {
+            req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+        }
+        return await _http.SendAsync(req, ct).ConfigureAwait(false);
+    }
+
+    private async Task<string?> FetchAccountDisplayNameAsync(string accessToken, CancellationToken ct)
+    {
+        try
+        {
+            using HttpResponseMessage resp = await SendAuthedAsync(HttpMethod.Get, "https://api.spotify.com/v1/me", accessToken, null, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return null;
+            using JsonDocument doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            return TryGetStr(doc.RootElement, "display_name") ?? TryGetStr(doc.RootElement, "id");
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void ExtractItems(JsonElement root, string section, string kind, List<MuseSpotifyItem> dest)
+    {
+        if (!root.TryGetProperty(section, out JsonElement sec) || sec.ValueKind != JsonValueKind.Object) return;
+        if (!sec.TryGetProperty("items", out JsonElement arr) || arr.ValueKind != JsonValueKind.Array) return;
+        foreach (JsonElement el in arr.EnumerateArray())
+        {
+            MuseSpotifyItem? item = ParseSingleItem(el, kind);
+            if (item is not null) dest.Add(item);
+        }
+    }
+
+    private static MuseSpotifyItem? ParseSingleItem(JsonElement el, string kind)
+    {
+        if (el.ValueKind != JsonValueKind.Object) return null;
+        string? uri = TryGetStr(el, "uri");
+        string? name = TryGetStr(el, "name");
+        if (string.IsNullOrWhiteSpace(uri) || string.IsNullOrWhiteSpace(name)) return null;
+
+        string subtitle = "";
+        string? imageUrl = null;
+        int durMs = el.TryGetProperty("duration_ms", out JsonElement dEl) && dEl.TryGetInt32(out int d) ? d : 0;
+        string? desc = TryGetStr(el, "description");
+
+        if (kind == "track")
+        {
+            if (el.TryGetProperty("artists", out JsonElement artists) && artists.ValueKind == JsonValueKind.Array)
+            {
+                subtitle = string.Join(", ", artists.EnumerateArray().Select(a => TryGetStr(a, "name")).Where(s => !string.IsNullOrWhiteSpace(s)));
+            }
+            if (el.TryGetProperty("album", out JsonElement alb) && alb.ValueKind == JsonValueKind.Object)
+            {
+                imageUrl = ExtractFirstImage(alb);
+            }
+        }
+        else if (kind == "episode")
+        {
+            if (el.TryGetProperty("show", out JsonElement showEl) && showEl.ValueKind == JsonValueKind.Object)
+            {
+                subtitle = TryGetStr(showEl, "name") ?? TryGetStr(showEl, "publisher") ?? "Podcast";
+            }
+            imageUrl = ExtractFirstImage(el);
+        }
+        else if (kind == "show")
+        {
+            subtitle = TryGetStr(el, "publisher") ?? "Podcast";
+            imageUrl = ExtractFirstImage(el);
+        }
+        else if (kind == "playlist")
+        {
+            if (el.TryGetProperty("owner", out JsonElement own) && own.ValueKind == JsonValueKind.Object)
+            {
+                subtitle = TryGetStr(own, "display_name") ?? "Playlist";
+            }
+            imageUrl = ExtractFirstImage(el);
+        }
+        else
+        {
+            imageUrl = ExtractFirstImage(el);
+        }
+
+        return new MuseSpotifyItem(uri, name, subtitle, kind, imageUrl, durMs, desc);
+    }
+
+    private static string? ExtractFirstImage(JsonElement obj)
+    {
+        if (!obj.TryGetProperty("images", out JsonElement imgs) || imgs.ValueKind != JsonValueKind.Array) return null;
+        foreach (JsonElement img in imgs.EnumerateArray())
+        {
+            string? url = TryGetStr(img, "url");
+            if (!string.IsNullOrWhiteSpace(url)) return url;
+        }
+        return null;
+    }
+
+    private static string? TryGetStr(JsonElement obj, string prop) =>
+        obj.TryGetProperty(prop, out JsonElement el) && el.ValueKind == JsonValueKind.String
+            ? el.GetString()?.Trim()
+            : null;
+
+    internal static string GeneratePkceVerifier() =>
+        Base64UrlEncode(RandomNumberGenerator.GetBytes(48));
+
+    internal static string ComputePkceChallenge(string verifier) =>
+        Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
+
+    private static string Base64UrlEncode(byte[] data) =>
+        Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static string NormalizeText(string input)
+    {
+        string decomposed = input.Trim().ToLowerInvariant().Normalize(NormalizationForm.FormD);
+        var sb = new StringBuilder(decomposed.Length);
+        foreach (char c in decomposed)
+        {
+            if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark) continue;
+            sb.Append(char.IsLetterOrDigit(c) ? c : ' ');
+        }
+        return Regex.Replace(sb.ToString(), @"\s+", " ").Trim();
+    }
+
+    private MuseSpotifyConfig LoadConfig()
+    {
+        try
+        {
+            if (File.Exists(_configPath))
+            {
+                MuseSpotifyConfig? loaded = JsonSerializer.Deserialize<MuseSpotifyConfig>(File.ReadAllText(_configPath, Encoding.UTF8), JsonOpts);
+                if (loaded is not null)
+                {
+                    loaded.DefaultPlaylistUris ??= new();
+                    if (loaded.DefaultPlaylistUris.Count == 0)
+                    {
+                        loaded.DefaultPlaylistUris.AddRange(DefaultMayssamPlaylists);
+                    }
+                    return loaded;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        var fresh = new MuseSpotifyConfig
+        {
+            DefaultPlaylistUris = DefaultMayssamPlaylists.ToList(),
+        };
+        try
+        {
+            File.WriteAllText(_configPath, JsonSerializer.Serialize(fresh, JsonOpts), new UTF8Encoding(false));
+        }
+        catch
+        {
+        }
+        return fresh;
+    }
+
+    private void SaveConfigLocked()
+    {
+        try
+        {
+            string tmp = _configPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(_config, JsonOpts), new UTF8Encoding(false));
+            File.Move(tmp, _configPath, overwrite: true);
+        }
+        catch
+        {
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        lock (_serverLock)
+        {
+            try { _serverCts?.Cancel(); } catch { }
+            try { _listener?.Stop(); } catch { }
+            _listener = null;
+            _serverCts?.Dispose();
+            _serverCts = null;
+        }
+        _http.Dispose();
+    }
+}

@@ -172,6 +172,7 @@ internal sealed class MuseTabletForm : Form
             ResumeWakeWordIfIdle();
             _canvas.Invalidate();
         };
+        _webAppOverlay.SpotifyPlayerClosed += () => _liveLink?.DeviceTools.Spotify.NotifyTabletPlayerClosed();
         _webAppOverlay.WebMessageToPatate += text =>
         {
             MuseLiveLink? link = _liveLink;
@@ -579,6 +580,7 @@ internal sealed class MuseTabletForm : Form
         {
             SettingsTab initialTab = (tab ?? "").ToLowerInvariant() switch
             {
+                "spotify" => SettingsTab.Spotify,
                 "routines" => SettingsTab.Routines,
                 "stt" => SettingsTab.Stt,
                 _ => SettingsTab.Audio,
@@ -586,6 +588,14 @@ internal sealed class MuseTabletForm : Form
             OpenSettings(initialTab);
             AppendLog($"Settings opened by Muse (ui.show_settings tab={initialTab})");
         });
+        link.DeviceTools.SpotifyPlayerRequested += playerUrl => Ui(() =>
+        {
+            _renderer.SettingsOpen = false;
+            _renderer.ClearOverlayImage();
+            _renderer.WakeUp(_clock.Elapsed);
+            _ = _webAppOverlay.ShowSpotifyPlayerAsync(playerUrl, "Spotify Patate");
+        });
+        link.DeviceTools.Spotify.LogMessage += AppendLog;
         link.DeviceTools.Inbox.CountChanged += count => Ui(() =>
         {
             _renderer.InboxCount = count;
@@ -1183,7 +1193,8 @@ internal sealed class MuseTabletForm : Form
         }
         _renderer.SettingsPanel.ClearDeleteConfirm();
         _renderer.SettingsPanel.RevealMetaApiKey = false;
-        _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines);
+        _renderer.SettingsPanel.RevealSpotifyClientId = false;
+        _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify);
         _renderer.SettingsOpen = true;
         AppendLog($"Settings opened (tab={_renderer.SettingsPanel.ActiveTab})");
         _canvas.Invalidate();
@@ -1200,22 +1211,49 @@ internal sealed class MuseTabletForm : Form
         {
             case SettingsHitKind.Close:
                 _renderer.SettingsPanel.RevealMetaApiKey = false;
+                _renderer.SettingsPanel.RevealSpotifyClientId = false;
                 _renderer.SettingsOpen = false;
                 break;
             case SettingsHitKind.TabAudio:
                 _renderer.SettingsPanel.RevealMetaApiKey = false;
+                _renderer.SettingsPanel.RevealSpotifyClientId = false;
                 _renderer.SettingsPanel.ActiveTab = SettingsTab.Audio;
-                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines);
+                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify);
                 break;
             case SettingsHitKind.TabStt:
             case SettingsHitKind.SttToggle:
+                _renderer.SettingsPanel.RevealSpotifyClientId = false;
                 _renderer.SettingsPanel.ActiveTab = SettingsTab.Stt;
-                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines);
+                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify);
                 break;
             case SettingsHitKind.TabRoutines:
                 _renderer.SettingsPanel.RevealMetaApiKey = false;
+                _renderer.SettingsPanel.RevealSpotifyClientId = false;
                 _renderer.SettingsPanel.ActiveTab = SettingsTab.Routines;
-                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines);
+                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify);
+                break;
+            case SettingsHitKind.TabSpotify:
+                _renderer.SettingsPanel.RevealMetaApiKey = false;
+                _renderer.SettingsPanel.ActiveTab = SettingsTab.Spotify;
+                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify);
+                break;
+            case SettingsHitKind.SpotifyPasteClientId:
+                PasteSpotifyClientIdFromClipboard();
+                break;
+            case SettingsHitKind.SpotifyToggleRevealClientId:
+                _renderer.SettingsPanel.RevealSpotifyClientId = !_renderer.SettingsPanel.RevealSpotifyClientId;
+                break;
+            case SettingsHitKind.SpotifyConnect:
+                ConnectSpotifyFromPanel();
+                break;
+            case SettingsHitKind.SpotifyDisconnect:
+                DisconnectSpotifyFromPanel();
+                break;
+            case SettingsHitKind.SpotifyPastePlaylist:
+                PasteSpotifyPlaylistFromClipboard();
+                break;
+            case SettingsHitKind.SpotifyOpenPlayer:
+                OpenSpotifyPlayerFromPanel();
                 break;
             case SettingsHitKind.Speaker:
                 SwitchPanelSpeaker(hit.DeviceNumber);
@@ -2096,6 +2134,7 @@ internal sealed class MuseTabletForm : Form
         if (!isFollowUp)
         {
             _inboxOfferedThisSession = false;
+            Ui(() => _webAppOverlay.PauseSpotifyIfOpen());
         }
         if (MuseAudioRecovery.IsRecoveryInProgress)
         {
@@ -2731,6 +2770,102 @@ internal sealed class MuseTabletForm : Form
         });
     }
 
+    private void PasteSpotifyClientIdFromClipboard()
+    {
+        MuseSpotifyClient? sp = _liveLink?.DeviceTools.Spotify;
+        if (sp is null) return;
+        try
+        {
+            string raw = Clipboard.ContainsText() ? Clipboard.GetText().Trim() : "";
+            if (string.IsNullOrWhiteSpace(raw) || raw.Length < 16 || raw.Any(char.IsWhiteSpace))
+            {
+                _renderer.SettingsPanel.ShowNotice("Presse-papiers vide ou Client ID invalide");
+                return;
+            }
+            sp.SetClientId(raw);
+            _renderer.SettingsPanel.SyncSpotifyState(sp);
+            _renderer.SettingsPanel.ShowNotice("Client ID Spotify enregistré ! Clique sur « Connecter Spotify »");
+            AppendLog($"Settings: Spotify Client ID saved (len={raw.Length})");
+        }
+        catch (Exception ex)
+        {
+            _renderer.SettingsPanel.ShowNotice($"Erreur collage : {ex.Message}");
+        }
+    }
+
+    private void ConnectSpotifyFromPanel()
+    {
+        MuseSpotifyClient? sp = _liveLink?.DeviceTools.Spotify;
+        if (sp is null) return;
+        if (!sp.HasClientId)
+        {
+            _renderer.SettingsPanel.ShowNotice("Colle d'abord ton Client ID Spotify");
+            return;
+        }
+        _renderer.SettingsPanel.SpotifyStatusLine = "Navigateur ouvert — valide l'autorisation Spotify…";
+        _renderer.SettingsPanel.ShowNotice("Autorise Spotify dans le navigateur");
+        _canvas.Invalidate();
+        _ = Task.Run(async () =>
+        {
+            var (ok, msg) = await sp.AuthorizeInBrowserAsync(ct: _appCts.Token).ConfigureAwait(false);
+            AppendLog($"Settings: Spotify OAuth ok={ok} msg={msg}");
+            Ui(() =>
+            {
+                _renderer.SettingsPanel.SyncSpotifyState(sp);
+                _renderer.SettingsPanel.SpotifyStatusLine = msg;
+                _renderer.SettingsPanel.ShowNotice(msg);
+                _canvas.Invalidate();
+            });
+        });
+    }
+
+    private void DisconnectSpotifyFromPanel()
+    {
+        MuseSpotifyClient? sp = _liveLink?.DeviceTools.Spotify;
+        if (sp is null) return;
+        sp.Disconnect();
+        _renderer.SettingsPanel.SyncSpotifyState(sp);
+        _renderer.SettingsPanel.SpotifyStatusLine = "Spotify déconnecté.";
+        _renderer.SettingsPanel.ShowNotice("Compte Spotify déconnecté");
+        AppendLog("Settings: Spotify disconnected");
+    }
+
+    private void PasteSpotifyPlaylistFromClipboard()
+    {
+        MuseSpotifyClient? sp = _liveLink?.DeviceTools.Spotify;
+        if (sp is null) return;
+        try
+        {
+            string raw = Clipboard.ContainsText() ? Clipboard.GetText().Trim() : "";
+            if (!sp.AddOrSetDefaultPlaylist(raw))
+            {
+                _renderer.SettingsPanel.ShowNotice("Copie une URL open.spotify.com/playlist/… d'abord");
+                return;
+            }
+            _renderer.SettingsPanel.SyncSpotifyState(sp);
+            _renderer.SettingsPanel.ShowNotice("Playlist par défaut ajoutée !");
+            AppendLog("Settings: Spotify default playlist added");
+        }
+        catch (Exception ex)
+        {
+            _renderer.SettingsPanel.ShowNotice($"Erreur collage playlist : {ex.Message}");
+        }
+    }
+
+    private void OpenSpotifyPlayerFromPanel()
+    {
+        MuseSpotifyClient? sp = _liveLink?.DeviceTools.Spotify;
+        if (sp is null) return;
+        if (!sp.IsConnected)
+        {
+            _renderer.SettingsPanel.ShowNotice("Connecte d'abord Spotify Premium");
+            return;
+        }
+        sp.EnsureLoopbackServerStarted();
+        _renderer.SettingsOpen = false;
+        _ = _webAppOverlay.ShowSpotifyPlayerAsync(sp.PlayerPageUrl, "Spotify Patate");
+    }
+
     private void HandleWebOverlayAction(string actionName, string dataJson)
     {
         MuseLiveLink? link = _liveLink;
@@ -2745,7 +2880,15 @@ internal sealed class MuseTabletForm : Form
                     ? el.GetString()
                     : null;
 
-            if (string.Equals(actionName, "tv_launch", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(actionName, "spotify_ready", StringComparison.OrdinalIgnoreCase))
+            {
+                string? deviceId = ReadStr("deviceId");
+                if (!string.IsNullOrWhiteSpace(deviceId))
+                {
+                    link.DeviceTools.Spotify.NotifyTabletPlayerReady(deviceId);
+                }
+            }
+            else if (string.Equals(actionName, "tv_launch", StringComparison.OrdinalIgnoreCase))
             {
                 string? device = ReadStr("device") ?? "Télé du bas";
                 string? platform = ReadStr("platform");

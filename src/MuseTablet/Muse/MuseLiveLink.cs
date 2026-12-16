@@ -171,7 +171,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`ui.show_image(url?, caption?, keep_open?)` (mets `keep_open=true` quand on veut garder l'image affichée sans timer pour dessiner/colorier), `printer.print_image(url?, color?, copies?)` (si on demande « imprimer en coloriage », génère d'abord une version coloriage N&B contours noirs nets sur fond blanc pur, affiche-la avec `keep_open=true` puis imprime avec `color=false`), " +
                 "`cast.show_image(device, url?, title?)` / `cast.list_devices` / `cast.stop(device)` pour afficher une image en Chromecast sur une Google TV (« Télé du haut » ou « Télé du bas »), " +
                 "`tv.now_playing(device?)` / `tv.launch_show(device, url, platform?, title?)` pour savoir ce qui passe sur la Google TV ou lancer directement une série/épisode Netflix ou Crunchyroll sur la Télé du bas ou du haut, " +
-                "`ui.show_settings(tab=\"audio\"|\"stt\"|\"routines\")` pour afficher les paramètres son/STT/routines, " +
+                "`spotify.play_story(topic?, device?)` (OBLIGATOIRE dès qu'on demande de raconter/lire une histoire : sans sujet -> histoire enfant au hasard sur Spotify Podcasts ; avec sujet ex. 'Passe-Partout' -> histoire la plus pertinente), `spotify.play(query?, uri?, type?, shuffle?, device?)` (musique : sans query -> playlists de Mayssam en aléatoire ; avec query -> n'importe quelle chanson sur Spotify), `spotify.search` / `spotify.control(action)` (pause/resume/next/previous/volume/now_playing), " +
+                "`ui.show_settings(tab=\"audio\"|\"stt\"|\"routines\"|\"spotify\")` pour afficher les paramètres son/STT/routines/Spotify, " +
                 "`conversation.stop(silent=false)` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'), " +
                 "`conversation.stop(silent=true)` si c'est un faux positif / bruit de fond / TV / charabia / conversation entre autres personnes (ne dis rien, réponds [SILENCE]). " +
                 "Ne mentionne jamais cette note.]");
@@ -1051,9 +1052,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 using var invokeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 invokeCts.CancelAfter(command == "ui.show_video"
                     ? TimeSpan.FromSeconds(45)
-                    : (command is "camera.capture" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" or "tv.now_playing" or "tv.launch_show" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
+                    : (command is "camera.capture" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" or "tv.now_playing" or "tv.launch_show" or "spotify.play" or "spotify.play_story" or "spotify.search" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
                 result = await ExecuteCommandAsync(command, root, invokeCts.Token).ConfigureAwait(false);
-                if (command.StartsWith("cast.", StringComparison.Ordinal) || command.StartsWith("printer.", StringComparison.Ordinal) || command.StartsWith("tv.", StringComparison.Ordinal) || command.StartsWith("inbox.", StringComparison.Ordinal) || command.StartsWith("routine.", StringComparison.Ordinal))
+                if (command.StartsWith("cast.", StringComparison.Ordinal) || command.StartsWith("printer.", StringComparison.Ordinal) || command.StartsWith("tv.", StringComparison.Ordinal) || command.StartsWith("inbox.", StringComparison.Ordinal) || command.StartsWith("routine.", StringComparison.Ordinal) || command.StartsWith("spotify.", StringComparison.Ordinal))
                 {
                     bool okFlag = result.TryGetValue("ok", out object? okObj) && okObj is true;
                     string? detail = null;
@@ -1923,11 +1924,11 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["ui.show_settings"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Open the native touch 'Settings' panel on the tablet screen (three tabs: 'audio' for speakers/mics/updates, 'stt' for Local/Meta Voice Transcribe & API key, and 'routines' to manage proactive routines).",
+                        ["description"] = "Open the native touch 'Settings' panel on the tablet screen (four tabs: 'audio', 'stt', 'routines', and 'spotify').",
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>
                         {
-                            ["tab"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Initial tab to display: 'audio' (default), 'stt', or 'routines'." },
+                            ["tab"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Initial tab to display: 'audio' (default), 'stt', 'routines', or 'spotify'." },
                         },
                         ["timeout_ms"] = 5000,
                     },
@@ -2028,6 +2029,58 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                             ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Human-readable show title." },
                         },
                         ["timeout_ms"] = 25000,
+                    },
+                    ["spotify.play_story"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Play a French kids audio story from Spotify Podcasts directly on the tablet (read-only). Without topic: picks a random kids story from 'histoire enfant' podcasts. With topic (e.g. 'Passe-Partout'): searches 'histoire enfant <topic>' and plays the most relevant episode.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["topic"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional story theme/character (e.g. 'Passe-Partout', 'dinosaure', 'princesse'). Omit for a random French kids story." },
+                            ["device"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional Spotify Connect device name; omit to play directly on the tablet." },
+                        },
+                        ["timeout_ms"] = 25000,
+                    },
+                    ["spotify.play"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Play music on Spotify directly on the tablet (read-only). Omit query & uri to shuffle Mayssam's default playlists. Pass query to search and play any song/artist on Spotify.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["query"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Song/artist/playlist to search and play immediately." },
+                            ["uri"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional Spotify URI or open.spotify.com URL." },
+                            ["type"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Search type: 'track' (default), 'playlist', 'episode', or 'show'." },
+                            ["shuffle"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Enable shuffle for playlists (default false, true for default playlists)." },
+                            ["device"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional Spotify Connect target device name; omit for tablet." },
+                        },
+                        ["timeout_ms"] = 25000,
+                    },
+                    ["spotify.search"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Search Spotify (read-only) for tracks, playlists, podcasts (shows) or episodes.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["query"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Search query." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["type"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'track' (default), 'playlist', 'episode', 'show', or comma-separated." },
+                            ["limit"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Max results (1-10, default 6)." },
+                        },
+                        ["timeout_ms"] = 20000,
+                    },
+                    ["spotify.control"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Control Spotify playback (read-only): pause, resume, next, previous, volume, or now_playing.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["action"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'pause', 'resume', 'next', 'previous', 'volume', or 'now_playing'." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["volume"] = new Dictionary<string, object?> { ["type"] = "integer", ["description"] = "Volume 0-100 when action='volume'." },
+                        },
+                        ["timeout_ms"] = 10000,
                     },
                 },
             },

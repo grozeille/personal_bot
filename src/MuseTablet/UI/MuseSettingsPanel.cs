@@ -9,6 +9,7 @@ internal enum SettingsTab
     Audio = 0,
     Stt = 1,
     Routines = 2,
+    Spotify = 3,
 }
 
 internal enum SettingsHitKind
@@ -18,6 +19,7 @@ internal enum SettingsHitKind
     TabAudio,
     TabStt,
     TabRoutines,
+    TabSpotify,
     Speaker,
     Mic,
     SttToggle,
@@ -41,6 +43,12 @@ internal enum SettingsHitKind
     SttMetaBudgetDown,
     SttMetaBudgetUp,
     SttWakeCollect,
+    SpotifyPasteClientId,
+    SpotifyToggleRevealClientId,
+    SpotifyConnect,
+    SpotifyDisconnect,
+    SpotifyPastePlaylist,
+    SpotifyOpenPlayer,
 }
 
 internal readonly record struct SettingsHit(SettingsHitKind Kind, int DeviceNumber, string? TargetId = null);
@@ -143,6 +151,23 @@ internal sealed class MuseSettingsPanel : IDisposable
     public SttProviderKind SttPrimary { get; private set; } = SttProviderKind.Local;
     public string FallbackChainLabel { get; private set; } = "PC Local → Muse WAV";
 
+    // État Spotify (synchronisé depuis MuseSpotifyClient)
+    public string SpotifyClientId { get; private set; } = "";
+    public bool RevealSpotifyClientId { get; set; }
+    public bool SpotifyConnected { get; private set; }
+    public string? SpotifyAccountName { get; private set; }
+    public IReadOnlyList<string> SpotifyDefaultPlaylists { get; private set; } = MuseSpotifyClient.DefaultMayssamPlaylists;
+    public string SpotifyStatusLine { get; set; } = $"Redirect URI : {MuseSpotifyClient.RedirectUri}";
+
+    public void SyncSpotifyState(MuseSpotifyClient? spotify)
+    {
+        if (spotify is null) return;
+        SpotifyClientId = spotify.ClientId;
+        SpotifyConnected = spotify.IsConnected;
+        SpotifyAccountName = spotify.AccountName;
+        SpotifyDefaultPlaylists = spotify.DefaultPlaylistUris;
+    }
+
     public void SetUpdateState(string line, bool actionAvailable)
     {
         UpdateLine = string.IsNullOrWhiteSpace(line) ? "Mises à jour" : line.Trim();
@@ -157,13 +182,14 @@ internal sealed class MuseSettingsPanel : IDisposable
     }
 
     /// <summary>Ré-énumère les périphériques WinMM (quelques ms) et synchronise l'état STT + routines.</summary>
-    public void Refresh(Action<string>? log = null, MuseRoutineStore? routineStore = null)
+    public void Refresh(Action<string>? log = null, MuseRoutineStore? routineStore = null, MuseSpotifyClient? spotify = null)
     {
         Speakers = MuseAudioSelection.ListSpeakers(log);
         Mics = MuseAudioSelection.ListMics(log);
         SpeakerFallback = MuseAudioSelection.IsSpeakerFallbackActive();
         MicFallback = MuseAudioSelection.IsMicFallbackActive();
         SyncSttState();
+        SyncSpotifyState(spotify);
         if (routineStore is not null)
         {
             DateTime now = DateTime.Now;
@@ -234,16 +260,22 @@ internal sealed class MuseSettingsPanel : IDisposable
 
     public static SKRect TabRect(int width, SettingsTab tab)
     {
-        const float routinesW = 136f;
-        const float sttW = 82f;
-        const float audioW = 92f;
+        const float spotifyW = 94f;
+        const float routinesW = 118f;
+        const float sttW = 68f;
+        const float audioW = 80f;
         const float gap = 6f;
         float right = width - Margin;
+        if (tab == SettingsTab.Spotify)
+        {
+            return new SKRect(right - spotifyW, 16f, right, 68f);
+        }
+        float routRight = right - spotifyW - gap;
         if (tab == SettingsTab.Routines)
         {
-            return new SKRect(right - routinesW, 16f, right, 68f);
+            return new SKRect(routRight - routinesW, 16f, routRight, 68f);
         }
-        float sttRight = right - routinesW - gap;
+        float sttRight = routRight - routinesW - gap;
         if (tab == SettingsTab.Stt)
         {
             return new SKRect(sttRight - sttW, 16f, sttRight, 68f);
@@ -355,6 +387,57 @@ internal sealed class MuseSettingsPanel : IDisposable
         return new SKRect(Margin, y0, width - Margin, y0 + 56f);
     }
 
+    // --- Géométrie onglet Spotify ---
+
+    public static SKRect SpotifyClientCardRect(int width) => new(Margin, 102f, width - Margin, 276f);
+
+    public static SKRect SpotifyClientRevealRect(int width)
+    {
+        SKRect card = SpotifyClientCardRect(width);
+        return new SKRect(card.Right - 120f, card.Top + 52f, card.Right - 14f, card.Top + 96f);
+    }
+
+    public static SKRect SpotifyClientPasteRect(int width)
+    {
+        SKRect rev = SpotifyClientRevealRect(width);
+        return new SKRect(rev.Left - 112f, rev.Top, rev.Left - 8f, rev.Bottom);
+    }
+
+    public static SKRect SpotifyClientFieldRect(int width)
+    {
+        SKRect card = SpotifyClientCardRect(width);
+        SKRect paste = SpotifyClientPasteRect(width);
+        return new SKRect(card.Left + 14f, paste.Top, paste.Left - 10f, paste.Bottom);
+    }
+
+    public static SKRect SpotifyConnectRect(int width)
+    {
+        SKRect card = SpotifyClientCardRect(width);
+        float w = (card.Width - 28f - 10f) * 0.65f;
+        return new SKRect(card.Left + 14f, card.Top + 108f, card.Left + 14f + w, card.Top + 156f);
+    }
+
+    public static SKRect SpotifyDisconnectRect(int width)
+    {
+        SKRect card = SpotifyClientCardRect(width);
+        SKRect conn = SpotifyConnectRect(width);
+        return new SKRect(conn.Right + 10f, conn.Top, card.Right - 14f, conn.Bottom);
+    }
+
+    public static SKRect SpotifyPlaylistsCardRect(int width) => new(Margin, 290f, width - Margin, 476f);
+
+    public static SKRect SpotifyPastePlaylistRect(int width)
+    {
+        SKRect card = SpotifyPlaylistsCardRect(width);
+        return new SKRect(card.Right - 186f, card.Top + 12f, card.Right - 14f, card.Top + 52f);
+    }
+
+    public static SKRect SpotifyOpenPlayerRect(int width, int height)
+    {
+        float y0 = Math.Min(492f, height - Margin - FooterHeight - 64f);
+        return new SKRect(Margin, y0, width - Margin, y0 + 56f);
+    }
+
     // --- Géométrie onglet Routines ---
 
     public static SKRect PendingBannerRect(int width) =>
@@ -441,7 +524,7 @@ internal sealed class MuseSettingsPanel : IDisposable
         {
             return RoutinesViewport(width, height).Contains(x, y) ? RoutinesScrollColumn : -1;
         }
-        if (ActiveTab == SettingsTab.Stt) return -1;
+        if (ActiveTab is SettingsTab.Stt or SettingsTab.Spotify) return -1;
         for (int col = 0; col < 2; col++)
         {
             if (ListViewport(width, height, col).Contains(x, y))
@@ -458,9 +541,11 @@ internal sealed class MuseSettingsPanel : IDisposable
         if (TabRect(width, SettingsTab.Audio).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabAudio, -1);
         if (TabRect(width, SettingsTab.Stt).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabStt, -1);
         if (TabRect(width, SettingsTab.Routines).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabRoutines, -1);
+        if (TabRect(width, SettingsTab.Spotify).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabSpotify, -1);
 
         if (ActiveTab == SettingsTab.Routines) return HitTestRoutinesTab(x, y, width, height);
         if (ActiveTab == SettingsTab.Stt) return HitTestSttTab(x, y, width, height);
+        if (ActiveTab == SettingsTab.Spotify) return HitTestSpotifyTab(x, y, width, height);
 
         if (SttButtonRect(width, height).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttToggle, -1);
         if (BonusButtonRect(width, height, 0).Contains(x, y)) return new SettingsHit(SettingsHitKind.TestSound, -1);
@@ -496,6 +581,17 @@ internal sealed class MuseSettingsPanel : IDisposable
         if (SttMetaBudgetDownRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttMetaBudgetDown, -1);
         if (SttMetaBudgetUpRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttMetaBudgetUp, -1);
         if (SttWakeCollectRect(width, height).Contains(x, y)) return new SettingsHit(SettingsHitKind.SttWakeCollect, -1);
+        return new SettingsHit(SettingsHitKind.None, -1);
+    }
+
+    private static SettingsHit HitTestSpotifyTab(float x, float y, int width, int height)
+    {
+        if (SpotifyClientPasteRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SpotifyPasteClientId, -1);
+        if (SpotifyClientRevealRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SpotifyToggleRevealClientId, -1);
+        if (SpotifyConnectRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SpotifyConnect, -1);
+        if (SpotifyDisconnectRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SpotifyDisconnect, -1);
+        if (SpotifyPastePlaylistRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.SpotifyPastePlaylist, -1);
+        if (SpotifyOpenPlayerRect(width, height).Contains(x, y)) return new SettingsHit(SettingsHitKind.SpotifyOpenPlayer, -1);
         return new SettingsHit(SettingsHitKind.None, -1);
     }
 
@@ -571,6 +667,7 @@ internal sealed class MuseSettingsPanel : IDisposable
         canvas.DrawText("Paramètres", 84f, 44f, SKTextAlign.Left, _titleFont, _whitePaint);
         string subtitle = ActiveTab switch
         {
+            SettingsTab.Spotify => "Spotify Premium (lecture seule — playlists protégées)",
             SettingsTab.Routines => "Active, teste ou supprime les routines de Patate",
             SettingsTab.Stt => "Reconnaissance vocale : Local, Meta Voice et repli Muse WAV",
             _ => "Touche un appareil pour basculer sans redémarrer",
@@ -580,6 +677,11 @@ internal sealed class MuseSettingsPanel : IDisposable
 
         DrawTabs(canvas, width);
 
+        if (ActiveTab == SettingsTab.Spotify)
+        {
+            DrawSpotifyTab(canvas, width, height);
+            return;
+        }
         if (ActiveTab == SettingsTab.Routines)
         {
             DrawRoutinesTab(canvas, width, height);
@@ -634,6 +736,81 @@ internal sealed class MuseSettingsPanel : IDisposable
         DrawSingleTab(canvas, TabRect(width, SettingsTab.Stt), "STT", ActiveTab == SettingsTab.Stt, orangeDot: false);
         string routLabel = Routines.Count > 0 ? $"Routines ({Routines.Count})" : "Routines";
         DrawSingleTab(canvas, TabRect(width, SettingsTab.Routines), routLabel, ActiveTab == SettingsTab.Routines, orangeDot: PendingRoutine is not null);
+        DrawSingleTab(canvas, TabRect(width, SettingsTab.Spotify), "Spotify", ActiveTab == SettingsTab.Spotify, orangeDot: false);
+    }
+
+    private void DrawSpotifyTab(SKCanvas canvas, int width, int height)
+    {
+        // 1. Carte Client ID + OAuth PKCE
+        SKRect cCard = SpotifyClientCardRect(width);
+        canvas.DrawRoundRect(cCard, 16f, 16f, _idleBgPaint);
+        canvas.DrawRoundRect(cCard, 16f, 16f, SpotifyConnected ? _onBorderPaint : _idleBorderPaint);
+        string statusBadge = SpotifyConnected
+            ? $"Connecté : {SpotifyAccountName ?? "Spotify Premium"}"
+            : "Non connecté";
+        canvas.DrawText("Compte Spotify (OAuth PKCE — lecture seule)", cCard.Left + 16f, cCard.Top + 34f, SKTextAlign.Left, _cardTitleFont, _whitePaint);
+        canvas.DrawText(Ellipsize(statusBadge, _subtitleFont, 260f), cCard.Right - 16f, cCard.Top + 34f, SKTextAlign.Right, _subtitleFont,
+            SpotifyConnected ? _okTextPaint : _warnPaint);
+
+        SKRect idField = SpotifyClientFieldRect(width);
+        canvas.DrawRoundRect(idField, 10f, 10f, _fieldBgPaint);
+        canvas.DrawRoundRect(idField, 10f, 10f, _idleBorderPaint);
+        string idDisplay = string.IsNullOrWhiteSpace(SpotifyClientId)
+            ? "Client ID : (non défini — colle depuis le presse-papiers)"
+            : (RevealSpotifyClientId
+                ? $"Client ID : {SpotifyClientId}"
+                : $"Client ID : {new string('•', Math.Min(16, SpotifyClientId.Length))} ({SpotifyClientId.Length} car.)");
+        canvas.DrawText(Ellipsize(idDisplay, _itemFont, idField.Width - 22f),
+            idField.Left + 12f, idField.MidY + 6f, SKTextAlign.Left, _itemFont,
+            string.IsNullOrWhiteSpace(SpotifyClientId) ? _idleTextPaint : _whitePaint);
+
+        DrawClipboardButton(canvas, SpotifyClientPasteRect(width), "Coller");
+
+        SKRect revBtn = SpotifyClientRevealRect(width);
+        canvas.DrawRoundRect(revBtn, 10f, 10f, RevealSpotifyClientId ? _activeBgPaint : _chipBgPaint);
+        canvas.DrawRoundRect(revBtn, 10f, 10f, RevealSpotifyClientId ? _activeBorderPaint : _idleBorderPaint);
+        canvas.DrawText(RevealSpotifyClientId ? "Masquer" : "Afficher", revBtn.MidX, revBtn.MidY + 6f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+
+        SKRect connBtn = SpotifyConnectRect(width);
+        canvas.DrawRoundRect(connBtn, 12f, 12f, SpotifyConnected ? _onBgPaint : _activeBgPaint);
+        canvas.DrawRoundRect(connBtn, 12f, 12f, SpotifyConnected ? _onBorderPaint : _activeBorderPaint);
+        canvas.DrawText(SpotifyConnected ? "Reconnecter Spotify" : "Connecter Spotify (navigateur)",
+            connBtn.MidX, connBtn.MidY + 6f, SKTextAlign.Center, _itemFont, _whitePaint);
+
+        SKRect discBtn = SpotifyDisconnectRect(width);
+        canvas.DrawRoundRect(discBtn, 12f, 12f, _resetBgPaint);
+        canvas.DrawRoundRect(discBtn, 12f, 12f, _resetBorderPaint);
+        canvas.DrawText("Déconnecter", discBtn.MidX, discBtn.MidY + 6f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+
+        // 2. Carte Playlists de Mayssam (lecture seule)
+        SKRect pCard = SpotifyPlaylistsCardRect(width);
+        canvas.DrawRoundRect(pCard, 16f, 16f, _idleBgPaint);
+        canvas.DrawRoundRect(pCard, 16f, 16f, _idleBorderPaint);
+        canvas.DrawText("Playlists par défaut de Mayssam (lecture seule)", pCard.Left + 16f, pCard.Top + 36f, SKTextAlign.Left, _cardTitleFont, _whitePaint);
+        DrawClipboardButton(canvas, SpotifyPastePlaylistRect(width), "Ajouter URL");
+
+        float py = pCard.Top + 74f;
+        for (int i = 0; i < Math.Min(3, SpotifyDefaultPlaylists.Count); i++)
+        {
+            string uri = SpotifyDefaultPlaylists[i];
+            canvas.DrawText(Ellipsize($"• Playlist {i + 1} : {uri}", _subtitleFont, pCard.Width - 36f),
+                pCard.Left + 18f, py, SKTextAlign.Left, _subtitleFont, _mutedPaint);
+            py += 26f;
+        }
+        canvas.DrawText(Ellipsize(SpotifyStatusLine, _footerFont, pCard.Width - 36f),
+            pCard.Left + 16f, pCard.Bottom - 14f, SKTextAlign.Left, _footerFont, _okTextPaint);
+
+        // 3. Bouton ouvrir le lecteur tactile
+        SKRect openBtn = SpotifyOpenPlayerRect(width, height);
+        canvas.DrawRoundRect(openBtn, 14f, 14f, SpotifyConnected ? _onBgPaint : _chipBgPaint);
+        canvas.DrawRoundRect(openBtn, 14f, 14f, SpotifyConnected ? _onBorderPaint : _idleBorderPaint);
+        canvas.DrawText("♫ Ouvrir le lecteur Spotify tactile", openBtn.MidX, openBtn.MidY + 6f,
+            SKTextAlign.Center, _bonusFont, SpotifyConnected ? _whitePaint : _idleTextPaint);
+
+        string footer = _notice is not null && (DateTime.UtcNow - _noticeUtc).TotalSeconds < 5.0
+            ? _notice
+            : "Aucune permission de modification de playlist — histoires & musiques sur demande vocale";
+        canvas.DrawText(Ellipsize(footer, _footerFont, width - 2 * Margin), width * 0.5f, height - Margin - 8f, SKTextAlign.Center, _footerFont, _mutedPaint);
     }
 
     private void DrawSingleTab(SKCanvas canvas, SKRect rect, string label, bool active, bool orangeDot)

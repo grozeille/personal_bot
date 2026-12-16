@@ -1356,6 +1356,175 @@ public sealed class MuseAudioSettingsTests
         Assert.Equal("", MuseLiveLink.SanitizeTextForVoiceRepeat("02ef839c-fa53-46f3-a9bd-2e2329d2c8b9"));
     }
 
+    [Fact]
+    public async Task SpotifyClient_ReadOnlyScopes_StorySearch_Playlists_SettingsTab_AndTools()
+    {
+        // 1. Garantie lecture seule stricte (zéro scope playlist-modify-*)
+        Assert.DoesNotContain("playlist-modify", MuseSpotifyClient.ReadOnlyScopes, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("streaming", MuseSpotifyClient.ReadOnlyScopes);
+        Assert.Equal("spotify:playlist:0SotIeLMpGSAIMLwaUsszV",
+            MuseSpotifyClient.NormalizeSpotifyUri("https://open.spotify.com/playlist/0SotIeLMpGSAIMLwaUsszV?si=abc123"));
+        Assert.Equal("spotify:playlist:1Il3UJgGTrQMzwhce16LT8",
+            MuseSpotifyClient.NormalizeSpotifyUri("https://open.spotify.com/playlist/1Il3UJgGTrQMzwhce16LT8"));
+        Assert.True(MuseWebAppOverlay.IsTrustedSpotifyHost("http://127.0.0.1:8771/player?s=abc"));
+        Assert.True(MuseWebAppOverlay.IsTrustedSpotifyHost("https://sdk.scdn.co/spotify-player.js"));
+        Assert.False(MuseWebAppOverlay.IsTrustedSpotifyHost("https://www.youtube.com/watch?v=123"));
+
+        // 2. Sélection d'histoire la plus pertinente (Passe-Partout)
+        var storyCandidates = new List<MuseSpotifyItem>
+        {
+            new("spotify:episode:111", "Le petit dragon bleu", "Histoires du soir", "episode", Description: "Une aventure de dragon"),
+            new("spotify:episode:222", "Les aventures de Passe-Partout et Cannelle", "Contes Québec", "episode", Description: "Histoire enfant de Passe-Partout"),
+        };
+        MuseSpotifyItem picked = MuseSpotifyClient.PickMostRelevantStory(storyCandidates, "Passe-Partout");
+        Assert.Equal("spotify:episode:222", picked.Uri);
+
+        // 3. Mock API Spotify : token refresh + recherche histoire + lecture playlist par défaut + chanson libre
+        string? lastPlayBody = null;
+        string? lastSearchUrl = null;
+        var handler = new StubHttpHandler(req =>
+        {
+            string url = req.RequestUri!.AbsoluteUri;
+            if (url.Contains("accounts.spotify.com/api/token"))
+            {
+                return StubHttpHandler.Json("""{"access_token":"tok-123","expires_in":3600}""");
+            }
+            if (url.Contains("/v1/search"))
+            {
+                lastSearchUrl = url;
+                if (url.Contains("type=episode"))
+                {
+                    return StubHttpHandler.Json("""
+                    {
+                      "episodes": {
+                        "items": [
+                          { "uri": "spotify:episode:ep1", "name": "Le nuage rigolo", "description": "Histoire enfant", "show": { "name": "Histoires pour enfants" } },
+                          { "uri": "spotify:episode:ep2", "name": "Histoire de Passe-Partout", "description": "Passe-Partout raconte une histoire enfant", "show": { "name": "Passe-Partout" } }
+                        ]
+                      }
+                    }
+                    """);
+                }
+                return StubHttpHandler.Json("""
+                {
+                  "tracks": {
+                    "items": [
+                      { "uri": "spotify:track:aya1", "name": "Djadja", "artists": [{ "name": "Aya Nakamura" }], "album": { "images": [] } }
+                    ]
+                  }
+                }
+                """);
+            }
+            if (url.Contains("/v1/me/player/play"))
+            {
+                lastPlayBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+                return new HttpResponseMessage(System.Net.HttpStatusCode.NoContent);
+            }
+            if (url.Contains("/v1/me/player/shuffle") || url.Contains("/v1/me/player/pause"))
+            {
+                return new HttpResponseMessage(System.Net.HttpStatusCode.NoContent);
+            }
+            return StubHttpHandler.Json("{}");
+        });
+
+        string dir = NewTempDir();
+        try
+        {
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "spotify.json"), """
+            {
+              "client_id": "testclientid1234567890",
+              "refresh_token": "ref-xyz",
+              "account_name": "Mathias"
+            }
+            """);
+
+            using var sp = new MuseSpotifyClient(dir, handler, new Random(7));
+            Assert.True(sp.IsConnected);
+            Assert.Equal(2, sp.DefaultPlaylistUris.Count);
+            Assert.Contains("spotify:playlist:0SotIeLMpGSAIMLwaUsszV", sp.DefaultPlaylistUris);
+            Assert.Contains("spotify:playlist:1Il3UJgGTrQMzwhce16LT8", sp.DefaultPlaylistUris);
+            sp.NotifyTabletPlayerReady("dev-tablet-1");
+
+            var tools = new MuseDeviceTools(appsDirectory: Path.Combine(dir, "apps"), spotifyClient: sp, rng: new Random(7));
+
+            // Histoire avec sujet ("Passe-Partout") -> choisit ep2
+            using (JsonDocument doc = JsonDocument.Parse("""{"topic":"Passe-Partout"}"""))
+            {
+                var r = await tools.TryExecuteAsync("spotify.play_story", doc.RootElement, CancellationToken.None);
+                Assert.Equal(true, r!["ok"]);
+                Assert.Contains("histoire%20enfant%20Passe-Partout", lastSearchUrl, StringComparison.OrdinalIgnoreCase);
+                Assert.Contains("spotify:episode:ep2", lastPlayBody);
+            }
+
+            // Histoire sans sujet -> cherche "histoire enfant" et choisit un épisode au hasard
+            using (JsonDocument doc = JsonDocument.Parse("{}"))
+            {
+                var r = await tools.TryExecuteAsync("spotify.play_story", doc.RootElement, CancellationToken.None);
+                Assert.Equal(true, r!["ok"]);
+                Assert.Contains("histoire%20enfant", lastSearchUrl, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // Musique sans query -> joue une des playlists par défaut de Mayssam
+            using (JsonDocument doc = JsonDocument.Parse("{}"))
+            {
+                var r = await tools.TryExecuteAsync("spotify.play", doc.RootElement, CancellationToken.None);
+                Assert.Equal(true, r!["ok"]);
+                Assert.Contains("context_uri", lastPlayBody);
+                Assert.Contains("spotify:playlist:", lastPlayBody);
+            }
+
+            // Chanson précise hors playlist -> cherche dans tout Spotify
+            using (JsonDocument doc = JsonDocument.Parse("""{"query":"Aya Nakamura Djadja"}"""))
+            {
+                var r = await tools.TryExecuteAsync("spotify.play", doc.RootElement, CancellationToken.None);
+                Assert.Equal(true, r!["ok"]);
+                Assert.Contains("spotify:track:aya1", lastPlayBody);
+            }
+
+            // Contrôle pause
+            using (JsonDocument doc = JsonDocument.Parse("""{"action":"pause"}"""))
+            {
+                var r = await tools.TryExecuteAsync("spotify.control", doc.RootElement, CancellationToken.None);
+                Assert.Equal(true, r!["ok"]);
+            }
+
+            // 4. Onglet Paramètres Spotify (hit-test + rendu Skia sans erreur)
+            using var panel = new MuseSettingsPanel();
+            panel.SyncSpotifyState(sp);
+            SKRect spTab = MuseSettingsPanel.TabRect(W, SettingsTab.Spotify);
+            Assert.Equal(SettingsHitKind.TabSpotify, panel.HitTest(spTab.MidX, spTab.MidY, W, H).Kind);
+            panel.ActiveTab = SettingsTab.Spotify;
+            SKRect pasteBtn = MuseSettingsPanel.SpotifyClientPasteRect(W);
+            Assert.Equal(SettingsHitKind.SpotifyPasteClientId, panel.HitTest(pasteBtn.MidX, pasteBtn.MidY, W, H).Kind);
+            SKRect connBtn = MuseSettingsPanel.SpotifyConnectRect(W);
+            Assert.Equal(SettingsHitKind.SpotifyConnect, panel.HitTest(connBtn.MidX, connBtn.MidY, W, H).Kind);
+
+            using var surface = SKSurface.Create(new SKImageInfo(W, H));
+            panel.Draw(surface.Canvas, W, H);
+            using var snap = surface.Snapshot();
+            Assert.Equal(W, snap.Width);
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+
+        Assert.True(Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
+    }
+
+    private sealed class StubHttpHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+        public StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) => _responder = responder;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(_responder(request));
+        public static HttpResponseMessage Json(string body) => new(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json"),
+        };
+    }
+
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "musetablet-audio-" + Guid.NewGuid().ToString("N"));
 
