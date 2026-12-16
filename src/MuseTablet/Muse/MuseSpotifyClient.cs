@@ -438,8 +438,19 @@ internal sealed class MuseSpotifyClient : IDisposable
         }
     }
 
+    public void CancelPendingAuthorization()
+    {
+        TaskCompletionSource<(string? Code, string? State, string? Error)>? tcs;
+        lock (_serverLock)
+        {
+            tcs = _pendingOAuthTcs;
+            _pendingOAuthTcs = null;
+        }
+        tcs?.TrySetCanceled();
+    }
+
     /// <summary>
-    /// Lance le flux OAuth 2.0 PKCE dans le navigateur système (100 % lecture seule, zéro Client Secret).
+    /// Lance le flux OAuth 2.0 PKCE dans le navigateur système ou intégré (100 % lecture seule, zéro Client Secret).
     /// </summary>
     public async Task<(bool Ok, string Message)> AuthorizeInBrowserAsync(Action<string>? openBrowser = null, CancellationToken ct = default)
     {

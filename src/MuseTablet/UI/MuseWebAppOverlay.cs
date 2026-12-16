@@ -168,10 +168,12 @@ internal sealed class MuseWebAppOverlay : Panel
     public bool IsOpen => _isOpen;
     public bool IsVideoPlaying => _isOpen && _isVideoPlaying;
     public bool IsSpotifyOpen => _isOpen && string.Equals(_currentMode, "spotify", StringComparison.Ordinal);
+    public bool IsSpotifyOAuthOpen => _isOpen && string.Equals(_currentMode, "spotify_oauth", StringComparison.Ordinal);
     public MuseUrlSafetyFilter UrlFilter => _urlFilter;
 
     public event Action? Closed;
     public event Action? SpotifyPlayerClosed;
+    public event Action? SpotifyOAuthClosed;
     public event Action? TalkRequested;
     public event Action<string>? WebMessageToPatate;
     public event Action<string, string>? WebActionRequested;
@@ -455,6 +457,46 @@ internal sealed class MuseWebAppOverlay : Panel
         }
     }
 
+    public async Task ShowSpotifyOAuthAsync(string authUrl, string title = "Connexion Spotify (lecture seule)")
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(authUrl)) return;
+        NotifyIfLeavingSpotifyMode();
+
+        _isOpen = true;
+        _isVideoPlaying = false;
+        _currentMode = "spotify_oauth";
+        _allowedExternalRootHost = null;
+        _currentExternalUrl = authUrl;
+        ResetDiagnostics();
+        _navCompletedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        UpdateNavBackVisibility(false);
+        _titleLabel.Text = title;
+        _loadingLabel.Text = "Ouverture de la connexion Spotify…";
+        _loadingLabel.Visible = true;
+        Visible = true;
+        BringToFront();
+
+        try
+        {
+            CancelPrefetch();
+            WebView2 wv = await EnsureWebViewAsync().ConfigureAwait(true);
+            if (!_isOpen || _disposed || wv.CoreWebView2 is null) return;
+
+            _loadingLabel.Visible = false;
+            wv.Visible = true;
+            wv.CoreWebView2.Navigate(authUrl);
+            LogMessage?.Invoke("Spotify OAuth opened in embedded WebView2.");
+        }
+        catch (Exception ex)
+        {
+            AddWebLog("error", $"Spotify OAuth init failed: {ex.Message}", "host");
+            _navCompletedTcs?.TrySetResult(false);
+            LogMessage?.Invoke($"Spotify OAuth init failed: {ex.GetType().Name}: {ex.Message}");
+            _loadingLabel.Visible = true;
+            _loadingLabel.Text = $"Impossible d'ouvrir la connexion Spotify : {ex.Message}\nAppuie sur « ← Retour Patate ».";
+        }
+    }
+
     internal static bool IsTrustedSpotifyHost(string rawUri)
     {
         if (!Uri.TryCreate(rawUri, UriKind.Absolute, out Uri? u)) return false;
@@ -464,6 +506,26 @@ internal sealed class MuseWebAppOverlay : Panel
             || host == "spotify.com" || host.EndsWith(".spotify.com", StringComparison.Ordinal)
             || host == "spotifycdn.com" || host.EndsWith(".spotifycdn.com", StringComparison.Ordinal)
             || host.EndsWith(".akamaized.net", StringComparison.Ordinal);
+    }
+
+    internal static bool IsTrustedSpotifyOAuthHost(string rawUri)
+    {
+        if (IsTrustedSpotifyHost(rawUri)) return true;
+        if (!Uri.TryCreate(rawUri, UriKind.Absolute, out Uri? u)) return false;
+        if (!string.Equals(u.Scheme, "https", StringComparison.OrdinalIgnoreCase)) return false;
+        string host = u.IdnHost.ToLowerInvariant();
+        return host == "accounts.google.com" || host.EndsWith(".google.com", StringComparison.Ordinal)
+            || host == "gstatic.com" || host.EndsWith(".gstatic.com", StringComparison.Ordinal)
+            || host == "googleapis.com" || host.EndsWith(".googleapis.com", StringComparison.Ordinal)
+            || host == "googleusercontent.com" || host.EndsWith(".googleusercontent.com", StringComparison.Ordinal)
+            || host == "appleid.apple.com" || host.EndsWith(".apple.com", StringComparison.Ordinal)
+            || host == "facebook.com" || host.EndsWith(".facebook.com", StringComparison.Ordinal)
+            || host == "fbcdn.net" || host.EndsWith(".fbcdn.net", StringComparison.Ordinal)
+            || host == "recaptcha.net" || host.EndsWith(".recaptcha.net", StringComparison.Ordinal)
+            || host == "hcaptcha.com" || host.EndsWith(".hcaptcha.com", StringComparison.Ordinal)
+            || host == "cloudflare.com" || host.EndsWith(".cloudflare.com", StringComparison.Ordinal)
+            || host.EndsWith(".arkoselabs.com", StringComparison.Ordinal)
+            || host.EndsWith(".funcaptcha.com", StringComparison.Ordinal);
     }
 
     public async Task<MuseWebDiagnostics> WaitForInitialDiagnosticsAsync(int settleMs = 1200, CancellationToken ct = default)
@@ -746,6 +808,7 @@ internal sealed class MuseWebAppOverlay : Panel
     {
         if (!_isOpen && _webView is null) return;
         bool wasSpotify = string.Equals(_currentMode, "spotify", StringComparison.Ordinal);
+        bool wasSpotifyOAuth = string.Equals(_currentMode, "spotify_oauth", StringComparison.Ordinal);
         _isOpen = false;
         _isVideoPlaying = false;
         _currentMode = "closed";
@@ -759,6 +822,7 @@ internal sealed class MuseWebAppOverlay : Panel
         CleanupMediaFiles();
         LogMessage?.Invoke("WebApp closed (WebView2 disposed).");
         if (wasSpotify) SpotifyPlayerClosed?.Invoke();
+        if (wasSpotifyOAuth) SpotifyOAuthClosed?.Invoke();
         Closed?.Invoke();
     }
 
@@ -862,7 +926,16 @@ internal sealed class MuseWebAppOverlay : Panel
         // - Zéro popup / nouvel onglet / téléchargement de fichier
         // - En mode `ui.open_url`, la navigation top-level reste verrouillée au domaine du site ouvert
         // - Les sous-ressources externes sûres (CDN, images, sons, APIs) sont autorisées ; seuls les pubs/trackers et sites bloqués sont filtrés.
-        core.NewWindowRequested += (_, e) => e.Handled = true;
+        core.NewWindowRequested += (_, e) =>
+        {
+            e.Handled = true;
+            if (string.Equals(_currentMode, "spotify_oauth", StringComparison.Ordinal)
+                && !string.IsNullOrWhiteSpace(e.Uri)
+                && IsTrustedSpotifyOAuthHost(e.Uri))
+            {
+                core.Navigate(e.Uri);
+            }
+        };
         core.DownloadStarting += (_, e) =>
         {
             e.Cancel = true;
@@ -876,6 +949,17 @@ internal sealed class MuseWebAppOverlay : Panel
                 || uri.StartsWith("blob:", StringComparison.OrdinalIgnoreCase)
                 || uri.StartsWith(VirtualMediaOrigin, StringComparison.OrdinalIgnoreCase))
             {
+                return;
+            }
+
+            if (string.Equals(_currentMode, "spotify_oauth", StringComparison.Ordinal))
+            {
+                if (!IsTrustedSpotifyOAuthHost(uri))
+                {
+                    e.Cancel = true;
+                    RecordBlockedUrl(uri);
+                    AddWebLog("warn", $"Spotify OAuth navigation blocked: {uri}", "nav");
+                }
                 return;
             }
 
@@ -962,6 +1046,11 @@ internal sealed class MuseWebAppOverlay : Panel
                 {
                     try { deferral.Complete(); } catch { }
                 }
+                return;
+            }
+
+            if (string.Equals(_currentMode, "spotify_oauth", StringComparison.Ordinal))
+            {
                 return;
             }
 

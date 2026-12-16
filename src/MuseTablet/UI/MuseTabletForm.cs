@@ -184,6 +184,10 @@ internal sealed class MuseTabletForm : Form
             _spotifyDucking.OnPlayerClosed();
             _liveLink?.DeviceTools.Spotify.NotifyTabletPlayerClosed();
         };
+        _webAppOverlay.SpotifyOAuthClosed += () =>
+        {
+            _liveLink?.DeviceTools.Spotify.CancelPendingAuthorization();
+        };
         _webAppOverlay.WebMessageToPatate += text =>
         {
             MuseLiveLink? link = _liveLink;
@@ -2938,15 +2942,21 @@ internal sealed class MuseTabletForm : Form
             _renderer.SettingsPanel.ShowNotice("Colle d'abord ton Client ID Spotify");
             return;
         }
-        _renderer.SettingsPanel.SpotifyStatusLine = "Navigateur ouvert — valide l'autorisation Spotify…";
-        _renderer.SettingsPanel.ShowNotice("Autorise Spotify dans le navigateur");
+        _renderer.SettingsPanel.SpotifyStatusLine = "Connexion Spotify ouverte…";
+        _renderer.SettingsPanel.ShowNotice("Connecte-toi à Spotify dans l'écran intégré");
         _canvas.Invalidate();
         _ = Task.Run(async () =>
         {
-            var (ok, msg) = await sp.AuthorizeInBrowserAsync(ct: _appCts.Token).ConfigureAwait(false);
+            var (ok, msg) = await sp.AuthorizeInBrowserAsync(
+                openBrowser: authUrl => Ui(() => _ = _webAppOverlay.ShowSpotifyOAuthAsync(authUrl)),
+                ct: _appCts.Token).ConfigureAwait(false);
             AppendLog($"Settings: Spotify OAuth ok={ok} msg={msg}");
             Ui(() =>
             {
+                if (_webAppOverlay.IsSpotifyOAuthOpen)
+                {
+                    _webAppOverlay.CloseApp();
+                }
                 _renderer.SettingsPanel.SyncSpotifyState(sp);
                 _renderer.SettingsPanel.SpotifyStatusLine = msg;
                 _renderer.SettingsPanel.ShowNotice(msg);

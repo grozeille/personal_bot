@@ -1638,6 +1638,12 @@ public sealed class MuseAudioSettingsTests
         Assert.Contains("__patateSpotifyPause", html);
         Assert.Contains("__patateSpotifyResume", html);
         Assert.Contains("spotify_state", html);
+
+        // 9. Allowlist OAuth embarquée (Spotify + callback loopback + SSO Google/Apple, bloque hors périmètre)
+        Assert.True(MuseWebAppOverlay.IsTrustedSpotifyOAuthHost("https://accounts.spotify.com/authorize?client_id=abc"));
+        Assert.True(MuseWebAppOverlay.IsTrustedSpotifyOAuthHost("http://127.0.0.1:8771/callback?code=123"));
+        Assert.True(MuseWebAppOverlay.IsTrustedSpotifyOAuthHost("https://accounts.google.com/o/oauth2/auth"));
+        Assert.False(MuseWebAppOverlay.IsTrustedSpotifyOAuthHost("https://www.youtube.com/watch?v=123"));
     }
 
     private static string NewTempDir() =>
