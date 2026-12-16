@@ -32,6 +32,9 @@ internal sealed class MuseSpotifyConfig
 
     [JsonPropertyName("playlist_names")]
     public Dictionary<string, string> PlaylistNames { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    [JsonPropertyName("volume_percent")]
+    public int? VolumePercent { get; set; }
 }
 
 internal sealed record MuseSpotifyFavoritePlaylist(string Uri, string Name);
@@ -77,6 +80,7 @@ internal sealed record MuseSpotifyActionResult(
 internal sealed class MuseSpotifyClient : IDisposable
 {
     public const int LoopbackPort = 8771;
+    public const int DefaultVolumePercent = 25;
     public const string RedirectUri = "http://127.0.0.1:8771/callback";
     public const string TabletPlayerName = "Patate (Tablette)";
     public const string DefaultMarket = "CA";
@@ -127,6 +131,30 @@ internal sealed class MuseSpotifyClient : IDisposable
     public bool HasClientId { get { lock (_stateLock) return !string.IsNullOrWhiteSpace(_config.ClientId); } }
     public string? TabletDeviceId { get { lock (_stateLock) return _tabletDeviceId; } }
     public IReadOnlyList<string> DefaultPlaylistUris { get { lock (_stateLock) return _config.DefaultPlaylistUris.ToList(); } }
+    public int VolumePercent
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return Math.Clamp(_config.VolumePercent ?? DefaultVolumePercent, 5, 100);
+            }
+        }
+    }
+
+    public int SetVolumePercent(int percent)
+    {
+        int clamped = Math.Clamp(percent, 5, 100);
+        lock (_stateLock)
+        {
+            if (_config.VolumePercent != clamped)
+            {
+                _config.VolumePercent = clamped;
+                SaveConfigLocked();
+            }
+        }
+        return clamped;
+    }
 
     public IReadOnlyList<MuseSpotifyFavoritePlaylist> GetFavoritePlaylists()
     {
@@ -1065,7 +1093,7 @@ internal sealed class MuseSpotifyClient : IDisposable
                 okMsg = "Morceau précédent sur Spotify.";
                 break;
             case "volume":
-                int vol = Math.Clamp(volumePercent ?? 70, 0, 100);
+                int vol = Math.Clamp(volumePercent ?? VolumePercent, 5, 100);
                 method = HttpMethod.Put;
                 string vDev = string.IsNullOrWhiteSpace(TabletDeviceId) ? "" : $"&device_id={Uri.EscapeDataString(TabletDeviceId)}";
                 url = $"https://api.spotify.com/v1/me/player/volume?volume_percent={vol}{vDev}";
@@ -1076,6 +1104,10 @@ internal sealed class MuseSpotifyClient : IDisposable
         }
 
         using HttpResponseMessage resp = await SendAuthedAsync(method, url, token, null, ct).ConfigureAwait(false);
+        if (resp.IsSuccessStatusCode && string.Equals(action.Trim(), "volume", StringComparison.OrdinalIgnoreCase))
+        {
+            SetVolumePercent(Math.Clamp(volumePercent ?? VolumePercent, 5, 100));
+        }
         return resp.IsSuccessStatusCode
             ? new MuseSpotifyActionResult(true, okMsg)
             : new MuseSpotifyActionResult(false, $"Action Spotify « {action} » échouée (HTTP {(int)resp.StatusCode}).");
@@ -1191,8 +1223,20 @@ internal sealed class MuseSpotifyClient : IDisposable
 
                 if (string.Equals(path, "/player", StringComparison.OrdinalIgnoreCase))
                 {
-                    string html = BuildPlayerHtml(_sessionSecret, TabletPlayerName);
+                    string html = BuildPlayerHtml(_sessionSecret, TabletPlayerName, VolumePercent);
                     await WriteHttpResponseAsync(stream, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html), ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (string.Equals(path, "/volume", StringComparison.OrdinalIgnoreCase))
+                {
+                    int saved = VolumePercent;
+                    if (qs.TryGetValue("v", out string? rawVol) && int.TryParse(rawVol, out int parsedVol))
+                    {
+                        saved = SetVolumePercent(parsedVol);
+                    }
+                    string json = JsonSerializer.Serialize(new { volume_percent = saved });
+                    await WriteHttpResponseAsync(stream, 200, "application/json", Encoding.UTF8.GetBytes(json), ct).ConfigureAwait(false);
                     return;
                 }
 
@@ -1277,10 +1321,12 @@ internal sealed class MuseSpotifyClient : IDisposable
         }
     }
 
-    internal static string BuildPlayerHtml(string sessionSecret, string deviceName)
+    internal static string BuildPlayerHtml(string sessionSecret, string deviceName, int initialVolumePercent = DefaultVolumePercent)
     {
         string jsSecret = JsonSerializer.Serialize(sessionSecret);
         string jsName = JsonSerializer.Serialize(deviceName);
+        int clampedInitVol = Math.Clamp(initialVolumePercent, 5, 100);
+        string jsInitVol = (clampedInitVol / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
         return $$"""
             <!DOCTYPE html>
             <html lang="fr">
@@ -1391,6 +1437,11 @@ internal sealed class MuseSpotifyClient : IDisposable
               }
               button:active { transform: scale(0.96); }
               .btn-play { background: #1db954; color: #06130b; min-width: 72px; font-size: 18px; }
+              .vol-pill {
+                font-size: 14px; font-weight: 700; color: #a7d7bc;
+                min-width: 44px; text-align: center;
+              }
+              body.fullscreen .vol-pill { font-size: 18px; min-width: 56px; }
               .tabs {
                 display: flex; gap: 9px; margin: 11px 0 10px; flex-wrap: wrap;
                 align-items: center; flex-shrink: 0;
@@ -1459,8 +1510,9 @@ internal sealed class MuseSpotifyClient : IDisposable
                   <button onclick="prevTrack()">⏮</button>
                   <button class="btn-play" id="btnPlay" onclick="togglePlay()">▶</button>
                   <button onclick="nextTrack()">⏭</button>
-                  <button onclick="changeVol(-0.12)">🔉</button>
-                  <button onclick="changeVol(0.12)">🔊</button>
+                  <button onclick="changeVol(-0.08)">🔉</button>
+                  <span class="vol-pill" id="volLabel">{{clampedInitVol}} %</span>
+                  <button onclick="changeVol(0.08)">🔊</button>
                 </div>
                 <button class="btn-exit-fs" id="btnExitFs" onclick="setFullscreen(false)">← Voir les playlists &amp; histoires</button>
               </div>
@@ -1477,7 +1529,8 @@ internal sealed class MuseSpotifyClient : IDisposable
               const DEFAULT_STORY_IMG = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='s' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%238b5cf6'/%3E%3Cstop offset='100%25' stop-color='%232e1065'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23s)'/%3E%3Cpath d='M28 36c11-4 22-4 32 2 10-6 21-6 32-2v48c-11-4-22-4-32 2-10-6-21-6-32-2V36zm32 6v40' stroke='%23ffffff' stroke-width='5' fill='none' stroke-linejoin='round'/%3E%3C/svg%3E";
               let player = null;
               let deviceId = null;
-              let curVol = 0.8;
+              let curVol = {{jsInitVol}};
+              let lastSavedVolPct = {{clampedInitVol}};
               let playlistsData = [];
               let storiesData = [];
               let seenStoryUris = new Set();
@@ -1653,6 +1706,18 @@ internal sealed class MuseSpotifyClient : IDisposable
                   }
                   document.getElementById('btnPlay').textContent = state.paused ? '▶' : '⏸';
                   document.getElementById('status').textContent = state.paused ? 'En pause' : 'En lecture sur la tablette';
+                  if (player && player.getVolume) {
+                    player.getVolume().then(v => {
+                      if (typeof v === 'number' && !isNaN(v)) {
+                        const pct = Math.max(5, Math.min(100, Math.round(v * 100)));
+                        curVol = pct / 100;
+                        updateVolLabel(pct);
+                        if (Math.abs(pct - lastSavedVolPct) >= 2) {
+                          persistVolPct(pct);
+                        }
+                      }
+                    }).catch(() => {});
+                  }
                   if (window.patate && window.patate.action) {
                     window.patate.action('spotify_state', { playing: !state.paused });
                   }
@@ -1685,9 +1750,20 @@ internal sealed class MuseSpotifyClient : IDisposable
               }
               function nextTrack() { if (player) player.nextTrack(); }
               function prevTrack() { if (player) player.previousTrack(); }
+              function updateVolLabel(pct) {
+                const el = document.getElementById('volLabel');
+                if (el) el.textContent = pct + ' %';
+              }
+              function persistVolPct(pct) {
+                lastSavedVolPct = pct;
+                fetch('/volume?s=' + encodeURIComponent(SECRET) + '&v=' + pct).catch(() => {});
+              }
               function changeVol(delta) {
-                curVol = Math.max(0.05, Math.min(1.0, curVol + delta));
+                const pct = Math.max(5, Math.min(100, Math.round((curVol + delta) * 100)));
+                curVol = pct / 100;
+                updateVolLabel(pct);
                 if (player) player.setVolume(curVol);
+                persistVolPct(pct);
               }
 
               function highlightPlayingCard() {

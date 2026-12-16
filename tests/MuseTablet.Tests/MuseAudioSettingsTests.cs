@@ -1633,8 +1633,8 @@ public sealed class MuseAudioSettingsTests
         duck.OnPlayerClosed();
         Assert.False(duck.ConsumeResumeOnConversationEnd(spotifyOpen: false));
 
-        // 8. HTML lecteur expose pause, resume (avec fallback Web API), spotify_state, SVG cover (jamais src="") et auto-play sur togglePlay
-        string html = MuseSpotifyClient.BuildPlayerHtml("sec123", "Tablette Patate");
+        // 8. HTML lecteur expose pause, resume (avec fallback Web API), spotify_state, SVG cover (jamais src=""), auto-play et persistance volume
+        string html = MuseSpotifyClient.BuildPlayerHtml("sec123", "Tablette Patate", initialVolumePercent: 20);
         Assert.Contains("__patateSpotifyPause", html);
         Assert.Contains("__patateSpotifyResume", html);
         Assert.Contains("spotify_state", html);
@@ -1643,6 +1643,9 @@ public sealed class MuseAudioSettingsTests
         Assert.Contains("getCurrentState()", html);
         Assert.Contains("/stories?s=", html);
         Assert.Contains("/playlist-tracks?s=", html);
+        Assert.Contains("/volume?s=", html);
+        Assert.Contains("curVol = 0.20", html);
+        Assert.Contains("20 %", html);
         Assert.Contains("&offset=", html);
         Assert.Contains("loadMoreStories", html);
         Assert.Contains("loadMorePlaylistTracks", html);
