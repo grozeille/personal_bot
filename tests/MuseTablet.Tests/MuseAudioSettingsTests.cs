@@ -1642,6 +1642,8 @@ public sealed class MuseAudioSettingsTests
         Assert.DoesNotContain("src=\"\"", html);
         Assert.Contains("getCurrentState()", html);
         Assert.Contains("/stories?s=", html);
+        Assert.Contains("&offset=", html);
+        Assert.Contains("loadMoreStories", html);
         Assert.Contains("Histoires", html);
         Assert.Contains("spotify_story_started", html);
         Assert.Contains("aspect-ratio: 1 / 1", html);

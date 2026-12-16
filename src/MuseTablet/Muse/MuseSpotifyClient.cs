@@ -117,8 +117,7 @@ internal sealed class MuseSpotifyClient : IDisposable
     private TaskCompletionSource<(string? Code, string? State, string? Error)>? _pendingOAuthTcs;
     private string? _tabletDeviceId;
     private TaskCompletionSource<string>? _tabletReadyTcs;
-    private List<MuseSpotifyItem>? _cachedStories;
-    private DateTime _cachedStoriesUtc = DateTime.MinValue;
+    private readonly Dictionary<int, (List<MuseSpotifyItem> Items, bool HasMore, DateTime CachedUtc)> _cachedStoryPages = new();
     private bool _disposed;
 
     public string ConfigPath => _configPath;
@@ -622,7 +621,8 @@ internal sealed class MuseSpotifyClient : IDisposable
         string types = "track",
         int limit = 8,
         string market = DefaultMarket,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int offset = 0)
     {
         var results = new List<MuseSpotifyItem>();
         if (string.IsNullOrWhiteSpace(query)) return results;
@@ -631,11 +631,13 @@ internal sealed class MuseSpotifyClient : IDisposable
         if (string.IsNullOrWhiteSpace(token)) return results;
 
         int clampedLimit = Math.Clamp(limit, 1, 10);
+        int clampedOffset = Math.Clamp(offset, 0, 200);
         string url =
             $"https://api.spotify.com/v1/search?q={Uri.EscapeDataString(query.Trim())}" +
             $"&type={Uri.EscapeDataString(types)}" +
             $"&market={Uri.EscapeDataString(market)}" +
-            $"&limit={clampedLimit}";
+            $"&limit={clampedLimit}" +
+            (clampedOffset > 0 ? $"&offset={clampedOffset}" : "");
 
         using HttpResponseMessage resp = await SendAuthedAsync(HttpMethod.Get, url, token, null, ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode) return results;
@@ -694,21 +696,26 @@ internal sealed class MuseSpotifyClient : IDisposable
     }
 
     /// <summary>
-    /// Récupère le catalogue visuel d'histoires audio enfant (équivalent de la recherche
-    /// Spotify « Histoire Enfant » onglet Podcasts : podcasts + épisodes avec vignettes).
+    /// Récupère une page du catalogue visuel d'histoires audio enfant (recherche Spotify
+    /// « Histoire Enfant » onglet Podcasts : 10 podcasts + 10 épisodes par page avec pagination offset).
     /// </summary>
-    public async Task<List<MuseSpotifyItem>> GetKidStoriesCatalogAsync(CancellationToken ct = default)
+    public async Task<(List<MuseSpotifyItem> Items, bool HasMore)> GetKidStoriesCatalogPageAsync(int offset = 0, CancellationToken ct = default)
     {
+        const int pageStep = 10;
+        const int maxOffset = 100;
+        int clampedOffset = Math.Clamp(offset, 0, maxOffset);
+
         lock (_stateLock)
         {
-            if (_cachedStories is { Count: > 0 } && (DateTime.UtcNow - _cachedStoriesUtc) < TimeSpan.FromMinutes(10))
+            if (_cachedStoryPages.TryGetValue(clampedOffset, out var cached)
+                && (DateTime.UtcNow - cached.CachedUtc) < TimeSpan.FromMinutes(10))
             {
-                return _cachedStories.ToList();
+                return (cached.Items.ToList(), cached.HasMore);
             }
         }
 
-        List<MuseSpotifyItem> shows = await SearchAsync("Histoire Enfant", "show", limit: 10, market: DefaultMarket, ct: ct).ConfigureAwait(false);
-        List<MuseSpotifyItem> episodes = await SearchAsync("Histoire Enfant", "episode", limit: 10, market: DefaultMarket, ct: ct).ConfigureAwait(false);
+        List<MuseSpotifyItem> shows = await SearchAsync("Histoire Enfant", "show", limit: pageStep, market: DefaultMarket, ct: ct, offset: clampedOffset).ConfigureAwait(false);
+        List<MuseSpotifyItem> episodes = await SearchAsync("Histoire Enfant", "episode", limit: pageStep, market: DefaultMarket, ct: ct, offset: clampedOffset).ConfigureAwait(false);
 
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var combined = new List<MuseSpotifyItem>();
@@ -727,15 +734,15 @@ internal sealed class MuseSpotifyClient : IDisposable
             return imgCmp != 0 ? imgCmp : 0;
         });
 
+        bool hasMore = (shows.Count >= pageStep || episodes.Count >= pageStep) && (clampedOffset + pageStep <= maxOffset);
         if (combined.Count > 0)
         {
             lock (_stateLock)
             {
-                _cachedStories = combined.ToList();
-                _cachedStoriesUtc = DateTime.UtcNow;
+                _cachedStoryPages[clampedOffset] = (combined.ToList(), hasMore, DateTime.UtcNow);
             }
         }
-        return combined;
+        return (combined, hasMore);
     }
 
     internal static MuseSpotifyItem PickMostRelevantStory(IReadOnlyList<MuseSpotifyItem> candidates, string topic)
@@ -1205,7 +1212,8 @@ internal sealed class MuseSpotifyClient : IDisposable
 
                 if (string.Equals(path, "/stories", StringComparison.OrdinalIgnoreCase))
                 {
-                    List<MuseSpotifyItem> stories = await GetKidStoriesCatalogAsync(ct).ConfigureAwait(false);
+                    int offset = qs.TryGetValue("offset", out string? rawOff) && int.TryParse(rawOff, out int parsedOff) ? Math.Max(0, parsedOff) : 0;
+                    var (stories, hasMore) = await GetKidStoriesCatalogPageAsync(offset, ct).ConfigureAwait(false);
                     var outList = stories.Select(s => new
                     {
                         uri = s.Uri,
@@ -1215,7 +1223,13 @@ internal sealed class MuseSpotifyClient : IDisposable
                         image = s.ImageUrl,
                         duration_min = s.DurationMs > 0 ? Math.Max(1, (int)Math.Round(s.DurationMs / 60000.0)) : 0,
                     }).ToList();
-                    string json = JsonSerializer.Serialize(new { stories = outList });
+                    string json = JsonSerializer.Serialize(new
+                    {
+                        stories = outList,
+                        offset,
+                        next_offset = offset + 10,
+                        has_more = hasMore,
+                    });
                     await WriteHttpResponseAsync(stream, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(json), ct).ConfigureAwait(false);
                     return;
                 }
@@ -1359,6 +1373,10 @@ internal sealed class MuseSpotifyClient : IDisposable
               let curVol = 0.8;
               let playlistsData = [];
               let storiesData = [];
+              let seenStoryUris = new Set();
+              let storiesOffset = 0;
+              let storiesHasMore = true;
+              let storiesLoading = false;
               let storiesLoaded = false;
               let activePlIdx = 0; // -1 = onglet Histoires
               let currentTrackUri = '';
@@ -1564,7 +1582,7 @@ internal sealed class MuseSpotifyClient : IDisposable
                 storyTab.onclick = () => {
                   activePlIdx = -1;
                   renderPlaylists();
-                  if (!storiesLoaded) loadStories();
+                  if (!storiesLoaded) loadMoreStories();
                 };
                 tabs.appendChild(storyTab);
 
@@ -1593,20 +1611,8 @@ internal sealed class MuseSpotifyClient : IDisposable
                     list.appendChild(msg);
                     return;
                   }
-                  storiesData.forEach(st => {
-                    const badge = st.type === 'show'
-                      ? 'Podcast'
-                      : (st.duration_min > 0 ? (st.duration_min + ' min') : 'Épisode');
-                    list.appendChild(createTileCard(
-                      st.uri,
-                      st.name,
-                      st.subtitle,
-                      st.image,
-                      DEFAULT_STORY_IMG,
-                      badge,
-                      () => playUriOnTablet(st.uri, st.type === 'show', null, true)
-                    ));
-                  });
+                  storiesData.forEach(st => list.appendChild(buildStoryCard(st)));
+                  updateStoriesFooter(list);
                   return;
                 }
 
@@ -1637,25 +1643,98 @@ internal sealed class MuseSpotifyClient : IDisposable
                 }
               }
 
-              function loadStories() {
-                fetch('/stories?s=' + encodeURIComponent(SECRET))
+              function buildStoryCard(st) {
+                const badge = st.type === 'show'
+                  ? 'Podcast'
+                  : (st.duration_min > 0 ? (st.duration_min + ' min') : 'Épisode');
+                return createTileCard(
+                  st.uri,
+                  st.name,
+                  st.subtitle,
+                  st.image,
+                  DEFAULT_STORY_IMG,
+                  badge,
+                  () => playUriOnTablet(st.uri, st.type === 'show', null, true)
+                );
+              }
+
+              function updateStoriesFooter(list) {
+                const old = document.getElementById('storiesFooter');
+                if (old) old.remove();
+                if (activePlIdx !== -1) return;
+                if (!storiesHasMore && !storiesLoading) return;
+                const f = document.createElement('div');
+                f.id = 'storiesFooter';
+                f.className = 'empty-msg';
+                f.style.padding = '14px 8px';
+                if (storiesLoading) {
+                  f.textContent = 'Chargement d\'autres histoires…';
+                } else {
+                  const btn = document.createElement('button');
+                  btn.className = 'tab action-tab story-action';
+                  btn.textContent = 'Charger plus d\'histoires';
+                  btn.onclick = () => loadMoreStories();
+                  f.appendChild(btn);
+                }
+                list.appendChild(f);
+              }
+
+              function loadMoreStories() {
+                if (storiesLoading || !storiesHasMore) return;
+                storiesLoading = true;
+                const list = document.getElementById('tracks');
+                if (activePlIdx === -1 && storiesLoaded) updateStoriesFooter(list);
+                const reqOffset = storiesOffset;
+                fetch('/stories?s=' + encodeURIComponent(SECRET) + '&offset=' + reqOffset)
                   .then(r => r.json())
                   .then(j => {
-                    storiesData = j.stories || [];
+                    const incoming = j.stories || [];
+                    const added = [];
+                    incoming.forEach(st => {
+                      if (st && st.uri && !seenStoryUris.has(st.uri)) {
+                        seenStoryUris.add(st.uri);
+                        storiesData.push(st);
+                        added.push(st);
+                      }
+                    });
+                    storiesOffset = typeof j.next_offset === 'number' ? j.next_offset : (reqOffset + 10);
+                    storiesHasMore = !!j.has_more && incoming.length > 0;
+                    const wasFirst = !storiesLoaded;
                     storiesLoaded = true;
-                    if (activePlIdx === -1) renderPlaylists();
+                    storiesLoading = false;
+                    if (activePlIdx === -1) {
+                      if (wasFirst) {
+                        renderPlaylists();
+                      } else {
+                        const footer = document.getElementById('storiesFooter');
+                        added.forEach(st => {
+                          const card = buildStoryCard(st);
+                          if (footer) list.insertBefore(card, footer);
+                          else list.appendChild(card);
+                        });
+                        updateStoriesFooter(list);
+                      }
+                    }
                   })
                   .catch(() => {
                     storiesLoaded = true;
-                    if (activePlIdx === -1) renderPlaylists();
+                    storiesLoading = false;
+                    if (activePlIdx === -1) updateStoriesFooter(list);
                   });
               }
+
+              document.getElementById('tracks').addEventListener('scroll', function() {
+                if (activePlIdx !== -1 || !storiesHasMore || storiesLoading) return;
+                if (this.scrollTop + this.clientHeight >= this.scrollHeight - 280) {
+                  loadMoreStories();
+                }
+              });
 
               fetch('/playlists?s=' + encodeURIComponent(SECRET))
                 .then(r => r.json())
                 .then(j => { playlistsData = j.playlists || []; renderPlaylists(); })
                 .catch(() => { renderPlaylists(); });
-              loadStories();
+              loadMoreStories();
             </script>
             </body>
             </html>
