@@ -1199,6 +1199,22 @@ internal sealed class MuseSpotifyClient : IDisposable
               window.__patateSpotifyPause = function() {
                 try { if (player) player.pause(); } catch (e) {}
               };
+              window.__patateSpotifyResume = function() {
+                try {
+                  if (player) {
+                    player.resume().catch(function() {
+                      if (!deviceId) return;
+                      fetchToken().then(function(tok) {
+                        if (!tok) return;
+                        fetch('https://api.spotify.com/v1/me/player/play?device_id=' + encodeURIComponent(deviceId), {
+                          method: 'PUT',
+                          headers: { 'Authorization': 'Bearer ' + tok }
+                        }).catch(function() {});
+                      });
+                    });
+                  }
+                } catch (e) {}
+              };
 
               window.onSpotifyWebPlaybackSDKReady = () => {
                 player = new Spotify.Player({
@@ -1241,6 +1257,9 @@ internal sealed class MuseSpotifyClient : IDisposable
                   }
                   document.getElementById('btnPlay').textContent = state.paused ? '▶' : '⏸';
                   document.getElementById('status').textContent = state.paused ? 'En pause' : 'En lecture sur la tablette';
+                  if (window.patate && window.patate.action) {
+                    window.patate.action('spotify_state', { playing: !state.paused });
+                  }
                 });
 
                 player.connect();
@@ -1517,5 +1536,123 @@ internal sealed class MuseSpotifyClient : IDisposable
             _serverCts = null;
         }
         _http.Dispose();
+    }
+}
+
+/// <summary>
+/// Machine à états pour la mise en pause automatique de Spotify pendant une discussion
+/// avec Patate (réveil « Hey Patate » ou bouton Parler) et la reprise automatique à la fin.
+/// </summary>
+internal sealed class MuseSpotifyConversationDucking
+{
+    private readonly object _lock = new();
+    private bool _isPlaying;
+    private bool _pausedForConversation;
+
+    public bool IsPlaying
+    {
+        get { lock (_lock) return _isPlaying; }
+    }
+
+    public bool ShouldResumeOnConversationEnd
+    {
+        get { lock (_lock) return _pausedForConversation; }
+    }
+
+    /// <summary>Met à jour l'état de lecture réel remonté par le lecteur Web Playback SDK.</summary>
+    public void OnPlayerStateChanged(bool isPlaying)
+    {
+        lock (_lock)
+        {
+            _isPlaying = isPlaying;
+            if (isPlaying)
+            {
+                _pausedForConversation = false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Appelé au début d'une nouvelle discussion (wake word ou tap Parler).
+    /// Retourne true si Spotify était en lecture et devra reprendre en fin de discussion.
+    /// </summary>
+    public bool BeginConversationPause(bool spotifyOpen)
+    {
+        lock (_lock)
+        {
+            if (!spotifyOpen)
+            {
+                _pausedForConversation = false;
+                return false;
+            }
+            if (_isPlaying)
+            {
+                _pausedForConversation = true;
+                return true;
+            }
+            return _pausedForConversation;
+        }
+    }
+
+    /// <summary>Appelé quand Muse exécute un tool Spotify pendant la discussion.</summary>
+    public void OnSpotifyToolAction(string action)
+    {
+        string a = (action ?? "").Trim().ToLowerInvariant();
+        lock (_lock)
+        {
+            switch (a)
+            {
+                case "pause":
+                    _isPlaying = false;
+                    _pausedForConversation = false;
+                    break;
+                case "play":
+                case "play_story":
+                case "resume":
+                case "next":
+                case "previous":
+                case "prev":
+                    _isPlaying = true;
+                    _pausedForConversation = false;
+                    break;
+                case "volume":
+                    // Seul le volume a changé : on conserve la reprise auto en fin de discussion
+                    break;
+            }
+        }
+    }
+
+    /// <summary>Appelé quand le minuteur 30 min met volontairement l'histoire en pause.</summary>
+    public void OnStoryTimerAutoPause()
+    {
+        lock (_lock)
+        {
+            _isPlaying = false;
+            _pausedForConversation = false;
+        }
+    }
+
+    /// <summary>Appelé quand le lecteur Spotify est fermé.</summary>
+    public void OnPlayerClosed()
+    {
+        lock (_lock)
+        {
+            _isPlaying = false;
+            _pausedForConversation = false;
+        }
+    }
+
+    /// <summary>
+    /// Consomme l'intention de reprise en fin de discussion.
+    /// Retourne true si et seulement si Spotify doit reprendre maintenant.
+    /// </summary>
+    public bool ConsumeResumeOnConversationEnd(bool spotifyOpen)
+    {
+        lock (_lock)
+        {
+            if (!_pausedForConversation) return false;
+            _pausedForConversation = false;
+            return spotifyOpen;
+        }
     }
 }

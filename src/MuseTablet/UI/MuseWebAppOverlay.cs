@@ -302,6 +302,7 @@ internal sealed class MuseWebAppOverlay : Panel
     public async Task ShowHtmlAsync(string html, string? title)
     {
         if (_disposed) return;
+        NotifyIfLeavingSpotifyMode();
         _isOpen = true;
         _isVideoPlaying = false;
         _currentMode = "html";
@@ -346,6 +347,7 @@ internal sealed class MuseWebAppOverlay : Panel
         if (_disposed || string.IsNullOrWhiteSpace(url)) return;
         if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out Uri? uri)) return;
 
+        NotifyIfLeavingSpotifyMode();
         _isOpen = true;
         _isVideoPlaying = false;
         _currentMode = "url";
@@ -436,6 +438,20 @@ internal sealed class MuseWebAppOverlay : Panel
         }
         catch
         {
+        }
+    }
+
+    public bool ResumeSpotifyIfOpen()
+    {
+        if (!IsSpotifyOpen || _webView?.CoreWebView2 is null || _disposed) return false;
+        try
+        {
+            _ = _webView.CoreWebView2.ExecuteScriptAsync("window.__patateSpotifyResume && window.__patateSpotifyResume();");
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -615,8 +631,10 @@ internal sealed class MuseWebAppOverlay : Panel
     public async Task ShowVideoAsync(byte[] videoBytes, string? mimeType, string? title, bool autoCloseOnEnd = true)
     {
         if (_disposed || videoBytes is not { Length: > 0 }) return;
+        NotifyIfLeavingSpotifyMode();
         _isOpen = true;
         _isVideoPlaying = true;
+        _currentMode = "video";
         _titleLabel.Text = string.IsNullOrWhiteSpace(title) ? "Vidéo Patate" : title.Trim();
         _loadingLabel.Text = "Chargement de la vidéo…";
         Visible = true;
@@ -715,9 +733,19 @@ internal sealed class MuseWebAppOverlay : Panel
             """;
     }
 
+    private void NotifyIfLeavingSpotifyMode()
+    {
+        if (_isOpen && string.Equals(_currentMode, "spotify", StringComparison.Ordinal))
+        {
+            _currentMode = "transition";
+            SpotifyPlayerClosed?.Invoke();
+        }
+    }
+
     public void CloseApp()
     {
         if (!_isOpen && _webView is null) return;
+        bool wasSpotify = string.Equals(_currentMode, "spotify", StringComparison.Ordinal);
         _isOpen = false;
         _isVideoPlaying = false;
         _currentMode = "closed";
@@ -729,8 +757,6 @@ internal sealed class MuseWebAppOverlay : Panel
         Visible = false;
         DestroyWebView();
         CleanupMediaFiles();
-        bool wasSpotify = string.Equals(_currentMode, "spotify", StringComparison.Ordinal);
-        _currentMode = "closed";
         LogMessage?.Invoke("WebApp closed (WebView2 disposed).");
         if (wasSpotify) SpotifyPlayerClosed?.Invoke();
         Closed?.Invoke();

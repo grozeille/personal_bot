@@ -92,6 +92,8 @@ internal sealed class MuseTabletForm : Form
     private int _lastOverlayImageBytesLen;
     private DateTime? _storyAutoPauseDeadlineUtc;
     private bool _awaitingStoryContinueAnswer;
+    private readonly MuseSpotifyConversationDucking _spotifyDucking = new();
+    private volatile bool _ttsReplyInFlight;
     internal static readonly TimeSpan StorySessionDuration = TimeSpan.FromMinutes(30);
     private int _updateCheckInProgress;
     private int _updateApplyInProgress;
@@ -179,6 +181,7 @@ internal sealed class MuseTabletForm : Form
         {
             _storyAutoPauseDeadlineUtc = null;
             _awaitingStoryContinueAnswer = false;
+            _spotifyDucking.OnPlayerClosed();
             _liveLink?.DeviceTools.Spotify.NotifyTabletPlayerClosed();
         };
         _webAppOverlay.WebMessageToPatate += text =>
@@ -233,6 +236,7 @@ internal sealed class MuseTabletForm : Form
                         ? "En ligne — dis « Hey Patate » ou appuie"
                         : "En ligne — appuie pour parler";
                     AppendLog("Cleared stale Working halo after 45s timeout");
+                    TryResumeSpotifyAfterConversation("working_timeout");
                 }
 
                 // Watchdog 0-trame : si WinMM cesse complètement d'appeler DataAvailable (> 6 s)
@@ -580,6 +584,7 @@ internal sealed class MuseTabletForm : Form
                 ResumeWakeWordIfIdle();
                 _canvas.Invalidate();
                 AppendLog("ConversationStop(silent=true) requested by Muse -> silent standby (no bye-bye).");
+                TryResumeSpotifyAfterConversation("conversation_stop_silent");
             }
             else
             {
@@ -618,6 +623,10 @@ internal sealed class MuseTabletForm : Form
                 ? $"Spotify story timer armed for {StorySessionDuration.TotalMinutes:F0} min (until {_storyAutoPauseDeadlineUtc:HH:mm} UTC)"
                 : "Spotify story timer cleared");
         });
+        link.DeviceTools.SpotifyPlaybackControlled += action =>
+        {
+            _spotifyDucking.OnSpotifyToolAction(action);
+        };
         link.DeviceTools.Spotify.LogMessage += AppendLog;
         link.DeviceTools.Inbox.CountChanged += count => Ui(() =>
         {
@@ -684,7 +693,9 @@ internal sealed class MuseTabletForm : Form
             await foreach (MuseAssistantReply reply in _ttsQueue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
                 if (_faceDown) continue;
-
+                _ttsReplyInFlight = true;
+                try
+                {
                 // Si un 2e message proactif arrive pendant l'écoute de suivi silencieuse, on cède la place à Patate.
                 if (_recording && _isFollowUpListening && !_heardSpeechInRecording)
                 {
@@ -728,6 +739,7 @@ internal sealed class MuseTabletForm : Form
                         }
                     });
                     ResumeWakeWordIfIdle();
+                    TryResumeSpotifyAfterConversation("silent_stop_reply", fromTtsLoopExit: true);
                     continue;
                 }
 
@@ -745,6 +757,7 @@ internal sealed class MuseTabletForm : Form
                         }
                     });
                     ResumeWakeWordIfIdle();
+                    TryResumeSpotifyAfterConversation("noise_only_reply", fromTtsLoopExit: true);
                     continue;
                 }
 
@@ -764,6 +777,7 @@ internal sealed class MuseTabletForm : Form
                         }
                     });
                     ResumeWakeWordIfIdle();
+                    TryResumeSpotifyAfterConversation("context_leak_reply", fromTtsLoopExit: true);
                     continue;
                 }
 
@@ -802,6 +816,7 @@ internal sealed class MuseTabletForm : Form
                         });
                     }
                     ResumeWakeWordIfIdle();
+                    TryResumeSpotifyAfterConversation("unsupported_lang_reply", fromTtsLoopExit: true);
                     continue;
                 }
 
@@ -843,6 +858,7 @@ internal sealed class MuseTabletForm : Form
 
                 if (mp3 is not { Length: > 0 } || _faceDown || _recording)
                 {
+                    bool requestedVoiceRepeat = false;
                     if (_stopConversationRequested || LooksLikeFarewell(reply.Text))
                     {
                         _stopConversationRequested = false;
@@ -853,6 +869,7 @@ internal sealed class MuseTabletForm : Form
                     {
                         // 2e message asynchrone arrivé sans MP3 TTS : on demande 1 seule fois à Muse
                         // de le prononcer à voix haute avec sa vraie voix (`output_modality="voice"`).
+                        requestedVoiceRepeat = true;
                         _voiceRepeatedMessageIds.Add(reply.MessageId);
                         _voiceRepeatGuardUntilUtc = DateTime.UtcNow.AddSeconds(14);
                         AppendLog($"No TTS MP3 for reply (msgId={reply.MessageId}) -> requesting single Muse voice repeat");
@@ -863,6 +880,7 @@ internal sealed class MuseTabletForm : Form
                         catch (Exception ex)
                         {
                             AppendLog($"RequestVoiceRepeatAsync error: {ex.Message}");
+                            requestedVoiceRepeat = false;
                         }
                     }
 
@@ -870,6 +888,10 @@ internal sealed class MuseTabletForm : Form
                     if (!_recording && !_speaking)
                     {
                         ResumeWakeWordIfIdle();
+                        if (!requestedVoiceRepeat && !_agentBusy)
+                        {
+                            TryResumeSpotifyAfterConversation("text_only_reply", fromTtsLoopExit: true);
+                        }
                         Ui(() =>
                         {
                             _renderer.CallState = _agentBusy ? MuseCallState.Working : MuseCallState.Idle;
@@ -944,6 +966,10 @@ internal sealed class MuseTabletForm : Form
                     else
                     {
                         ResumeWakeWordIfIdle();
+                        if (!_agentBusy && !_recording && !_speaking)
+                        {
+                            TryResumeSpotifyAfterConversation(stopNow ? "conversation_stop" : "speech_finished", fromTtsLoopExit: true);
+                        }
                         Ui(() =>
                         {
                             if (!_recording)
@@ -955,6 +981,11 @@ internal sealed class MuseTabletForm : Form
                             }
                         });
                     }
+                }
+                }
+                finally
+                {
+                    _ttsReplyInFlight = false;
                 }
             }
         }
@@ -2164,11 +2195,13 @@ internal sealed class MuseTabletForm : Form
         if (!isFollowUp)
         {
             _inboxOfferedThisSession = false;
-            Ui(() => _webAppOverlay.PauseSpotifyIfOpen());
+            string pauseReason = wakePrefixPcm16k is { Length: > 0 } ? "wake_word" : "manual_tap";
+            Ui(() => PauseSpotifyForConversation(pauseReason));
         }
         if (MuseAudioRecovery.IsRecoveryInProgress)
         {
             Ui(() => _renderer.StatusText = "Réinitialisation du micro en cours…");
+            TryResumeSpotifyAfterConversation("audio_recovery");
             return;
         }
         MuseLiveLink? link = _liveLink;
@@ -2176,6 +2209,7 @@ internal sealed class MuseTabletForm : Form
         {
             Ui(() => _renderer.StatusText = $"Connexion à {_displayName} en cours…");
             ResumeWakeWordIfIdle();
+            TryResumeSpotifyAfterConversation("link_offline");
             return;
         }
 
@@ -2189,6 +2223,7 @@ internal sealed class MuseTabletForm : Form
         {
             AppendLog($"WakeWord weak score={wakeScore:F3} < threshold={_wakeThreshold:F2} (no external STT) -> ignored");
             ResumeWakeWordIfIdle();
+            TryResumeSpotifyAfterConversation("wake_weak_ignored");
             return;
         }
 
@@ -2222,6 +2257,8 @@ internal sealed class MuseTabletForm : Form
         DateTime recordStartUtc = DateTime.UtcNow;
         bool wakeRejectedByPc = false;
         bool deliveredPendingAfterWake = false;
+        bool sentToMuse = false;
+        bool offeredInbox = false;
 
         // En mode vérification wake word sur PC STT, on reste visuellement discret pendant les ~200 ms de vérif :
         // zéro réveil d'écran ni halo sur faux positif !
@@ -2535,7 +2572,7 @@ internal sealed class MuseTabletForm : Form
                     }
                     else
                     {
-                        TryOfferInboxAtEndOfConversation();
+                        offeredInbox = TryOfferInboxAtEndOfConversation();
                     }
                 }
                 return;
@@ -2549,6 +2586,7 @@ internal sealed class MuseTabletForm : Form
                 {
                     if (string.Equals(finalStt.Reason, "wake_rejected", StringComparison.OrdinalIgnoreCase))
                     {
+                        wakeRejectedByPc = true;
                         AppendLog("WakeWord rejected on final PC STT result -> silent standby");
                         return;
                     }
@@ -2577,6 +2615,7 @@ internal sealed class MuseTabletForm : Form
                     });
 
                     _lastSentWasFollowUp = isFollowUp;
+                    sentToMuse = true;
                     await link.SendVoiceTranscriptAsync(finalStt.Text, recCts.Token).ConfigureAwait(false);
                     return;
                 }
@@ -2606,10 +2645,12 @@ internal sealed class MuseTabletForm : Form
             byte[] cleanPcm = MuseVoiceNoteClient.NormalizeVoicePcm16(pcmForMuse, captureSampleRate);
             byte[] wav = MuseVoiceNoteClient.BuildWavPcm16Mono(cleanPcm, captureSampleRate);
             _voiceHistory.TrySaveVoiceNote(wav, peakRms, MuseAudioSelection.PcSttEnabled ? "muse-fallback" : "muse-direct");
+            sentToMuse = true;
             await link.SendVoiceNoteAsync(wav, verifyWakeWordInAudio: verifyWakeInMuse, ct: recCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
+            sentToMuse = false;
             if (!wakeRejectedByPc && !deliveredPendingAfterWake)
             {
                 _agentBusy = false;
@@ -2618,6 +2659,7 @@ internal sealed class MuseTabletForm : Form
         }
         catch (Exception ex)
         {
+            sentToMuse = false;
             AppendLog($"RecordAndSendVoiceNote error: {ex.GetType().Name}: {ex.Message}");
             _agentBusy = false;
             Ui(() =>
@@ -2641,6 +2683,13 @@ internal sealed class MuseTabletForm : Form
             _recording = false;
             FlushDeferredRepliesToTtsQueue();
             ResumeWakeWordIfIdle();
+            if (!sentToMuse && !deliveredPendingAfterWake && !offeredInbox)
+            {
+                string endReason = wakeRejectedByPc
+                    ? "wake_rejected"
+                    : (isFollowUp ? "follow_up_silence" : "no_speech");
+                TryResumeSpotifyAfterConversation(endReason);
+            }
         }
     }
 
@@ -2819,6 +2868,7 @@ internal sealed class MuseTabletForm : Form
 
         AppendLog("Spotify story 30-min timer elapsed -> pausing playback and asking if she wants to continue");
         _awaitingStoryContinueAnswer = true;
+        _spotifyDucking.OnStoryTimerAutoPause();
         _webAppOverlay.PauseSpotifyIfOpen();
         _wakeListener?.Pause();
         _agentBusy = true;
@@ -3039,6 +3089,14 @@ internal sealed class MuseTabletForm : Form
                     link.DeviceTools.Spotify.NotifyTabletPlayerReady(deviceId);
                 }
             }
+            else if (string.Equals(actionName, "spotify_state", StringComparison.OrdinalIgnoreCase))
+            {
+                if (root.TryGetProperty("playing", out JsonElement playEl)
+                    && (playEl.ValueKind == JsonValueKind.True || playEl.ValueKind == JsonValueKind.False))
+                {
+                    _spotifyDucking.OnPlayerStateChanged(playEl.GetBoolean());
+                }
+            }
             else if (string.Equals(actionName, "tv_launch", StringComparison.OrdinalIgnoreCase))
             {
                 string? device = ReadStr("device") ?? "Télé du bas";
@@ -3112,15 +3170,45 @@ internal sealed class MuseTabletForm : Form
         });
     }
 
-    private void TryOfferInboxAtEndOfConversation()
+    private void PauseSpotifyForConversation(string reason)
     {
-        if (_inboxOfferedThisSession) return;
+        if (!_webAppOverlay.IsSpotifyOpen) return;
+        bool armedResume = _spotifyDucking.BeginConversationPause(spotifyOpen: true);
+        _webAppOverlay.PauseSpotifyIfOpen();
+        if (armedResume)
+        {
+            AppendLog($"Spotify auto-paused for conversation ({reason}) -> will auto-resume when discussion ends");
+        }
+    }
+
+    private void TryResumeSpotifyAfterConversation(string reason, bool fromTtsLoopExit = false)
+    {
+        if (_faceDown || _recording || _speaking || _agentBusy || _awaitingStoryContinueAnswer) return;
+        if (!fromTtsLoopExit && _ttsReplyInFlight) return;
+        if (_ttsQueue.Reader.Count > 0 || !_spotifyDucking.ShouldResumeOnConversationEnd) return;
+
+        Ui(() =>
+        {
+            if (_faceDown || _recording || _speaking || _agentBusy || _awaitingStoryContinueAnswer) return;
+            if (!fromTtsLoopExit && _ttsReplyInFlight) return;
+            if (_ttsQueue.Reader.Count > 0) return;
+            if (!_spotifyDucking.ConsumeResumeOnConversationEnd(_webAppOverlay.IsSpotifyOpen)) return;
+            if (_webAppOverlay.ResumeSpotifyIfOpen())
+            {
+                AppendLog($"Spotify auto-resumed after conversation ({reason})");
+            }
+        });
+    }
+
+    private bool TryOfferInboxAtEndOfConversation()
+    {
+        if (_inboxOfferedThisSession) return false;
         MuseLiveLink? link = _liveLink;
-        if (link is not { IsConnected: true, IsRegistered: true }) return;
-        if (_webAppOverlay.IsOpen || _renderer.SettingsOpen || _renderer.UnoTable is not null) return;
+        if (link is not { IsConnected: true, IsRegistered: true }) return false;
+        if (_webAppOverlay.IsOpen || _renderer.SettingsOpen || _renderer.UnoTable is not null) return false;
 
         int count = link.DeviceTools.Inbox.CountActive(DateTime.UtcNow);
-        if (count <= 0) return;
+        if (count <= 0) return false;
 
         _inboxOfferedThisSession = true;
         AppendLog($"EndOfConversation: offering {count} inbox message(s) to user");
@@ -3144,6 +3232,7 @@ internal sealed class MuseTabletForm : Form
                 Ui(() => _agentBusy = false);
             }
         });
+        return true;
     }
 
     private void TryPollEventRoutines()

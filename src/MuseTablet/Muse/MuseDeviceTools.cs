@@ -79,6 +79,7 @@ internal sealed class MuseDeviceTools
     public event Action<string?>? SettingsRequested;
     public event Action<string>? SpotifyPlayerRequested;
     public event Action<bool>? SpotifyStoryTimerChanged; // true = démarrer/relancer 30 min, false = annuler
+    public event Action<string>? SpotifyPlaybackControlled; // play, play_story, pause, resume, next, previous, volume
     private bool _spotifyStoryModeActive;
 
     public MuseDeviceTools(
@@ -1147,6 +1148,7 @@ internal sealed class MuseDeviceTools
         {
             _spotifyStoryModeActive = false;
             SpotifyStoryTimerChanged?.Invoke(false);
+            SpotifyPlaybackControlled?.Invoke("play");
         }
         return res;
     }
@@ -1183,6 +1185,7 @@ internal sealed class MuseDeviceTools
         {
             _spotifyStoryModeActive = true;
             SpotifyStoryTimerChanged?.Invoke(true);
+            SpotifyPlaybackControlled?.Invoke("play_story");
         }
         return res;
     }
@@ -1263,6 +1266,7 @@ internal sealed class MuseDeviceTools
         MuseSpotifyActionResult res = await _spotify.ControlPlaybackAsync(action, vol, ct).ConfigureAwait(false);
         if (res.Ok)
         {
+            SpotifyPlaybackControlled?.Invoke(action);
             if (action is "resume" or "play" && _spotifyStoryModeActive)
             {
                 SpotifyStoryTimerChanged?.Invoke(true);

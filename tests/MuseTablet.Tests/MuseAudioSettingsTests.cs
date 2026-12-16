@@ -1581,6 +1581,65 @@ public sealed class MuseAudioSettingsTests
         };
     }
 
+    [Fact]
+    public void SpotifyConversationDucking_AutoPause_AutoResume_AndEdgeCases()
+    {
+        var duck = new MuseSpotifyConversationDucking();
+
+        // 1. Spotify en lecture -> réveil Hey Patate -> SDK confirme pause -> fin de discussion -> reprise auto (1 seule fois)
+        duck.OnPlayerStateChanged(isPlaying: true);
+        Assert.True(duck.BeginConversationPause(spotifyOpen: true));
+        Assert.True(duck.ShouldResumeOnConversationEnd);
+        duck.OnPlayerStateChanged(isPlaying: false); // callback SDK après notre pause()
+        Assert.True(duck.ShouldResumeOnConversationEnd);
+        Assert.True(duck.ConsumeResumeOnConversationEnd(spotifyOpen: true));
+        Assert.False(duck.ShouldResumeOnConversationEnd);
+        Assert.False(duck.ConsumeResumeOnConversationEnd(spotifyOpen: true));
+
+        // 2. Spotify déjà en pause manuellement -> réveil -> fin de discussion -> reste en pause
+        duck.OnPlayerStateChanged(isPlaying: false);
+        Assert.False(duck.BeginConversationPause(spotifyOpen: true));
+        Assert.False(duck.ConsumeResumeOnConversationEnd(spotifyOpen: true));
+
+        // 3. Pendant la discussion, l'utilisateur demande explicitement pause -> NE reprend PAS
+        duck.OnPlayerStateChanged(isPlaying: true);
+        Assert.True(duck.BeginConversationPause(spotifyOpen: true));
+        duck.OnSpotifyToolAction("pause");
+        Assert.False(duck.ShouldResumeOnConversationEnd);
+        Assert.False(duck.ConsumeResumeOnConversationEnd(spotifyOpen: true));
+
+        // 4. Pendant la discussion, l'utilisateur change de musique/histoire -> pas de reprise redondante
+        duck.OnPlayerStateChanged(isPlaying: true);
+        Assert.True(duck.BeginConversationPause(spotifyOpen: true));
+        duck.OnSpotifyToolAction("play_story");
+        Assert.False(duck.ShouldResumeOnConversationEnd);
+        Assert.True(duck.IsPlaying);
+
+        // 5. Pendant la discussion, l'utilisateur ajuste uniquement le volume -> reprend bien à la fin
+        Assert.True(duck.BeginConversationPause(spotifyOpen: true));
+        duck.OnSpotifyToolAction("volume");
+        Assert.True(duck.ShouldResumeOnConversationEnd);
+        Assert.True(duck.ConsumeResumeOnConversationEnd(spotifyOpen: true));
+
+        // 6. Pause automatique du minuteur 30 min histoire -> jamais de reprise auto sans "oui"
+        duck.OnPlayerStateChanged(isPlaying: true);
+        duck.OnStoryTimerAutoPause();
+        Assert.False(duck.ShouldResumeOnConversationEnd);
+        Assert.False(duck.ConsumeResumeOnConversationEnd(spotifyOpen: true));
+
+        // 7. Fermeture du lecteur pendant la discussion -> pas de reprise
+        duck.OnPlayerStateChanged(isPlaying: true);
+        Assert.True(duck.BeginConversationPause(spotifyOpen: true));
+        duck.OnPlayerClosed();
+        Assert.False(duck.ConsumeResumeOnConversationEnd(spotifyOpen: false));
+
+        // 8. HTML lecteur expose pause, resume (avec fallback Web API) et l'événement spotify_state
+        string html = MuseSpotifyClient.BuildPlayerHtml("sec123", "Tablette Patate");
+        Assert.Contains("__patateSpotifyPause", html);
+        Assert.Contains("__patateSpotifyResume", html);
+        Assert.Contains("spotify_state", html);
+    }
+
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "musetablet-audio-" + Guid.NewGuid().ToString("N"));
 
