@@ -1670,6 +1670,7 @@ public sealed class MuseAudioSettingsTests
         Assert.False(MuseTabletForm.LooksLikeWorkingHandoff("Je regarde ça, tu préfères Passe-Partout ou Pat'Patrouille ?"));
         Assert.False(MuseTabletForm.LooksLikeWorkingHandoff("Il fait 12 degrés et grand soleil aujourd'hui."));
         Assert.Equal(TimeSpan.FromMinutes(10), MuseTabletForm.AppInactivityTimeout);
+        Assert.Equal(TimeSpan.FromMinutes(30), MuseTabletForm.ExtendedInactivityTimeout);
 
         // 11. UnoTurnCompleted se déclenche quand Patate joue son tour (pas sur new_game où il demande qui commence)
         int unoTurnDoneCount = 0;

@@ -97,8 +97,11 @@ internal sealed class MuseTabletForm : Form
     private DateTime _suppressFollowUpUntilUtc = DateTime.MinValue;
     private DateTime _handoffHoldUntilUtc = DateTime.MinValue;
     private DateTime _lastSettingsActivityUtc = DateTime.UtcNow;
+    private DateTime _lastPinnedImageActivityUtc = DateTime.UtcNow;
+    private DateTime _lastUnoActivityUtc = DateTime.UtcNow;
     internal static readonly TimeSpan StorySessionDuration = TimeSpan.FromMinutes(30);
     internal static readonly TimeSpan AppInactivityTimeout = TimeSpan.FromMinutes(10);
+    internal static readonly TimeSpan ExtendedInactivityTimeout = TimeSpan.FromMinutes(30);
     private int _updateCheckInProgress;
     private int _updateApplyInProgress;
     private PowerLineStatus? _lastPowerLine;
@@ -300,6 +303,26 @@ internal sealed class MuseTabletForm : Form
                     _renderer.SettingsPanel.RevealMetaApiKey = false;
                     _renderer.SettingsPanel.RevealSpotifyClientId = false;
                     _canvas.Invalidate();
+                }
+
+                // Retour auto sur le visage EVE après 30 min d'inactivité sur une image épinglée (dessin/coloriage) ou une table Uno
+                if (!_webAppOverlay.IsOpen && !_recording && !_speaking && !_agentBusy)
+                {
+                    if (_renderer.HasOverlayImage && _renderer.IsOverlayPinned
+                        && (DateTime.UtcNow - _lastPinnedImageActivityUtc) >= ExtendedInactivityTimeout)
+                    {
+                        AppendLog($"Pinned image auto-closed after {ExtendedInactivityTimeout.TotalMinutes:F0} min of inactivity -> returning to EVE face");
+                        _renderer.ClearOverlayImage();
+                        _canvas.Invalidate();
+                    }
+                    else if (_renderer.UnoTable is not null
+                        && (DateTime.UtcNow - _lastUnoActivityUtc) >= ExtendedInactivityTimeout)
+                    {
+                        AppendLog($"Uno table auto-closed after {ExtendedInactivityTimeout.TotalMinutes:F0} min of inactivity -> returning to EVE face");
+                        _liveLink?.DeviceTools.CloseUnoGame();
+                        _renderer.UnoTable = null;
+                        _canvas.Invalidate();
+                    }
                 }
             }
 
@@ -518,6 +541,7 @@ internal sealed class MuseTabletForm : Form
         {
             _renderer.WakeUp(_clock.Elapsed);
             _renderer.UnoTable = table;
+            if (table is not null) _lastUnoActivityUtc = DateTime.UtcNow;
         });
         link.DeviceTools.UnoTurnCompleted += () =>
         {
@@ -566,7 +590,11 @@ internal sealed class MuseTabletForm : Form
                 || (_renderer.HasOverlayImage && _renderer.IsOverlayPinned && req.ImageBytes.Length == _lastOverlayImageBytesLen);
             double duration = keepOpen ? 0.0 : req.DurationSeconds;
             bool ok = _renderer.SetOverlayImage(req.ImageBytes, req.Caption, _clock.Elapsed, duration, keepOpen);
-            if (ok) _lastOverlayImageBytesLen = req.ImageBytes.Length;
+            if (ok)
+            {
+                _lastOverlayImageBytesLen = req.ImageBytes.Length;
+                _lastPinnedImageActivityUtc = DateTime.UtcNow;
+            }
             AppendLog($"ImageOverlay shown={ok} bytes={req.ImageBytes.Length} duration={duration:F0}s keepOpen={keepOpen}");
         });
 
@@ -1083,6 +1111,8 @@ internal sealed class MuseTabletForm : Form
             _downAt = DateTime.UtcNow;
             return;
         }
+        if (_renderer.HasOverlayImage) _lastPinnedImageActivityUtc = DateTime.UtcNow;
+        if (_renderer.UnoTable is not null) _lastUnoActivityUtc = DateTime.UtcNow;
         _pointerDown = true;
         _downPoint = e.Location;
         _lastDragPoint = e.Location;
