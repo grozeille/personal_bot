@@ -1050,9 +1050,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             try
             {
                 using var invokeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                invokeCts.CancelAfter(command == "ui.show_video"
+                invokeCts.CancelAfter(command is "ui.show_video" or "spotify.play" or "spotify.play_story"
                     ? TimeSpan.FromSeconds(45)
-                    : (command is "camera.capture" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" or "tv.now_playing" or "tv.launch_show" or "spotify.play" or "spotify.play_story" or "spotify.search" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
+                    : (command is "camera.capture" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" or "tv.now_playing" or "tv.launch_show" or "spotify.search" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
                 result = await ExecuteCommandAsync(command, root, invokeCts.Token).ConfigureAwait(false);
                 if (command.StartsWith("cast.", StringComparison.Ordinal) || command.StartsWith("printer.", StringComparison.Ordinal) || command.StartsWith("tv.", StringComparison.Ordinal) || command.StartsWith("inbox.", StringComparison.Ordinal) || command.StartsWith("routine.", StringComparison.Ordinal) || command.StartsWith("spotify.", StringComparison.Ordinal))
                 {

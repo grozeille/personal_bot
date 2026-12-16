@@ -1202,7 +1202,7 @@ internal sealed class MuseDeviceTools
         {
             _spotify.EnsureLoopbackServerStarted();
             SpotifyPlayerRequested?.Invoke(_spotify.PlayerPageUrl);
-            string? readyId = await _spotify.WaitForTabletDeviceReadyAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+            string? readyId = await _spotify.WaitForTabletDeviceReadyAsync(TimeSpan.FromSeconds(28), ct).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(readyId))
             {
                 return new Dictionary<string, object?>
@@ -1212,6 +1212,16 @@ internal sealed class MuseDeviceTools
                 };
             }
             res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct).ConfigureAwait(false);
+            // Spotify Connect met parfois ~500 ms à enregistrer le nouveau deviceId côté cloud après l'événement SDK `ready`
+            if (res.NeedsTabletPlayer || !res.Ok)
+            {
+                try { await Task.Delay(900, ct).ConfigureAwait(false); } catch { }
+                if (!string.IsNullOrWhiteSpace(readyId) && string.IsNullOrWhiteSpace(_spotify.TabletDeviceId))
+                {
+                    _spotify.NotifyTabletPlayerReady(readyId);
+                }
+                res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct).ConfigureAwait(false);
+            }
         }
 
         if (!res.Ok)
