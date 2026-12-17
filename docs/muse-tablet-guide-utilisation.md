@@ -58,7 +58,7 @@
   - Permet d'ouvrir un site Web adapté (ex. mini-jeu en ligne) avec bouton **Retour** dans la barre supérieure.
   - **Filtrage enfant (Option 1)** : bloque les contenus adultes/inappropriés et **bloque volontairement tout streaming vidéo** (YouTube, Netflix, Twitch, etc.) sans imposer de blocage 403 hors-ligne qui casserait les webapps.
 - **Images & vidéos (`ui.show_image`, `ui.show_video`, `ui.close`)** :
-  - Affichage plein cadre sur fond noir. Option `keep_open=true` pour garder une image affichée (modèle de dessin/coloriage) sans minuterie courte.
+  - Affichage plein cadre sur fond noir. Option `keep_open=true` pour garder une image affichée (modèle de dessin/coloriage) sans minuterie courte ; un clic sur l'image (temporaire ou épinglée) la referme immédiatement pour revenir au visage EVE.
 - **Invariants UX à préserver** :
   - **Retour automatique au visage EVE** en cas d'inactivité : **10 min** pour Spotify en pause, WebApps, URLs Web et Paramètres ; **30 min** pour les images épinglées (`keep_open=true`) et le jeu de Uno ; **jamais** pendant une lecture Spotify en cours.
   - Ne jamais laisser l'écoute de suivi ouverte juste après le lancement d'une WebApp ou d'une URL.

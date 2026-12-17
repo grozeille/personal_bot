@@ -1303,14 +1303,11 @@ internal sealed class MuseTabletForm : Form
             return;
         }
 
-        // Sur aperçu temporaire, un clic sur l'image la referme ; en mode modèle épinglé (`keep_open`),
-        // on évite toute fermeture accidentelle pendant que l'enfant dessine (bouton « Fermer » dédié).
+        // Un clic sur l'image (temporaire ou épinglée `keep_open`) la referme pour revenir au visage EVE
+        // (les boutons dédiés « Coloriage », « Imprimer » et « Fermer » sont déjà traités au-dessus).
         if (_renderer.HasOverlayImage)
         {
-            if (!_renderer.IsOverlayPinned)
-            {
-                _renderer.ClearOverlayImage();
-            }
+            _renderer.ClearOverlayImage();
             return;
         }
 
