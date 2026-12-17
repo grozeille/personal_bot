@@ -18,6 +18,7 @@
   - **Secouer** la tablette → `Dizzy` + `oops`.
   - **Retourner face contre table** → `Sleep` + mode silencieux.
   - **Pièce sombre** (`< 5 lux` pendant 12 s) → `Sleep` doux (réveillable au tap ou à la voix) ; retour lumière (`≥ 15 lux`) → `Happy`.
+  - **Inactivité prolongée** : tête fatiguée (`Tired`) après **45 min** sans interaction, puis endormissement (`Sleep`) après **1 h**.
   - **Caméra** : bouton photo en barre haute ou demande vocale (`camera.capture`).
 - **Invariants UX à préserver** :
   - Session enfant isolée (`sideChatSessionId` + `guide.md` ≤ 4096 o) : Patate ne doit **jamais** accéder aux emails, agenda ou Drive du parent.

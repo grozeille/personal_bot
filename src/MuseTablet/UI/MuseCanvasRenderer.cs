@@ -28,12 +28,16 @@ internal sealed class MuseCanvasRenderer : IDisposable
     private bool _ambientDark;
     private TimeSpan _ambientWakeUntil = TimeSpan.Zero;
 
+    // Inactivité visage EVE : tête fatiguée après 45 min, endormissement après 1 h
+    internal static readonly TimeSpan IdleTiredAfter = TimeSpan.FromMinutes(45);
+    internal static readonly TimeSpan IdleSleepAfter = TimeSpan.FromMinutes(60);
+
     // Contrôleurs du visage EVE (logique pure 100 % issue de TabletApp)
     private readonly BlinkController _blink = new();
     private readonly GazeController _gaze = new();
     private readonly ExpressionController _expression = new();
     private readonly SleepController _sleep = new();
-    private readonly IdleController _idle = new(IdleOptions.Default.TiredAfter, IdleOptions.Default.SleepAfter);
+    private readonly IdleController _idle = new(IdleTiredAfter, IdleSleepAfter);
     private double _calmX;
     private double _calmY;
     private bool _wasConcentrated;
