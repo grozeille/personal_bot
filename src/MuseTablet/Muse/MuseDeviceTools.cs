@@ -1110,7 +1110,8 @@ internal sealed class MuseDeviceTools
         string? query = ReadString(paramsEl, "query");
         string type = ReadString(paramsEl, "type") ?? "track";
         string? device = ReadString(paramsEl, "device");
-        bool shuffle = ReadBool(paramsEl, "shuffle") ?? false;
+        bool? explicitShuffle = ReadBool(paramsEl, "shuffle");
+        bool shuffle = explicitShuffle ?? false;
         string? displayTitle = ReadString(paramsEl, "title");
 
         if (string.IsNullOrWhiteSpace(rawUri) && !string.IsNullOrWhiteSpace(query))
@@ -1140,8 +1141,15 @@ internal sealed class MuseDeviceTools
                 };
             }
             rawUri = defaults[_rng.Next(defaults.Count)];
-            shuffle = true;
+            shuffle = explicitShuffle ?? true;
             displayTitle ??= "Playlist de Mayssam";
+        }
+
+        // Playlists musique : aléatoire activé par défaut (sauf si shuffle=false explicite).
+        if (explicitShuffle is null
+            && MuseSpotifyClient.NormalizeSpotifyUri(rawUri)?.StartsWith("spotify:playlist:", StringComparison.Ordinal) == true)
+        {
+            shuffle = true;
         }
 
         Dictionary<string, object?> res = await ExecuteSpotifyPlayWithTabletWakeAsync(rawUri, device, shuffle, displayTitle, ct).ConfigureAwait(false);
@@ -1181,7 +1189,7 @@ internal sealed class MuseDeviceTools
         }
 
         string label = string.IsNullOrWhiteSpace(story.Subtitle) ? story.Name : $"{story.Name} ({story.Subtitle})";
-        Dictionary<string, object?> res = await ExecuteSpotifyPlayWithTabletWakeAsync(story.Uri, device, shuffle: false, label, ct).ConfigureAwait(false);
+        Dictionary<string, object?> res = await ExecuteSpotifyPlayWithTabletWakeAsync(story.Uri, device, shuffle: false, label, ct, showUriHint: story.ShowUri).ConfigureAwait(false);
         if (res.TryGetValue("ok", out object? okObj) && okObj is true)
         {
             _spotifyStoryModeActive = true;
@@ -1196,9 +1204,10 @@ internal sealed class MuseDeviceTools
         string? device,
         bool shuffle,
         string? displayTitle,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? showUriHint = null)
     {
-        MuseSpotifyActionResult res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct).ConfigureAwait(false);
+        MuseSpotifyActionResult res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct, showUriHint).ConfigureAwait(false);
         if (res.Ok && res.NeedsTabletPlayer)
         {
             _spotify.EnsureLoopbackServerStarted();
@@ -1212,7 +1221,7 @@ internal sealed class MuseDeviceTools
                     ["error"] = "Le lecteur Spotify sur la tablette n'a pas pu s'initialiser à temps (vérifie la connexion Spotify Premium).",
                 };
             }
-            res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct).ConfigureAwait(false);
+            res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct, showUriHint).ConfigureAwait(false);
             // Spotify Connect met parfois ~500 ms à enregistrer le nouveau deviceId côté cloud après l'événement SDK `ready`
             if (res.NeedsTabletPlayer || !res.Ok)
             {
@@ -1221,7 +1230,7 @@ internal sealed class MuseDeviceTools
                 {
                     _spotify.NotifyTabletPlayerReady(readyId);
                 }
-                res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct).ConfigureAwait(false);
+                res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct, showUriHint).ConfigureAwait(false);
             }
         }
 

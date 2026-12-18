@@ -41,6 +41,7 @@
   - **Volume** : boutons `🔉` / `%` / `🔊` (pas de 8 %), niveau persisté dans `spotify.json` (synchronisé avec la voix) pour rester équilibré face à la voix de Patate.
 - **Invariants UX à préserver** :
   - **Lecture seule stricte** : OAuth PKCE sans `CLIENT_SECRET` et sans aucun scope `playlist-modify-*` ; les playlists du compte Spotify parent ne peuvent jamais être altérées (les favoris sont stockés localement dans `spotify.json`, max 16).
+  - **Enchaînement musique vs histoires** : les **playlists musique** (voix ou tactile) activent automatiquement le **mode aléatoire (`shuffle=true`)** ; les **histoires/podcasts** forcent **`shuffle=false`** et construisent la file séquentielle des épisodes/chapitres suivants du même podcast dans l'ordre chronologique (Chapitre 1 → 2 → 3…) jusqu'au minuteur 30 min.
   - **OAuth embarqué** : la connexion Spotify s'ouvre dans `MuseWebAppOverlay` (jamais dans un navigateur externe qui serait caché par le kiosk `TopMost`).
   - **Timer d'histoire 30 min** : toute histoire lancée (voix ou onglet `Histoires`) s'arrête après 30 min et demande *« Veux-tu continuer ? »* ; sans réponse, la lecture reste en pause.
   - **Ducking conversationnel** : dire *« Hey Patate »* ou toucher **Parler** met Spotify en pause automatiquement ; à la fin de l'échange, la lecture reprend automatiquement (sauf si l'utilisateur a demandé `pause`, changé de piste ou atteint le timer 30 min).

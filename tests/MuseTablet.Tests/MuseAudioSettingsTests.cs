@@ -1686,6 +1686,49 @@ public sealed class MuseAudioSettingsTests
         Assert.Equal(1, unoTurnDoneCount);
     }
 
+    [Fact]
+    public void SpotifyPlayback_SequentialStoryChapters_And_PlaylistShuffle()
+    {
+        // 1. Extraction des numéros de chapitre / partie / épisode
+        Assert.Equal(1, MuseSpotifyClient.ExtractChapterOrderNumber("Le Petit Prince — Chapitre 1"));
+        Assert.Equal(2, MuseSpotifyClient.ExtractChapterOrderNumber("Passe-Partout (Partie 2)"));
+        Assert.Equal(3, MuseSpotifyClient.ExtractChapterOrderNumber("Épisode 3 : Le dragon"));
+        Assert.Equal(4, MuseSpotifyClient.ExtractChapterOrderNumber("Conte magique (4/6)"));
+        Assert.Null(MuseSpotifyClient.ExtractChapterOrderNumber("Histoire du soir sans numéro"));
+
+        // 2. File chronologique d'un podcast découpé en chapitres (l'API Spotify renvoie du plus récent au plus ancien)
+        var showEpisodesNewestFirst = new List<MuseSpotifyItem>
+        {
+            new("spotify:episode:ep3", "Le dragon - Chapitre 3", "Contes", "episode", ShowUri: "spotify:show:s1", ReleaseDate: "2026-01-03"),
+            new("spotify:episode:ep2", "Le dragon - Chapitre 2", "Contes", "episode", ShowUri: "spotify:show:s1", ReleaseDate: "2026-01-02"),
+            new("spotify:episode:ep1", "Le dragon - Chapitre 1", "Contes", "episode", ShowUri: "spotify:show:s1", ReleaseDate: "2026-01-01"),
+        };
+        List<string> fromCh1 = MuseSpotifyClient.BuildChronologicalStoryQueue("spotify:episode:ep1", showEpisodesNewestFirst);
+        Assert.Equal(new[] { "spotify:episode:ep1", "spotify:episode:ep2", "spotify:episode:ep3" }, fromCh1);
+
+        List<string> fromCh2 = MuseSpotifyClient.BuildChronologicalStoryQueue("spotify:episode:ep2", showEpisodesNewestFirst);
+        Assert.Equal(new[] { "spotify:episode:ep2", "spotify:episode:ep3", "spotify:episode:ep1" }, fromCh2);
+
+        // 3. Chapitres publiés le même jour : départage par numéro de chapitre croissant
+        var sameDayChapters = new List<MuseSpotifyItem>
+        {
+            new("spotify:episode:b", "Aventure - Chapitre 2", "Contes", "episode", ReleaseDate: "2026-05-10"),
+            new("spotify:episode:c", "Aventure - Chapitre 3", "Contes", "episode", ReleaseDate: "2026-05-10"),
+            new("spotify:episode:a", "Aventure - Chapitre 1", "Contes", "episode", ReleaseDate: "2026-05-10"),
+        };
+        List<string> orderedSameDay = MuseSpotifyClient.BuildChronologicalStoryQueue("spotify:episode:a", sameDayChapters);
+        Assert.Equal(new[] { "spotify:episode:a", "spotify:episode:b", "spotify:episode:c" }, orderedSameDay);
+
+        // 4. Épisode absent de la page -> liste vide pour déclencher le fallback `context_uri + offset`
+        Assert.Empty(MuseSpotifyClient.BuildChronologicalStoryQueue("spotify:episode:older99", showEpisodesNewestFirst));
+
+        // 5. Lecteur HTML tactile : `/story-queue` pour enchaîner les chapitres + shuffle OFF histoires / ON playlists
+        string html = MuseSpotifyClient.BuildPlayerHtml("sec123", "Patate (Tablette)", 25);
+        Assert.Contains("/story-queue?s=", html, StringComparison.Ordinal);
+        Assert.Contains("setSpotifyShuffle(tok, false)", html, StringComparison.Ordinal);
+        Assert.Contains("setSpotifyShuffle(tok, true)", html, StringComparison.Ordinal);
+    }
+
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "musetablet-audio-" + Guid.NewGuid().ToString("N"));
 
