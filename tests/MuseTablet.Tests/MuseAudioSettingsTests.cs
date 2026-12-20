@@ -1802,6 +1802,57 @@ public sealed class MuseAudioSettingsTests
         }
     }
 
+    [Fact]
+    public async Task ProgressiveDisclosure_DynamicVoiceContextNote_RoutesOnlyRelevantDomains_And_KeepsGuideCompact()
+    {
+        // 1. Le guide par défaut garde une large marge sous 4096 o (index compact renvoyant aux schémas commands_v2)
+        int guideBytes = System.Text.Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown);
+        Assert.True(guideBytes <= 3000, $"DefaultGuideMarkdown should stay compact (<= 3000 B), got {guideBytes} B");
+        Assert.Contains("commands_v2", MuseCredentialStore.DefaultGuideMarkdown, StringComparison.Ordinal);
+
+        // 2. Zéro faux positif sur des mots français courants (« petit poisson content sérieux animal »)
+        Assert.Empty(MuseLiveLink.MatchDomainHints("Coucou Patate ! Je suis contente, j'ai un petit poisson sérieux comme animal !"));
+
+        // 3. Routage ciblé par domaine (diacritiques tolérés)
+        Assert.Contains(MuseLiveLink.MatchDomainHints("Mets-moi une histoire de Passe-Partout"), h => h.Contains("spotify.play_story"));
+        Assert.DoesNotContain(MuseLiveLink.MatchDomainHints("Mets-moi une histoire de Passe-Partout"), h => h.Contains("camera.capture"));
+        Assert.Contains(MuseLiveLink.MatchDomainHints("Prends une photo de mon dessin"), h => h.Contains("camera.capture"));
+        Assert.Contains(MuseLiveLink.MatchDomainHints("Imprime en coloriage"), h => h.Contains("printer.print_image"));
+        Assert.Contains(MuseLiveLink.MatchDomainHints("Mets Demon Slayer sur la télé du bas"), h => h.Contains("tv.now_playing"));
+        Assert.Contains(MuseLiveLink.MatchDomainHints("Tourne la tête à gauche et fais un prout"), h => h.Contains("head.move") && h.Contains("sound.play"));
+
+        string dir = NewTempDir();
+        try
+        {
+            var store = new MuseCredentialStore(dir);
+            var tools = new MuseDeviceTools(appsDirectory: Path.Combine(dir, "apps"));
+            await using var link = new MuseLiveLink(store, new MuseApiClient(), new MuseAvatarSync(store), deviceTools: tools, sideChatSessionId: null);
+
+            // 4. Tour conversationnel banal : contexte ultra-léger (aucun pavé de 25 outils)
+            string casualNote = link.BuildVoiceContextNote(userTranscript: "Coucou Patate, comment ça va ?");
+            Assert.True(casualNote.Length < 550, $"Casual voice note too long ({casualNote.Length} chars): {casualNote}");
+            Assert.DoesNotContain("spotify.play_story", casualNote);
+            Assert.DoesNotContain("camera.capture", casualNote);
+            Assert.Contains("service de garde", casualNote);
+            Assert.Contains("[SILENCE]", casualNote);
+
+            // 5. Tour ciblé Spotify : injecte uniquement Spotify
+            string storyNote = link.BuildVoiceContextNote(userTranscript: "Raconte une histoire");
+            Assert.Contains("spotify.play_story", storyNote);
+            Assert.DoesNotContain("camera.capture", storyNote);
+            Assert.DoesNotContain("tv.now_playing", storyNote);
+
+            // 6. État dynamique : boîte à messages non vide -> rappel inbox.consume
+            tools.Inbox.Add("Nouvel épisode", "Sœurs de sort saison 2 est sorti !", expiresAfterHours: 24);
+            string withInbox = link.BuildVoiceContextNote(userTranscript: "Coucou Patate");
+            Assert.Contains("inbox.consume", withInbox);
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+    }
+
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "musetablet-audio-" + Guid.NewGuid().ToString("N"));
 

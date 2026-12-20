@@ -697,6 +697,7 @@ internal sealed class MuseDeviceTools
             ["bytes"] = bytes.Length,
             ["duration_seconds"] = duration,
             ["keep_open"] = keepOpen,
+            ["hint"] = "Actions possibles sur cette image affichée : printer.print_image(color=true|false) (version coloriage = génère N&B contours noirs nets sur fond blanc pur, affiche keep_open=true puis imprime color=false) ou cast.show_image(device='Télé du haut'|'Télé du bas').",
         });
     }
 

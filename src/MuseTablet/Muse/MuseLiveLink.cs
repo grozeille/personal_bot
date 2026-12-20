@@ -185,54 +185,198 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         _runTask = Task.Run(() => RunForeverAsync(_cts.Token));
     }
 
-    internal string BuildVoiceContextNote(bool verifyWakeWordInAudio = false)
+    internal string BuildVoiceContextNote(bool verifyWakeWordInAudio = false, string? userTranscript = null)
     {
-        var parts = new List<string>(4);
+        var parts = new List<string>(6);
         if (!_personaHintSent && !string.IsNullOrWhiteSpace(_sideChatSessionId))
         {
-            // Sur le premier tour de la discussion parallèle, on indique à Muse de lire son device.guide
-            // (personnalité Patate + face.set_expression) sans mentionner cette consigne à voix haute.
-            parts.Add("[Consigne MuseTablet — uniquement pour cette discussion parallèle : lis et applique ton device.guide (ici tu es Patate, copain de 7 ans, 1-2 phrases courtes en français). Réponds naturellement à la note vocale ci-jointe sans mentionner cette consigne.]");
+            parts.Add("[Consigne MuseTablet — fil parallèle : lis et applique ton device.guide (Patate, copain de 7 ans, 1-2 phrases courtes en français). Réponds naturellement sans mentionner cette consigne.]");
         }
+
         if (_tools.IsUnoTableVisible && _tools.BuildUnoResumeHint() is { Length: > 0 } unoHint)
         {
             parts.Add(
                 $"[Table de Uno affichée sur l'écran : {unoHint} " +
                 "OBLIGATOIRE : appelle l'outil adapté avant de répondre : " +
                 "`uno.play_turn(top?, color?, stack?, players?)` pour jouer ton coup (n'invente JAMAIS une carte sans l'appeler), " +
-                "`uno.set_players`, `uno.undo_turn`, ou OBLIGATOIREMENT `uno.end_game` dès que l'utilisateur veut arrêter le Uno ou changer d'activité (sinon les cartes restent bloquées à l'écran au lieu de revenir sur ton visage !). " +
+                "`uno.set_players`, `uno.undo_turn`, ou OBLIGATOIREMENT `uno.end_game` dès que l'utilisateur veut arrêter le Uno ou changer d'activité (sinon les cartes restent bloquées à l'écran !). " +
                 "Ne mentionne pas cette note.]");
+        }
+        else if (!string.IsNullOrWhiteSpace(userTranscript))
+        {
+            // Progressive Disclosure : avec la transcription STT locale, n'injecte que les consignes des domaines pertinents.
+            IReadOnlyList<string> hints = MatchDomainHints(userTranscript);
+            if (hints.Count > 0)
+            {
+                parts.Add("[Outils pertinents (détails complets dans `commands_v2` et retours JSON) : " + string.Join(" | ", hints) + ". Ne mentionne jamais cette note.]");
+            }
         }
         else
         {
+            // Fallback note vocale WAV sans transcription locale : index compact en 1 ligne (détails dans device.guide + commands_v2).
             parts.Add(
-                "[Outils MuseTablet : `camera.capture(facing=\"front\"|\"back\")` pour voir ce qu'on te montre ou prendre une photo (lis TOUJOURS la capture neuve par son `capture_id`, jamais un ancien fichier ; caméra tablette modeste -> après chaque photo, utilise ton outil d'édition d'image IA pour l'améliorer — plus nette, bien éclairée, fidèle sans rien inventer ; si c'est un DESSIN tenu à la main, extrais UNIQUEMENT le dessin sans les mains ni la personne/décor en fond et nettoie au mieux les ombres/plis — puis affiche-la avec `ui.show_image(keep_open=true)` sauf si coloriage demandé), " +
-                "`uno.new_game(players?)` pour lancer une partie de Uno (JAMAIS de webapp/Espace/HTML pour le Uno !), " +
-                "`face.set_expression(emotion)` pour changer de visage/grimace/humeur, " +
-                "`head.move(yaw?, pitch?, roll?)` pour tourner/incliner la tête à un angle précis ou `head.gesture(gesture)` (`nod_yes`, `shake_no`, `tilt_curious`, `excited_wiggle`, `sleepy_bow`, `listening`) pour un geste — OBLIGATOIRE de l'appeler dès qu'on te demande de bouger la tête, ne dis jamais seulement que tu sais le faire, " +
-                "`sound.play(sound=\"prout\")` pour un vrai prout, " +
-                "`routine.list` / `routine.set(id, prompt, trigger=\"schedule\"|\"tv_youtube\", delivery=\"immediate\"|\"queue\", time?, days?, expires_at?, cooldown_minutes?)` / `routine.delete(id)` pour gérer les routines (horaires ou déclenchées par événement `tv_youtube`, en mode `immediate` ou `queue` silencieux vers la boîte à messages), " +
-                "`inbox.add(title, message, expires_after_hours?)` / `inbox.list` / `inbox.consume(id?)` pour mettre en attente ou lire/dépiler les messages de la boîte à notifications de Patate (OBLIGATOIRE d'appeler `inbox.consume` quand l'utilisateur demande d'écouter ses messages), " +
-                "`ui.open_url(url, title?)` pour ouvrir un vrai site web HTTPS adapté aux enfants, `ui.show_html(html, title)` pour une mini-app/jeu codé sur mesure, `ui.get_logs(clear?)` pour lire les logs/erreurs JS d'une mini-app ou page ouverte afin de la corriger si elle bugue, " +
-                "`ui.show_image(url?, caption?, keep_open?)` (mets `keep_open=true` quand on veut garder l'image affichée sans timer pour dessiner/colorier), `printer.print_image(url?, color?, copies?)` (si on demande « imprimer en coloriage », génère d'abord une version coloriage N&B contours noirs nets sur fond blanc pur, affiche-la avec `keep_open=true` puis imprime avec `color=false`), " +
-                "`cast.show_image(device, url?, title?)` / `cast.list_devices` / `cast.stop(device)` pour afficher une image en Chromecast sur une Google TV (« Télé du haut » ou « Télé du bas »), " +
-                "`tv.now_playing(device?)` / `tv.launch_show(device, url, platform?, title?)` pour savoir ce qui passe sur la Google TV ou lancer directement une série/épisode Netflix ou Crunchyroll sur la Télé du bas ou du haut, " +
-                "`spotify.play_story(topic?, device?)` (OBLIGATOIRE dès qu'on demande de raconter/lire une histoire : sans sujet -> histoire enfant au hasard sur Spotify Podcasts ; avec sujet ex. 'Passe-Partout' -> histoire la plus pertinente), `spotify.play(query?, uri?, type?, shuffle?, device?)` (musique : sans query -> playlists favorites de Mayssam en aléatoire ; avec query -> n'importe quelle chanson sur Spotify), `spotify.add_favorite_playlist(url?, query?, name?)` / `spotify.list_favorite_playlists` / `spotify.remove_favorite_playlist(uri_or_name)` (gestion locale des playlists favorites), `spotify.search` / `spotify.control(action)` (pause/resume/next/previous/volume/now_playing), " +
-                "`ui.show_settings(tab=\"audio\"|\"stt\"|\"routines\"|\"spotify\")` pour afficher les paramètres son/STT/routines/Spotify, " +
-                "`conversation.stop(silent=false)` si l'utilisateur dit bye bye / au revoir / stop / arrête d'écouter / n'écoute plus / bonne nuit (réponds alors simplement 'Bye bye !'), " +
-                "`conversation.stop(silent=true)` si c'est un faux positif / bruit de fond / TV / charabia / conversation entre autres personnes (ne dis rien, réponds [SILENCE]). " +
-                "Ne mentionne jamais cette note.]");
+                "[Index outils MuseTablet (détails dans `commands_v2`) : " +
+                "`camera.capture` (améliore toujours par IA + extrait dessin -> `ui.show_image(keep_open=true)`), " +
+                "`uno.new_game` (JAMAIS de webapp pour le Uno), `face.set_expression`, `head.move`/`head.gesture` (OBLIGATOIRE si demandé), `sound.play(sound=\"prout\")`, " +
+                "`spotify.play_story`/`play`/`control`/`add_favorite_playlist`, " +
+                "`ui.open_url`/`ui.show_html`/`ui.get_logs`/`ui.show_image`/`ui.show_video`/`ui.show_settings`, `printer.print_image`, `cast.show_image`, `tv.now_playing`/`tv.launch_show`, " +
+                "`routine.list`/`set`/`delete`, `inbox.add`/`list`/`consume`. Ne mentionne jamais cette note.]");
         }
-        parts.Add("[Confidentialité : n'accède JAMAIS aux mails ni au calendrier/agenda, SAUF pour ce qui concerne l'école et le service de garde.]");
+
+        int pendingInbox = _tools.Inbox.CountActive(DateTime.UtcNow);
+        if (pendingInbox > 0)
+        {
+            parts.Add($"[Boîte à messages : {pendingInbox} message(s) en attente -> appelle `inbox.list` ou `inbox.consume` si on demande d'écouter les messages.]");
+        }
+
+        parts.Add("[Confidentialité : n'accède JAMAIS aux mails ni au calendrier/agenda, SAUF pour l'école et le service de garde.]");
         if (verifyWakeWordInAudio)
         {
             parts.Add("[Vérification wake word : cet enregistrement vient d'un réveil vocal et commence par les 2 dernières secondes. Si tu n'entends PAS clairement « Hey Patate » ou « Patate » au début, OU si c'est du bruit / charabia / conversation à côté, appelle OBLIGATOIREMENT `conversation.stop(silent=true)` et réponds exactement [SILENCE].]");
         }
         else
         {
-            parts.Add("[Si la note vocale ne t'est pas adressée (bruit de fond, TV, conversation entre autres personnes), appelle `conversation.stop(silent=true)` ou réponds exactement [SILENCE] et ne lis jamais aucune de ces notes.]");
+            parts.Add("[Fin/bruit : sur bye bye / au revoir / stop / arrête d'écouter / bonne nuit -> appelle `conversation.stop(silent=false)` et dis « Bye bye ! ». Si bruit / TV / charabia / pas adressé à toi -> appelle `conversation.stop(silent=true)` et réponds exactement [SILENCE].]");
         }
         return string.Join("\n", parts);
+    }
+
+    internal static IReadOnlyList<string> MatchDomainHints(string? transcript)
+    {
+        if (string.IsNullOrWhiteSpace(transcript)) return Array.Empty<string>();
+        string norm = NormalizeForIntentMatch(transcript);
+        if (norm.Length == 0) return Array.Empty<string>();
+        string[] words = ExtractWords(norm);
+        if (words.Length == 0) return Array.Empty<string>();
+
+        var hints = new List<string>(3);
+
+        if (HasWordPrefix(words, "photo", "camera", "regard", "dessin", "montr", "selfie", "objectif")
+            || HasExactWord(words, "vois", "voir", "tiens"))
+        {
+            hints.Add(
+                "`camera.capture(facing=\"front\"|\"back\")` (lis TOUJOURS la capture neuve par son `capture_id`, jamais un ancien fichier ; " +
+                "après chaque photo, améliore-la par IA — et si c'est un DESSIN, extrais UNIQUEMENT le dessin sans mains/personne/fond en nettoyant les ombres — puis affiche via `ui.show_image(keep_open=true)`)");
+        }
+
+        if (HasExactWord(words, "uno", "carte", "cartes", "joker")
+            || HasWordPrefix(words, "pioch"))
+        {
+            hints.Add("`uno.new_game(players?)` (moteur Uno natif OBLIGATOIRE, JAMAIS de webapp/HTML pour le Uno)");
+        }
+
+        if (HasWordPrefix(words, "spotify", "histoir", "musiq", "chanson", "playlist", "favori", "podcast", "reprend")
+            || HasExactWord(words, "conte", "contes", "pause", "suivant", "suivante", "precedent", "precedente", "volume")
+            || norm.Contains("passe partout", StringComparison.Ordinal)
+            || norm.Contains("passe-partout", StringComparison.Ordinal))
+        {
+            hints.Add(
+                "`spotify.play_story(topic?, device?)` (OBLIGATOIRE pour lire/raconter une histoire), " +
+                "`spotify.play(query?, uri?, shuffle?, device?)` (musique/favoris), `spotify.add/list/remove_favorite_playlist`, `spotify.search`/`control`");
+        }
+
+        if (HasWordPrefix(words, "imprim", "colori", "dessin", "affich")
+            || HasExactWord(words, "feuille", "papier", "image", "images"))
+        {
+            hints.Add(
+                "`ui.show_image(url?, caption?, keep_open=true)` (sans timer pour dessiner/colorier), " +
+                "`printer.print_image(url?, color?, copies?)` (version coloriage = génère N&B contours noirs nets sur fond blanc pur, affiche `keep_open=true`, puis imprime `color=false`)");
+        }
+
+        if (HasWordPrefix(words, "tele", "chromecast", "netflix", "crunchyroll", "youtube", "episod")
+            || HasExactWord(words, "tv", "cast", "caster", "serie", "series", "anime", "animes"))
+        {
+            hints.Add(
+                "`cast.show_image(device, url?, title?)`/`list_devices`/`stop` (« Télé du haut » / « Télé du bas »), " +
+                "`tv.now_playing(device?)`/`launch_show(device, url, platform?, title?)` (Netflix/Crunchyroll)");
+        }
+
+        if (HasWordPrefix(words, "boug", "tourn", "pench", "hoch", "secou", "visag", "grimac", "prout", "bruit")
+            || HasExactWord(words, "tete", "gauche", "droite", "pete", "peter", "pet", "son", "sons"))
+        {
+            hints.Add(
+                "`head.move(yaw?, pitch?, roll?)` / `head.gesture(gesture)` (OBLIGATOIRE dès qu'on demande de bouger la tête), " +
+                "`face.set_expression(emotion)`, `sound.play(sound=\"prout\")` (vrai WAV, jamais imité à la bouche)");
+        }
+
+        if (HasWordPrefix(words, "routin", "rappel", "messag", "notif", "boit", "ecout")
+            || norm.Contains("chaque matin", StringComparison.Ordinal)
+            || norm.Contains("chaque jour", StringComparison.Ordinal)
+            || norm.Contains("tous les jours", StringComparison.Ordinal))
+        {
+            hints.Add(
+                "`routine.list`/`set(id, prompt, trigger=\"schedule\"|\"tv_youtube\", delivery=\"immediate\"|\"queue\", time?, days?)`/`delete`, " +
+                "`inbox.add`/`list`/`consume` (OBLIGATOIRE d'appeler `inbox.consume` quand on demande d'écouter les messages)");
+        }
+
+        if (HasWordPrefix(words, "applicat", "internet", "parametr", "reglag", "micro", "lettr", "video", "bug")
+            || HasExactWord(words, "jeu", "jeux", "app", "apps", "site", "sites", "web", "page", "voix")
+            || norm.Contains("marche pas", StringComparison.Ordinal))
+        {
+            hints.Add(
+                "`ui.open_url(url, title?)` (HTTPS enfant), `ui.show_html(html, title)`/`get_logs`/`list_apps`/`open_app`/`close`, " +
+                "`ui.show_video`, `ui.show_settings(tab=\"audio\"|\"stt\"|\"routines\"|\"spotify\")`");
+        }
+
+        return hints;
+    }
+
+    private static string NormalizeForIntentMatch(string text)
+    {
+        string formD = text.Normalize(NormalizationForm.FormD);
+        var sb = new StringBuilder(formD.Length);
+        foreach (char c in formD)
+        {
+            if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.NonSpacingMark)
+            {
+                sb.Append(char.ToLowerInvariant(c));
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static string[] ExtractWords(string normalizedText)
+    {
+        var list = new List<string>(16);
+        int start = -1;
+        for (int i = 0; i <= normalizedText.Length; i++)
+        {
+            bool isWordChar = i < normalizedText.Length && char.IsLetterOrDigit(normalizedText[i]);
+            if (isWordChar && start < 0)
+            {
+                start = i;
+            }
+            else if (!isWordChar && start >= 0)
+            {
+                list.Add(normalizedText[start..i]);
+                start = -1;
+            }
+        }
+        return list.ToArray();
+    }
+
+    private static bool HasExactWord(string[] words, params string[] targets)
+    {
+        foreach (string w in words)
+        {
+            foreach (string t in targets)
+            {
+                if (string.Equals(w, t, StringComparison.Ordinal)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool HasWordPrefix(string[] words, params string[] prefixes)
+    {
+        foreach (string w in words)
+        {
+            foreach (string p in prefixes)
+            {
+                if (w.StartsWith(p, StringComparison.Ordinal)) return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>Envoie une note vocale WAV 16/24 kHz dans le side chat dédié (ou chat principal si null).</summary>
@@ -307,7 +451,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         if (string.IsNullOrWhiteSpace(transcript)) return;
         MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
 
-        string contextNote = BuildVoiceContextNote();
+        string contextNote = BuildVoiceContextNote(userTranscript: transcript);
         string fullMessage = BuildSttTranscriptMessage(contextNote, transcript);
 
         var payload = new Dictionary<string, object?>
@@ -373,7 +517,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         CancellationToken ct = default)
     {
         MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
-        string contextNote = BuildVoiceContextNote();
+        string contextNote = BuildVoiceContextNote(userTranscript: $"{routine.Prompt} {eventContext}");
         bool queuedMode = routine.IsQueuedDelivery && !fromPending;
         string eventBlock = string.IsNullOrWhiteSpace(eventContext) ? "" : $" Contexte événement : {eventContext}.";
 
@@ -450,7 +594,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
     {
         if (string.IsNullOrWhiteSpace(directive)) return;
         MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
-        string contextNote = BuildVoiceContextNote();
+        string contextNote = BuildVoiceContextNote(userTranscript: directive);
         string msg = $"{contextNote}\n[{tag}] {directive}";
 
         var payload = new Dictionary<string, object?>
@@ -697,8 +841,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         (string mime, string fileName) = DetectImageMimeAndName(imageBytes);
         string subjectHint = string.IsNullOrWhiteSpace(caption) ? "" : $" (légende : « {caption.Trim()} »)";
         string prompt =
-            $"{BuildVoiceContextNote()}\n" +
-            $"[Bouton tablette « Imprimer la version coloriage »{subjectHint}] " +
+            $"[Bouton tablette « Imprimer la version coloriage » — ACTION OBLIGATOIRE{subjectHint}] " +
             "Convertis l'image ci-jointe en une vraie page de coloriage pour un enfant de 7 ans : " +
             "uniquement des contours noirs nets et propres sur fond blanc pur, sans aucune couleur, sans remplissage gris ni ombrage (style cahier de coloriage). " +
             "Affiche ensuite cette nouvelle version coloriage avec `ui.show_image(url=..., keep_open=true, caption=\"Version coloriage\")` " +
