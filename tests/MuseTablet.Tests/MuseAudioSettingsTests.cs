@@ -1744,11 +1744,26 @@ public sealed class MuseAudioSettingsTests
 
         byte[] padded = MuseDeviceTools.EnsureMinimumJpegBytesForMuseSpillover(tinyRealJpeg);
         Assert.True(padded.Length >= MuseDeviceTools.MinMuseSpilloverJpegBytes);
+        Assert.True(padded.Length <= MuseDeviceTools.MaxCameraJpegBytes);
         using (SKBitmap? decoded = SKBitmap.Decode(padded))
         {
             Assert.NotNull(decoded);
             Assert.Equal(64, decoded!.Width);
             Assert.Equal(48, decoded.Height);
+        }
+
+        // 1b. Plafonnement sous 150 Ko JPEG (limite 256 Ko base64 sur /api/gadget/control)
+        Assert.Equal(150 * 1024, MuseDeviceTools.MaxCameraJpegBytes);
+        using (var noisy = new SKBitmap(1280, 960))
+        {
+            var rng = new Random(123);
+            var px = new byte[1280 * 960 * 4];
+            rng.NextBytes(px);
+            System.Runtime.InteropServices.Marshal.Copy(px, 0, noisy.GetPixels(), px.Length);
+            byte[]? fitted = MuseDeviceTools.EncodeBitmapUnderBudget(noisy, MuseDeviceTools.MaxCameraJpegBytes);
+            Assert.NotNull(fitted);
+            Assert.True(fitted!.Length <= MuseDeviceTools.MaxCameraJpegBytes);
+            Assert.True(fitted.Length >= 10_000);
         }
 
         // 2. Sanitization des blobs base64 dans muse-agent-trace.log

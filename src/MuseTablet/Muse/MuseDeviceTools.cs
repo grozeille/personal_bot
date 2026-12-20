@@ -35,11 +35,12 @@ internal sealed class MuseDeviceTools
     private const int MaxAppHtmlBytes = 256 * 1024;
     private const int MaxImageBytes = 12 * 1024 * 1024;
     private const int MaxVideoBytes = 32 * 1024 * 1024;
-    // Seuil JPEG minimal pour camera.capture (~65 Ko base64 > ~50 Ko spillover Muse VM) :
-    // garantit que Meta Muse écrit TOUJOURS un fichier `device.invoke-*.json` neuf sur disque
-    // (évite la zone morte inline tronquée où l'agent relisait un ancien fichier de l'historique).
+    // Fenêtre idéale JPEG pour camera.capture sur `/api/gadget/control` :
+    // - Planche à 48 Ko (~65 Ko base64 > ~50 Ko spillover Muse VM -> toujours un fichier `device.invoke-*.json` neuf)
+    // - Plafond officiel Meta `JPEG_MAX_BYTES = 150 * 1024` (~200 Ko base64 < 256 Ko `MAX_CONTROL_MESSAGE_BYTES`
+    //   du flux `/api/gadget/control`, sinon le serveur coupe la connexion avec EOF !).
     internal const int MinMuseSpilloverJpegBytes = 49_152;
-    internal const int MaxCameraJpegBytes = 1_400_000;
+    internal const int MaxCameraJpegBytes = 150 * 1024;
     private static readonly SemaphoreSlim HighResCameraGate = new(1, 1);
     private readonly IDeviceLocationService _location;
     private readonly IWeatherService _weather;
@@ -2083,15 +2084,7 @@ internal sealed class MuseDeviceTools
             using var bitmap = new SKBitmap(info);
             Marshal.Copy(c.Pixels, 0, bitmap.GetPixels(), c.Pixels.Length);
 
-            byte[]? jpeg = null;
-            foreach (int q in new[] { 95, 90, 85, 78 })
-            {
-                using SKData? data = bitmap.Encode(SKEncodedImageFormat.Jpeg, q);
-                if (data is null) continue;
-                jpeg = data.ToArray();
-                if (jpeg.Length <= MaxCameraJpegBytes) break;
-            }
-
+            byte[]? jpeg = EncodeBitmapUnderBudget(bitmap, MaxCameraJpegBytes);
             if (jpeg is not { Length: > 0 }) return null;
             return new MuseCameraCaptureResult(jpeg, facing == CameraFacing.Back ? "back" : "front", selected.Name);
         }
@@ -2103,6 +2096,61 @@ internal sealed class MuseDeviceTools
         {
             HighResCameraGate.Release();
         }
+    }
+
+    /// <summary>
+    /// Encode un bitmap en JPEG dans la plus haute qualité possible sous <paramref name="maxBytes"/>
+    /// (ex. 150 Ko pour tenir sous la limite 256 Ko du flux `/api/gadget/control` en base64),
+    /// en abaissant d'abord la qualité (92 → 50) puis la résolution seulement si nécessaire (caméra 5 MP).
+    /// </summary>
+    internal static byte[]? EncodeBitmapUnderBudget(SKBitmap source, int maxBytes = MaxCameraJpegBytes)
+    {
+        if (source is null || source.Width <= 0 || source.Height <= 0) return null;
+        byte[]? last = null;
+        foreach (int q in new[] { 92, 86, 80, 72, 64, 55, 45 })
+        {
+            using SKData? data = source.Encode(SKEncodedImageFormat.Jpeg, q);
+            if (data is null) continue;
+            last = data.ToArray();
+            if (last.Length <= maxBytes) return last;
+        }
+
+        // Si un capteur haute définition (ex. 5 MP) ou une scène très bruitée dépasse encore 150 Ko, réduit progressivement la taille
+        foreach (int maxDim in new[] { 1280, 1024, 800, 640 })
+        {
+            int longest = Math.Max(source.Width, source.Height);
+            if (longest <= maxDim) continue;
+            float scale = (float)maxDim / longest;
+            int nw = Math.Max(1, (int)Math.Round(source.Width * scale));
+            int nh = Math.Max(1, (int)Math.Round(source.Height * scale));
+            using SKBitmap? resized = source.Resize(new SKImageInfo(nw, nh, source.ColorType, source.AlphaType), SKSamplingOptions.Default);
+            if (resized is null) continue;
+            foreach (int q in new[] { 86, 76, 65, 52, 38, 25 })
+            {
+                using SKData? data = resized.Encode(SKEncodedImageFormat.Jpeg, q);
+                if (data is null) continue;
+                last = data.ToArray();
+                if (last.Length <= maxBytes) return last;
+            }
+        }
+        return last;
+    }
+
+    internal static byte[] FitJpegToControlBudget(byte[] jpegBytes, int maxBytes = MaxCameraJpegBytes)
+    {
+        if (jpegBytes is not { Length: > 0 } || jpegBytes.Length <= maxBytes) return jpegBytes;
+        try
+        {
+            using SKBitmap? bmp = SKBitmap.Decode(jpegBytes);
+            if (bmp is not null && EncodeBitmapUnderBudget(bmp, maxBytes) is { Length: > 0 } fitted)
+            {
+                return fitted;
+            }
+        }
+        catch
+        {
+        }
+        return jpegBytes;
     }
 
     /// <summary>
@@ -2188,7 +2236,8 @@ internal sealed class MuseDeviceTools
         bool showPreview = ReadBool(paramsEl, "show_preview") ?? true;
 
         MuseCameraCaptureResult captured = await CapturePhotoAsync(facing, showPreview, ct).ConfigureAwait(false);
-        byte[] spillSafeJpeg = EnsureMinimumJpegBytesForMuseSpillover(captured.JpegBytes);
+        byte[] fittedJpeg = FitJpegToControlBudget(captured.JpegBytes, MaxCameraJpegBytes);
+        byte[] spillSafeJpeg = EnsureMinimumJpegBytesForMuseSpillover(fittedJpeg);
         string captureId = Guid.NewGuid().ToString("N")[..12];
         string capturedAtUtc = DateTime.UtcNow.ToString("O");
         return Ok(new Dictionary<string, object?>
