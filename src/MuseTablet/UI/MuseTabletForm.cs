@@ -2904,8 +2904,8 @@ internal sealed class MuseTabletForm : Form
             cts.CancelAfter(TimeSpan.FromSeconds(25));
             MuseCameraCaptureResult photo = await link.DeviceTools.CapturePhotoAsync(facing, showPreview: true, cts.Token).ConfigureAwait(false);
 
-            Ui(() => _renderer.StatusText = $"{_renderer.MuseName} regarde ta photo…");
-            await link.SendImageAsync(photo.JpegBytes, "image/jpeg", "Regarde cette photo que je viens de prendre !", "photo.jpg", cts.Token).ConfigureAwait(false);
+            Ui(() => _renderer.StatusText = $"{_renderer.MuseName} regarde et améliore ta photo…");
+            await link.SendImageAsync(photo.JpegBytes, "image/jpeg", message: null, filename: "photo.jpg", ct: cts.Token).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

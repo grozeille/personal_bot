@@ -1222,8 +1222,16 @@ public sealed class MuseProtocolAndClientTests
         var payload1 = Assert.IsType<Dictionary<string, object?>>(r1["payload"]);
         Assert.Equal("jpeg-base64", payload1["format"]);
         Assert.Equal("front", payload1["facing"]);
-        Assert.Equal(Convert.ToBase64String(fakeJpeg), payload1["data_base64"]);
-        Assert.Equal(fakeJpeg.Length, payload1["bytes"]);
+        byte[] returnedJpeg = Convert.FromBase64String(Assert.IsType<string>(payload1["data_base64"]));
+        Assert.Equal(returnedJpeg.Length, payload1["bytes"]);
+        Assert.True(returnedJpeg.Length >= MuseDeviceTools.MinMuseSpilloverJpegBytes);
+        Assert.Equal(fakeJpeg.Length, payload1["raw_bytes"]);
+        Assert.Equal(0xFF, returnedJpeg[0]);
+        Assert.Equal(0xD8, returnedJpeg[1]);
+        Assert.Equal(0xFF, returnedJpeg[^2]);
+        Assert.Equal(0xD9, returnedJpeg[^1]);
+        Assert.False(string.IsNullOrWhiteSpace(payload1["capture_id"] as string));
+        Assert.False(string.IsNullOrWhiteSpace(payload1["captured_at_utc"] as string));
         Assert.Single(previews);
         Assert.Single(sounds);
         Assert.Equal("shutter", sounds[0].SoundName);

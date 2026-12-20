@@ -1729,6 +1729,64 @@ public sealed class MuseAudioSettingsTests
         Assert.Contains("setSpotifyShuffle(tok, true)", html, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task CameraSpilloverJpegPadding_And_AgentTraceLog_WorkCleanly()
+    {
+        // 1. Padding JPEG COM standard : sort de la zone morte Muse (> 48 Ko) tout en restant 100 % décodable
+        byte[] tinyRealJpeg;
+        using (var bmp = new SKBitmap(64, 48))
+        {
+            using (var c = new SKCanvas(bmp)) c.Clear(new SKColor(245, 160, 195));
+            using SKData data = bmp.Encode(SKEncodedImageFormat.Jpeg, 85);
+            tinyRealJpeg = data.ToArray();
+        }
+        Assert.True(tinyRealJpeg.Length < MuseDeviceTools.MinMuseSpilloverJpegBytes);
+
+        byte[] padded = MuseDeviceTools.EnsureMinimumJpegBytesForMuseSpillover(tinyRealJpeg);
+        Assert.True(padded.Length >= MuseDeviceTools.MinMuseSpilloverJpegBytes);
+        using (SKBitmap? decoded = SKBitmap.Decode(padded))
+        {
+            Assert.NotNull(decoded);
+            Assert.Equal(64, decoded!.Width);
+            Assert.Equal(48, decoded.Height);
+        }
+
+        // 2. Sanitization des blobs base64 dans muse-agent-trace.log
+        string bigB64 = new string('A', 200);
+        string sanitized = MuseLiveLink.SanitizeForAgentTrace("{\"data_base64\":\"" + bigB64 + "\",\"ok\":true}\nline2");
+        Assert.Contains("<base64 redacted>", sanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain(bigB64, sanitized, StringComparison.Ordinal);
+        Assert.DoesNotContain("\n", sanitized, StringComparison.Ordinal);
+
+        // 3. Journalisation des événements agent (/chat/subscribe) hors delta.text_append dans muse-agent-trace.log
+        string dir = NewTempDir();
+        try
+        {
+            var store = new MuseCredentialStore(dir);
+            await using var link = new MuseLiveLink(store, new MuseApiClient(), new MuseAvatarSync(store), sideChatSessionId: null);
+            var buffers = new System.Collections.Concurrent.ConcurrentDictionary<string, System.Text.StringBuilder>(StringComparer.Ordinal);
+
+            link.ProcessChatEventLine("""{"type":"event","event":"task.status","payload":{"task_id":"t1","status":"running","title":"Reprendre photo du dessin"}}""", buffers);
+            link.ProcessChatEventLine("""{"type":"event","event":"subagent.step","payload":{"step":"decode_image","detail":"ok"}}""", buffers);
+            link.ProcessChatEventLine("""{"type":"event","event":"delta.text_append","payload":{"message_id":"m1","text":"A"}}""", buffers);
+
+            Assert.True(File.Exists(store.AgentTraceLogPath));
+            string trace = File.ReadAllText(store.AgentTraceLogPath, System.Text.Encoding.UTF8);
+            Assert.Contains("event=task.status", trace, StringComparison.Ordinal);
+            Assert.Contains("Reprendre photo du dessin", trace, StringComparison.Ordinal);
+            Assert.Contains("event=subagent.step", trace, StringComparison.Ordinal);
+            Assert.DoesNotContain("delta.text_append", trace, StringComparison.Ordinal);
+
+            // 4. Guide par défaut ≤ 4096 o UTF-8 et inclut la consigne d'amélioration IA photo + extraction dessin
+            Assert.True(System.Text.Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown) <= MuseCredentialStore.MaxGuideUtf8Bytes);
+            Assert.Contains("ombres nettoyées", MuseCredentialStore.DefaultGuideMarkdown, StringComparison.Ordinal);
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+    }
+
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "musetablet-audio-" + Guid.NewGuid().ToString("N"));
 

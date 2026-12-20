@@ -1,14 +1,20 @@
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MuseTablet.UI;
 using NAudio.Wave;
+using SkiaSharp;
 using TabletApp.AI;
 using TabletApp.UI;
 using TabletApp.Uno;
 using TabletApp.Vision;
+using Windows.Graphics.Imaging;
+using Windows.Media.Capture;
+using Windows.Media.Capture.Frames;
+using Windows.Media.MediaProperties;
 
 namespace MuseTablet.Muse;
 
@@ -29,6 +35,12 @@ internal sealed class MuseDeviceTools
     private const int MaxAppHtmlBytes = 256 * 1024;
     private const int MaxImageBytes = 12 * 1024 * 1024;
     private const int MaxVideoBytes = 32 * 1024 * 1024;
+    // Seuil JPEG minimal pour camera.capture (~65 Ko base64 > ~50 Ko spillover Muse VM) :
+    // garantit que Meta Muse écrit TOUJOURS un fichier `device.invoke-*.json` neuf sur disque
+    // (évite la zone morte inline tronquée où l'agent relisait un ancien fichier de l'historique).
+    internal const int MinMuseSpilloverJpegBytes = 49_152;
+    internal const int MaxCameraJpegBytes = 1_400_000;
+    private static readonly SemaphoreSlim HighResCameraGate = new(1, 1);
     private readonly IDeviceLocationService _location;
     private readonly IWeatherService _weather;
     private readonly UnoGame _uno = new();
@@ -1936,13 +1948,215 @@ internal sealed class MuseDeviceTools
         CameraFacing camFacing = string.Equals(facing, "back", StringComparison.OrdinalIgnoreCase)
             ? CameraFacing.Back
             : CameraFacing.Front;
-        CapturedPhoto photo = await CameraCapture.CaptureJpegWithInfoAsync(
+        string facingName = camFacing == CameraFacing.Back ? "back" : "front";
+
+        MuseCameraCaptureResult? highRes = await TryCaptureMaxResolutionJpegAsync(camFacing, ct).ConfigureAwait(false);
+        if (highRes is { JpegBytes.Length: > 0 })
+        {
+            return highRes;
+        }
+
+        // Repli sur CameraCapture en pleine résolution/haute qualité (sans upscale)
+        TabletApp.Vision.CapturedPhoto photo = await CameraCapture.CaptureJpegWithInfoAsync(
             facing: camFacing,
-            maxDimension: 800,
-            quality: 78,
+            maxDimension: 2592,
+            quality: 95,
             preferredName: null,
             ct: ct).ConfigureAwait(false);
-        return new MuseCameraCaptureResult(photo.Jpeg, camFacing == CameraFacing.Back ? "back" : "front", photo.DeviceName);
+        return new MuseCameraCaptureResult(photo.Jpeg, facingName, photo.DeviceName);
+    }
+
+    /// <summary>
+    /// Ouvre la caméra dans sa plus haute résolution couleur native disponible (ex. 1280×960 avant / 2592×1944 arrière
+    /// sur Dell Venue 8 Pro au lieu du 640×480 par défaut) et encode en JPEG haute qualité (95 %, plafonné à 1,4 Mo).
+    /// </summary>
+    private static async Task<MuseCameraCaptureResult?> TryCaptureMaxResolutionJpegAsync(CameraFacing facing, CancellationToken ct)
+    {
+        await HighResCameraGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            IReadOnlyList<CameraDeviceInfo> devices = await CameraCapture.ListCamerasAsync(ct).ConfigureAwait(false);
+            string? preferred = CameraCapture.ResolvePreferredName(facing);
+            CameraDeviceInfo? selected = CameraCapture.SelectDevice(devices, facing, preferred);
+            if (selected is null) return null;
+
+            using var capture = new MediaCapture();
+            var settings = new MediaCaptureInitializationSettings
+            {
+                VideoDeviceId = selected.Id,
+                StreamingCaptureMode = StreamingCaptureMode.Video,
+                MemoryPreference = MediaCaptureMemoryPreference.Cpu,
+            };
+            await capture.InitializeAsync(settings).AsTask(ct).ConfigureAwait(false);
+            try { capture.VideoDeviceController?.Exposure?.TrySetAuto(true); } catch { }
+            try { capture.VideoDeviceController?.WhiteBalance?.TrySetAuto(true); } catch { }
+
+            MediaFrameSource? source = capture.FrameSources.Values
+                .FirstOrDefault(s => s.Info.SourceKind == MediaFrameSourceKind.Color);
+            if (source is null) return null;
+
+            // Sélectionne la meilleure résolution couleur supportée (<= 2592×1944, >= 5 fps si disponible)
+            MediaFrameFormat? bestFormat = source.SupportedFormats
+                .Where(f => f.VideoFormat is not null && f.VideoFormat.Width > 0 && f.VideoFormat.Height > 0
+                    && f.VideoFormat.Width <= 2592 && f.VideoFormat.Height <= 1944)
+                .OrderByDescending(f =>
+                {
+                    double fps = f.FrameRate is { Denominator: > 0 } ? (double)f.FrameRate.Numerator / f.FrameRate.Denominator : 0.0;
+                    return fps >= 5.0 ? 1 : 0;
+                })
+                .ThenByDescending(f => (long)f.VideoFormat.Width * f.VideoFormat.Height)
+                .ThenByDescending(f => f.FrameRate is { Denominator: > 0 } ? (double)f.FrameRate.Numerator / f.FrameRate.Denominator : 0.0)
+                .FirstOrDefault();
+
+            if (bestFormat is not null)
+            {
+                try { await source.SetFormatAsync(bestFormat).AsTask(ct).ConfigureAwait(false); } catch { }
+            }
+
+            using MediaFrameReader reader = await capture.CreateFrameReaderAsync(source, MediaEncodingSubtypes.Bgra8)
+                .AsTask(ct).ConfigureAwait(false);
+
+            var tcs = new TaskCompletionSource<(byte[] Pixels, int W, int H, double Luma)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            DateTime started = DateTime.UtcNow;
+            int framesSeen = 0;
+            (byte[] Pixels, int W, int H, double Luma)? lastFrame = null;
+
+            reader.FrameArrived += (sender, _) =>
+            {
+                if (tcs.Task.IsCompleted) return;
+                using MediaFrameReference? frame = sender.TryAcquireLatestFrame();
+                using SoftwareBitmap? sb = frame?.VideoMediaFrame?.SoftwareBitmap;
+                if (sb is null) return;
+
+                framesSeen++;
+                using SoftwareBitmap bgra = sb.BitmapPixelFormat == BitmapPixelFormat.Bgra8
+                    ? sb
+                    : SoftwareBitmap.Convert(sb, BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
+
+                int w = bgra.PixelWidth;
+                int h = bgra.PixelHeight;
+                byte[] pixels = new byte[w * h * 4];
+                bgra.CopyToBuffer(System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.AsBuffer(pixels));
+                double avgLuma = CameraCapture.MeasureAverageLuma(pixels);
+                var raw = (pixels, w, h, avgLuma);
+                lastFrame = raw;
+
+                bool warmedUp = framesSeen >= 12 && (DateTime.UtcNow - started).TotalMilliseconds >= 1000;
+                if (warmedUp && avgLuma >= 15.0)
+                {
+                    tcs.TrySetResult(raw);
+                }
+                else if (framesSeen >= 40 || (framesSeen >= 16 && (DateTime.UtcNow - started).TotalMilliseconds >= 2200))
+                {
+                    tcs.TrySetResult(raw);
+                }
+            };
+
+            MediaFrameReaderStartStatus status = await reader.StartAsync().AsTask(ct).ConfigureAwait(false);
+            if (status != MediaFrameReaderStartStatus.Success) return null;
+
+            (byte[] Pixels, int W, int H, double Luma)? chosen = null;
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(3.5));
+                using var reg = timeout.Token.Register(() =>
+                {
+                    if (lastFrame is { } lf) tcs.TrySetResult(lf);
+                    else tcs.TrySetCanceled(timeout.Token);
+                });
+                chosen = await tcs.Task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                chosen = lastFrame;
+            }
+            finally
+            {
+                try { await reader.StopAsync().AsTask(CancellationToken.None).ConfigureAwait(false); } catch { }
+            }
+
+            if (chosen is not { } c) return null;
+
+            CameraCapture.ApplyAutoGammaIfDark(c.Pixels, c.Luma);
+            var info = new SKImageInfo(c.W, c.H, SKColorType.Bgra8888, SKAlphaType.Premul);
+            using var bitmap = new SKBitmap(info);
+            Marshal.Copy(c.Pixels, 0, bitmap.GetPixels(), c.Pixels.Length);
+
+            byte[]? jpeg = null;
+            foreach (int q in new[] { 95, 90, 85, 78 })
+            {
+                using SKData? data = bitmap.Encode(SKEncodedImageFormat.Jpeg, q);
+                if (data is null) continue;
+                jpeg = data.ToArray();
+                if (jpeg.Length <= MaxCameraJpegBytes) break;
+            }
+
+            if (jpeg is not { Length: > 0 }) return null;
+            return new MuseCameraCaptureResult(jpeg, facing == CameraFacing.Back ? "back" : "front", selected.Name);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            HighResCameraGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Garantit qu'un JPEG destiné à `camera.capture` dépasse <paramref name="minBytes"/> en insérant
+    /// un segment commentaire JPEG standard (`COM 0xFF 0xFE`) juste avant le marqueur de fin `0xFF 0xD9`.
+    /// 100 % conforme ISO JPEG (zéro pixel modifié), afin que Meta Muse sauve toujours le résultat
+    /// dans un fichier `device.invoke-*.json` neuf au lieu de le tronquer inline.
+    /// </summary>
+    internal static byte[] EnsureMinimumJpegBytesForMuseSpillover(byte[] jpegBytes, int minBytes = MinMuseSpilloverJpegBytes)
+    {
+        if (jpegBytes is not { Length: >= 4 } || jpegBytes.Length >= minBytes)
+        {
+            return jpegBytes;
+        }
+        // Vérifie la signature SOI (FF D8) et EOI (FF D9)
+        if (jpegBytes[0] != 0xFF || jpegBytes[1] != 0xD8
+            || jpegBytes[^2] != 0xFF || jpegBytes[^1] != 0xD9)
+        {
+            return jpegBytes;
+        }
+
+        int need = minBytes - jpegBytes.Length;
+        using var ms = new MemoryStream(minBytes + 16);
+        ms.Write(jpegBytes, 0, jpegBytes.Length - 2);
+
+        const int maxSegmentPayload = 65000;
+        byte[] headerTag = Encoding.ASCII.GetBytes("MuseTablet capture ");
+        while (need > 0)
+        {
+            // Chaque segment COM ajoute 4 octets d'en-tête (FF FE lenHi lenLo) + payloadLen octets
+            int payloadLen = Math.Clamp(need - 4, 1, maxSegmentPayload);
+            int segLenField = payloadLen + 2; // inclut les 2 octets de longueur
+            ms.WriteByte(0xFF);
+            ms.WriteByte(0xFE);
+            ms.WriteByte((byte)((segLenField >> 8) & 0xFF));
+            ms.WriteByte((byte)(segLenField & 0xFF));
+
+            int written = 0;
+            if (headerTag.Length <= payloadLen)
+            {
+                ms.Write(headerTag, 0, headerTag.Length);
+                written = headerTag.Length;
+            }
+            for (int i = written; i < payloadLen; i++)
+            {
+                ms.WriteByte((byte)' ');
+            }
+            need -= (payloadLen + 4);
+        }
+
+        // Marqueur EOI final
+        ms.WriteByte(0xFF);
+        ms.WriteByte(0xD9);
+        return ms.ToArray();
     }
 
     public async Task<MuseCameraCaptureResult> CapturePhotoAsync(
@@ -1974,13 +2188,20 @@ internal sealed class MuseDeviceTools
         bool showPreview = ReadBool(paramsEl, "show_preview") ?? true;
 
         MuseCameraCaptureResult captured = await CapturePhotoAsync(facing, showPreview, ct).ConfigureAwait(false);
+        byte[] spillSafeJpeg = EnsureMinimumJpegBytesForMuseSpillover(captured.JpegBytes);
+        string captureId = Guid.NewGuid().ToString("N")[..12];
+        string capturedAtUtc = DateTime.UtcNow.ToString("O");
         return Ok(new Dictionary<string, object?>
         {
             ["format"] = "jpeg-base64",
-            ["data_base64"] = Convert.ToBase64String(captured.JpegBytes),
+            ["data_base64"] = Convert.ToBase64String(spillSafeJpeg),
             ["facing"] = captured.Facing,
             ["camera"] = captured.DeviceName,
-            ["bytes"] = captured.JpegBytes.Length,
+            ["bytes"] = spillSafeJpeg.Length,
+            ["raw_bytes"] = captured.JpegBytes.Length,
+            ["capture_id"] = captureId,
+            ["captured_at_utc"] = capturedAtUtc,
+            ["hint"] = "Nouvelle photo capturée (vérifie capture_id/captured_at_utc, ne lis JAMAIS une ancienne photo). La caméra de la tablette est de qualité moyenne : utilise ton outil d'édition/amélioration d'image IA pour produire une version améliorée (plus nette, bien éclairée, fidèle au sujet réel sans inventer de détails). Si la photo montre un DESSIN tenu à la main ou sur feuille : extrais UNIQUEMENT le dessin recadré et redressé (retire complètement les mains, la personne et le décor en fond) et nettoie au mieux les ombres, plis et reflets sur un fond de feuille propre. Affiche ensuite le résultat avec ui.show_image(url=..., keep_open=true) (sauf si un coloriage N&B est demandé).",
         });
     }
 

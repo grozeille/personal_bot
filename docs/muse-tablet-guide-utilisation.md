@@ -19,7 +19,7 @@
   - **Retourner face contre table** → `Sleep` + mode silencieux.
   - **Pièce sombre** (`< 5 lux` pendant 12 s) → `Sleep` doux (réveillable au tap ou à la voix) ; retour lumière (`≥ 15 lux`) → `Happy`.
   - **Inactivité prolongée** : tête fatiguée (`Tired`) après **45 min** sans interaction, puis endormissement (`Sleep`) après **1 h**.
-  - **Caméra** : bouton photo en barre haute ou demande vocale (`camera.capture`).
+  - **Caméra** : bouton photo en barre haute ou demande vocale (`camera.capture`) en **résolution native maximale** (JPEG haute qualité 95 % avec garde anti-troncature > 48 Ko pour que Muse crée toujours un fichier `device.invoke-*.json` neuf) et consigne à Muse d'**améliorer systématiquement chaque photo par IA** (netteté, lumière, fidélité sans inventer ; si c'est un **dessin**, extraire uniquement le dessin recadré sans mains ni personne/décor en fond et nettoyer les ombres/plis) puis de l'afficher (`ui.show_image(keep_open=true)`).
 - **Invariants UX à préserver** :
   - Session enfant isolée (`sideChatSessionId` + `guide.md` ≤ 4096 o) : Patate ne doit **jamais** accéder aux emails, agenda ou Drive du parent.
   - Si Muse lance une tâche asynchrone (*« je regarde et je te reviens »*, `task.status` actif), **ne pas ouvrir l'écoute de suivi** et différer les routines (75 s) pour éviter toute interruption (`Interrupted`).

@@ -111,6 +111,7 @@
 | `avatar-meta.json`, `musefs-cache/` | Cache avatar Muse et assets `sandbox://` / `/media/raw/` | Cache |
 | `wake-debug/wake_*.wav` | Tampon circulaire 2,56 s sauvegardé au déclenchement (max 10 fichiers) | Debug |
 | `muse.log` | Journal principal (rotatif, diag micro/STT/tâches/Spotify/TV/MAJ) | Debug |
+| `muse-agent-trace.log` | Trace complète des événements `/chat/subscribe` (tâches, `title`, sous-agents, `link.invoke`/`link.result`, base64 masqué, rotation 2 Mo) | Debug |
 
 ---
 

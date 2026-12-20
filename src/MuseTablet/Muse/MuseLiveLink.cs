@@ -44,11 +44,14 @@ internal sealed class MuseLiveLink : IAsyncDisposable
     private readonly Func<string, CancellationToken, Task>? _textSenderOverride;
     private readonly object _seenLock = new();
     private readonly object _logLock = new();
+    private readonly object _traceLock = new();
     private readonly object _activityLock = new();
     private readonly Dictionary<string, DateTime> _activeTasks = new(StringComparer.Ordinal);
     private bool _agentStatusBusy;
     private string _lastActivityText = "";
     private readonly string _logPath;
+    private readonly string _agentTraceLogPath;
+    private const long MaxAgentTraceLogBytes = 2 * 1024 * 1024;
 
     private volatile MuseNoiseSession? _session;
     private volatile bool _isConnected;
@@ -94,6 +97,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         _sideChatSessionId = _rawSideChatId is null ? null : NormalizeSideChatUuid(_rawSideChatId, "default");
         _displayName = displayName;
         _logPath = Path.Combine(store.StateDirectory, "muse.log");
+        _agentTraceLogPath = store.AgentTraceLogPath;
     }
 
     /// <summary>
@@ -136,6 +140,44 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         }
     }
 
+    internal static string SanitizeForAgentTrace(string? raw, int maxChars = 1200)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        // Masque tout blob base64 (ex. data_base64 JPEG/WAV) pour garder un journal lisible et compact
+        string cleaned = Regex.Replace(
+            raw,
+            @"(""(?:data_base64|image_base64|video_base64|audio_base64|base64)""\s*:\s*"")[^""]{64,}("")",
+            "$1<base64 redacted>$2",
+            RegexOptions.IgnoreCase);
+        cleaned = Regex.Replace(cleaned, @"[A-Za-z0-9+/]{160,}={0,2}", "<base64 redacted>");
+        cleaned = cleaned.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ').Trim();
+        if (maxChars > 16 && cleaned.Length > maxChars)
+        {
+            cleaned = cleaned[..(maxChars - 1)] + "…";
+        }
+        return cleaned;
+    }
+
+    private void AppendAgentTrace(string msg)
+    {
+        try
+        {
+            string line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {msg}{Environment.NewLine}";
+            lock (_traceLock)
+            {
+                if (File.Exists(_agentTraceLogPath) && new FileInfo(_agentTraceLogPath).Length > MaxAgentTraceLogBytes)
+                {
+                    string rotated = _agentTraceLogPath + ".1";
+                    try { File.Move(_agentTraceLogPath, rotated, overwrite: true); } catch { File.WriteAllText(_agentTraceLogPath, ""); }
+                }
+                File.AppendAllText(_agentTraceLogPath, line, Encoding.UTF8);
+            }
+        }
+        catch
+        {
+        }
+    }
+
     public void Start()
     {
         if (_runTask is not null) return;
@@ -164,7 +206,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         else
         {
             parts.Add(
-                "[Outils MuseTablet : `camera.capture(facing=\"front\"|\"back\")` pour voir ce qu'on te montre ou prendre une photo, " +
+                "[Outils MuseTablet : `camera.capture(facing=\"front\"|\"back\")` pour voir ce qu'on te montre ou prendre une photo (lis TOUJOURS la capture neuve par son `capture_id`, jamais un ancien fichier ; caméra tablette modeste -> après chaque photo, utilise ton outil d'édition d'image IA pour l'améliorer — plus nette, bien éclairée, fidèle sans rien inventer ; si c'est un DESSIN tenu à la main, extrais UNIQUEMENT le dessin sans les mains ni la personne/décor en fond et nettoie au mieux les ombres/plis — puis affiche-la avec `ui.show_image(keep_open=true)` sauf si coloriage demandé), " +
                 "`uno.new_game(players?)` pour lancer une partie de Uno (JAMAIS de webapp/Espace/HTML pour le Uno !), " +
                 "`face.set_expression(emotion)` pour changer de visage/grimace/humeur, " +
                 "`head.move(yaw?, pitch?, roll?)` pour tourner/incliner la tête à un angle précis ou `head.gesture(gesture)` (`nod_yes`, `shake_no`, `tilt_curious`, `excited_wiggle`, `sleepy_bow`, `listening`) pour un geste — OBLIGATOIRE de l'appeler dès qu'on te demande de bouger la tête, ne dis jamais seulement que tu sais le faire, " +
@@ -463,7 +505,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
 
         string prompt = string.IsNullOrWhiteSpace(message)
-            ? "Regarde cette photo que je viens de prendre !"
+            ? "Regarde cette photo que je viens de prendre ! Comme la caméra de la tablette est de qualité moyenne, utilise ton outil d'édition/amélioration d'image IA pour produire une version améliorée (plus nette, bien éclairée, fidèle au sujet réel sans rien inventer). Si c'est un DESSIN tenu à la main ou sur feuille : extrais UNIQUEMENT le dessin recadré et redressé (retire les mains, la personne et le fond) en nettoyant au mieux les ombres et plis sur une feuille propre. Affiche ensuite le résultat avec `ui.show_image(url=..., keep_open=true)`, puis commente brièvement ce que tu vois."
             : message.Trim();
         string fullText = $"{BuildVoiceContextNote()}\n{prompt}";
         var items = new List<object>(2)
@@ -1050,6 +1092,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         {
             string command = TryGetString(root, "command") ?? "";
             Log($"link.invoke id={id} command={command}");
+            AppendAgentTrace($"link.invoke id={id} command={command} raw={SanitizeForAgentTrace(json, 500)}");
             Dictionary<string, object?> result;
             try
             {
@@ -1058,22 +1101,33 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     ? TimeSpan.FromSeconds(45)
                     : (command is "camera.capture" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" or "tv.now_playing" or "tv.launch_show" or "spotify.search" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
                 result = await ExecuteCommandAsync(command, root, invokeCts.Token).ConfigureAwait(false);
-                if (command.StartsWith("cast.", StringComparison.Ordinal) || command.StartsWith("printer.", StringComparison.Ordinal) || command.StartsWith("tv.", StringComparison.Ordinal) || command.StartsWith("inbox.", StringComparison.Ordinal) || command.StartsWith("routine.", StringComparison.Ordinal) || command.StartsWith("spotify.", StringComparison.Ordinal))
+                bool okFlag = result.TryGetValue("ok", out object? okObj) && okObj is true;
+                string? detail = null;
+                if (result.TryGetValue("error", out object? errObj) && errObj is string errStr) detail = errStr;
+                else if (result.TryGetValue("payload", out object? pObj) && pObj is Dictionary<string, object?> pDict)
                 {
-                    bool okFlag = result.TryGetValue("ok", out object? okObj) && okObj is true;
-                    string? detail = null;
-                    if (result.TryGetValue("error", out object? errObj) && errObj is string errStr) detail = errStr;
-                    else if (result.TryGetValue("payload", out object? pObj) && pObj is Dictionary<string, object?> pDict
-                             && pDict.TryGetValue("message", out object? mObj) && mObj is string msgStr)
+                    if (pDict.TryGetValue("message", out object? mObj) && mObj is string msgStr)
                     {
                         detail = msgStr;
                     }
+                    else if (command == "camera.capture")
+                    {
+                        pDict.TryGetValue("bytes", out object? bObj);
+                        pDict.TryGetValue("raw_bytes", out object? rbObj);
+                        pDict.TryGetValue("capture_id", out object? cidObj);
+                        detail = $"capture_id={cidObj} bytes={bObj} raw_bytes={rbObj}";
+                    }
+                }
+                if (command == "camera.capture" || command.StartsWith("cast.", StringComparison.Ordinal) || command.StartsWith("printer.", StringComparison.Ordinal) || command.StartsWith("tv.", StringComparison.Ordinal) || command.StartsWith("inbox.", StringComparison.Ordinal) || command.StartsWith("routine.", StringComparison.Ordinal) || command.StartsWith("spotify.", StringComparison.Ordinal))
+                {
                     Log($"link.result command={command} ok={okFlag} {detail}");
                 }
+                AppendAgentTrace($"link.result id={id} command={command} ok={okFlag} {detail}");
             }
             catch (Exception ex)
             {
                 Log($"link.invoke error command={command}: {ex.Message}");
+                AppendAgentTrace($"link.result id={id} command={command} ok=False error={ex.Message}");
                 result = new Dictionary<string, object?>
                 {
                     ["ok"] = false,
@@ -1229,6 +1283,10 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             }
 
             string evName = TryGetString(root, "event") ?? "";
+            if (evName != "delta.text_append")
+            {
+                AppendAgentTrace($"event={evName} {SanitizeForAgentTrace(line, 1200)}");
+            }
             if (evName is "agent.status" or "task.status")
             {
                 string? actCode = TryGetString(payload, "activity_code");
@@ -1256,7 +1314,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     {
                         if (evBusy) _activeTasks[taskId] = now;
                         else _activeTasks.Remove(taskId);
-                        Log($"Muse task.status id={taskId} status={st ?? ""} code={actCode ?? ""} busy={evBusy} activeTasks={_activeTasks.Count}");
+                        string titleSuffix = string.IsNullOrWhiteSpace(actText) ? "" : $" text=\"{SanitizeForAgentTrace(actText, 120)}\"";
+                        Log($"Muse task.status id={taskId} status={st ?? ""} code={actCode ?? ""} busy={evBusy} activeTasks={_activeTasks.Count}{titleSuffix}");
                     }
                     else
                     {
@@ -1915,7 +1974,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["camera.capture"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Capture one still JPEG frame from the tablet camera (front facing the user by default, or back camera behind the tablet). The frame is returned as jpeg-base64 only when this command is explicitly invoked.",
+                        ["description"] = "Capture one max-resolution still JPEG frame from the tablet camera (front facing the user by default, or back camera behind the tablet). Returns jpeg-base64 with a fresh capture_id and captured_at_utc (ALWAYS decode this brand-new capture, NEVER an older file). Because the tablet camera sensor is modest, ALWAYS use your AI image editing/enhancement tool after capturing to produce a sharper, better-lit, faithful version without inventing details; if the photo shows a hand-held drawing on paper, extract ONLY the cropped/straightened drawing (remove hands, person, and background completely) and clean up shadows/creases on a clean page, then show it via ui.show_image(url=..., keep_open=true) (unless a B&W coloring page was requested).",
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>
                         {
