@@ -36,6 +36,7 @@ internal static class Program
         Size? windowSize = ParseSize(ReadOption(args, "--size"));
         string? updateSource = ReadOption(args, "--update-source");
         string? sttUrl = ReadOption(args, "--stt-url");
+        bool autoTestPhoto = args.Contains("--test-photo");
 
         var store = new MuseCredentialStore(stateDir);
 
@@ -90,7 +91,8 @@ internal static class Program
             wakeThreshold: wakeThreshold,
             displayName: displayName,
             updateSource: updateSource,
-            sttUrl: sttUrl));
+            sttUrl: sttUrl,
+            autoTestPhoto: autoTestPhoto));
     }
 
     private static float ParseRange(string? raw, float min, float max, float fallback) =>

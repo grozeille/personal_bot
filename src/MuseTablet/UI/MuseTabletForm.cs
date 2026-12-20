@@ -110,6 +110,8 @@ internal sealed class MuseTabletForm : Form
     private readonly List<(MuseAssistantReply Reply, DateTime QueuedUtc)> _deferredRepliesWhileRecording = new();
     private readonly HashSet<string> _voiceRepeatedMessageIds = new(StringComparer.Ordinal);
     private DateTime _voiceRepeatGuardUntilUtc = DateTime.MinValue;
+    private readonly bool _autoTestPhoto;
+    private int _autoTestPhotoFired;
 
     public MuseTabletForm(
         MuseCredentialStore store,
@@ -123,9 +125,11 @@ internal sealed class MuseTabletForm : Form
         float wakeThreshold = 0.70f,
         string displayName = "Patate",
         string? updateSource = null,
-        string? sttUrl = null)
+        string? sttUrl = null,
+        bool autoTestPhoto = false)
     {
         _store = store;
+        _autoTestPhoto = autoTestPhoto;
         _voiceHistory = new MuseVoiceHistoryStore(store.StateDirectory);
         _ = Task.Run(() => _voiceHistory.PruneNow());
         MuseAudioSelection.Load(store.StateDirectory, sttUrl);
@@ -518,6 +522,22 @@ internal sealed class MuseTabletForm : Form
                 {
                     _agentBusy = false;
                     _renderer.CallState = MuseCallState.Idle;
+                    if (_autoTestPhoto && Interlocked.CompareExchange(ref _autoTestPhotoFired, 1, 0) == 0)
+                    {
+                        _ = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                await Task.Delay(3000, _appCts.Token).ConfigureAwait(false);
+                                AppendLog("AutoTestPhoto: triggering CaptureAndSendPhotoAsync('front')");
+                                await CaptureAndSendPhotoAsync("front").ConfigureAwait(false);
+                            }
+                            catch (Exception ex)
+                            {
+                                AppendLog($"AutoTestPhoto error: {ex.Message}");
+                            }
+                        });
+                    }
                 }
             }
         });
@@ -2904,7 +2924,14 @@ internal sealed class MuseTabletForm : Form
             cts.CancelAfter(TimeSpan.FromSeconds(25));
             MuseCameraCaptureResult photo = await link.DeviceTools.CapturePhotoAsync(facing, showPreview: true, cts.Token).ConfigureAwait(false);
 
-            Ui(() => _renderer.StatusText = $"{_renderer.MuseName} regarde et améliore ta photo…");
+            Ui(() =>
+            {
+                _renderer.StatusText = $"{_renderer.MuseName} regarde et améliore ta photo…";
+                if (_renderer.HasOverlayImage)
+                {
+                    _renderer.ExtendOverlayImage(_clock.Elapsed, 4.0, "Photo prise — amélioration IA en cours…");
+                }
+            });
             await link.SendImageAsync(photo.JpegBytes, "image/jpeg", message: null, filename: "photo.jpg", ct: cts.Token).ConfigureAwait(false);
         }
         catch (Exception ex)

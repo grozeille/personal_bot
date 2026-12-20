@@ -504,10 +504,15 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         if (imageBytes is not { Length: > 0 }) throw new ArgumentException("Image vide.", nameof(imageBytes));
         MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
 
-        string prompt = string.IsNullOrWhiteSpace(message)
-            ? "Regarde cette photo que je viens de prendre ! Comme la caméra de la tablette est de qualité moyenne, utilise ton outil d'édition/amélioration d'image IA pour produire une version améliorée (plus nette, bien éclairée, fidèle au sujet réel sans rien inventer). Si c'est un DESSIN tenu à la main ou sur feuille : extrais UNIQUEMENT le dessin recadré et redressé (retire les mains, la personne et le fond) en nettoyant au mieux les ombres et plis sur une feuille propre. Affiche ensuite le résultat avec `ui.show_image(url=..., keep_open=true)`, puis commente brièvement ce que tu vois."
-            : message.Trim();
-        string fullText = $"{BuildVoiceContextNote()}\n{prompt}";
+        string fullText = string.IsNullOrWhiteSpace(message)
+            ? "[Bouton Photo tablette — ACTION OBLIGATOIRE] " +
+              "Ne réponds PAS seulement par une phrase ! Tu DOIS appeler ton outil de génération/édition d'image IA sur la photo ci-jointe avant de répondre : " +
+              "1) Si la photo montre un DESSIN tenu à la main ou sur feuille : extrais UNIQUEMENT le dessin recadré et redressé sur une feuille blanche propre, " +
+              "retire complètement les mains, la personne et tout décor en fond, et nettoie au mieux les ombres, plis et reflets en gardant fidèlement les traits et couleurs réels (sans rien inventer). " +
+              "2) Sinon (objet, scène) : améliore la netteté, la lumière et les couleurs fidèlement sans rien inventer. " +
+              "3) Dès que l'image améliorée est générée, appelle OBLIGATOIREMENT l'outil local `ui.show_image(url=<chemin_image_ameliorée>, keep_open=true, caption=\"Photo améliorée\")` " +
+              "pour l'afficher en grand sur la tablette, puis dis en 1 phrase joyeuse (en français, style Patate 7 ans, zéro chemin/URL/base64) ce que tu vois !"
+            : $"{BuildVoiceContextNote()}\n{message.Trim()}";
         var items = new List<object>(2)
         {
             new { type = "text", text = fullText },
@@ -1429,11 +1434,14 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 {
                     try
                     {
+                        bool keepOpenGenerated = capturedPath.Contains("media-generation", StringComparison.OrdinalIgnoreCase)
+                            || capturedPath.Contains("imagine_media", StringComparison.OrdinalIgnoreCase);
                         using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(new
                         {
                             url = capturedPath,
                             caption = capturedCaption,
                             duration_seconds = 14.0,
+                            keep_open = keepOpenGenerated,
                         }));
                         await _tools.TryExecuteAsync("ui.show_image", doc.RootElement, _cts.Token).ConfigureAwait(false);
                     }
