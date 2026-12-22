@@ -32,6 +32,7 @@ internal sealed record MuseCameraCaptureResult(byte[] JpegBytes, string Facing, 
 /// </summary>
 internal sealed class MuseDeviceTools
 {
+    internal const string GameAppPrefix = "patate-";
     private const int MaxAppHtmlBytes = 256 * 1024;
     private const int MaxImageBytes = 12 * 1024 * 1024;
     private const int MaxVideoBytes = 32 * 1024 * 1024;
@@ -57,24 +58,36 @@ internal sealed class MuseDeviceTools
     private readonly MuseImagePrinter _printer;
     private readonly MuseChromecastClient _cast;
     private readonly MuseAndroidTvAdbClient _adb;
+    private readonly MuseSamsungTvClient _samsung;
+    private readonly MuseImacClient _imac;
     private readonly MuseInboxStore _inbox;
     private readonly MuseSpotifyClient _spotify;
     private readonly object _unoLock = new();
+    private readonly object _currentAppLock = new();
+    private string? _currentAppSlug;
+    private bool _interactiveWebAppOpen; // webapp/jeu interactif à l'écran : tête immobile (voir IsInteractiveWebAppOpenAsync)
+    private bool _settingsOpen; // panneau Réglages ouvert (repli si SettingsOpenProvider absent)
     private readonly object _lastImageLock = new();
     private byte[]? _lastDisplayedImageBytes;
     private string? _lastDisplayedImageCaption;
 
+    public MuseHeadController Head => _head;
     public MuseRoutineStore Routines => _routines;
     public MuseUrlSafetyFilter UrlFilter => _urlFilter;
     public MuseImagePrinter Printer => _printer;
     public MuseChromecastClient Chromecast => _cast;
     public MuseAndroidTvAdbClient AndroidTvAdb => _adb;
+    public MuseSamsungTvClient SamsungTv => _samsung;
+    public MuseImacClient Imac => _imac;
     public MuseInboxStore Inbox => _inbox;
     public MuseSpotifyClient Spotify => _spotify;
 
     /// <summary>Fournisseurs optionnels branchés par MuseTabletForm sur MuseWebAppOverlay pour diagnostiquer les mini-apps.</summary>
     public Func<int, CancellationToken, Task<MuseWebDiagnostics?>>? WebInitialDiagnosticsWaiter { get; set; }
     public Func<bool, CancellationToken, Task<MuseWebDiagnostics?>>? WebDiagnosticsProvider { get; set; }
+
+    /// <summary>Fournisseur optionnel branché par MuseTabletForm : le panneau Réglages est-il ouvert ? (garde tête immobile)</summary>
+    public Func<bool>? SettingsOpenProvider { get; set; }
 
     private static readonly Lazy<IReadOnlyList<byte[]>> EmbeddedProutSamples = new(LoadEmbeddedProutSamples);
     private int _lastProutIndex = -1;
@@ -110,6 +123,8 @@ internal sealed class MuseDeviceTools
         MuseImagePrinter? imagePrinter = null,
         MuseChromecastClient? chromecastClient = null,
         MuseAndroidTvAdbClient? androidTvAdbClient = null,
+        MuseSamsungTvClient? samsungTvClient = null,
+        MuseImacClient? imacClient = null,
         MuseInboxStore? inboxStore = null,
         MuseSpotifyClient? spotifyClient = null)
     {
@@ -129,6 +144,8 @@ internal sealed class MuseDeviceTools
         _printer = imagePrinter ?? new MuseImagePrinter();
         _cast = chromecastClient ?? new MuseChromecastClient();
         _adb = androidTvAdbClient ?? new MuseAndroidTvAdbClient(stateDir);
+        _samsung = samsungTvClient ?? new MuseSamsungTvClient(stateDir);
+        _imac = imacClient ?? new MuseImacClient(stateDir);
         _inbox = inboxStore ?? new MuseInboxStore(stateDir);
         _spotify = spotifyClient ?? new MuseSpotifyClient(stateDir, rng: _rng);
     }
@@ -243,7 +260,15 @@ internal sealed class MuseDeviceTools
             case "ui.list_apps":
                 return HandleUiListApps();
 
+            case "ui.show_games":
+                return HandleUiShowGames();
+
+            case "ui.delete_app":
+                return HandleUiDeleteApp(paramsEl);
+
             case "ui.close":
+                SetCurrentAppSlug(null);
+                SetInteractiveWebAppOpen(false);
                 WebAppCloseRequested?.Invoke();
                 return Ok(new Dictionary<string, object?>
                 {
@@ -270,6 +295,18 @@ internal sealed class MuseDeviceTools
 
             case "tv.launch_show":
                 return await HandleTvLaunchShowAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "tv.switch_input":
+                return await HandleTvSwitchInputAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "tv.launch_app":
+                return await HandleTvLaunchAppAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "game.play_roblox":
+                return await HandlePlayRobloxAsync(ct).ConfigureAwait(false);
+
+            case "game.play_switch":
+                return await HandlePlaySwitchAsync(ct).ConfigureAwait(false);
 
             case "inbox.add":
                 return HandleInboxAdd(paramsEl);
@@ -333,6 +370,7 @@ internal sealed class MuseDeviceTools
             {
                 string? tab = ReadString(paramsEl, "tab")?.Trim().ToLowerInvariant();
                 if (tab is not ("audio" or "stt" or "routines" or "spotify")) tab = null;
+                SetSettingsOpen(true);
                 SettingsRequested?.Invoke(tab);
                 string desc = tab switch
                 {
@@ -926,6 +964,222 @@ internal sealed class MuseDeviceTools
         return await _adb.LaunchStreamingUrlAsync(target.Name, target.IpAddress, url, platformHint, title, ct).ConfigureAwait(false);
     }
 
+    // --- TV Samsung Frame (entrées HDMI) + lancement d'apps Google TV + jeux iMac ---
+
+    internal static bool TryParseHdmiInput(string? raw, out int hdmi)
+    {
+        hdmi = 0;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string normalized = raw.Trim().ToLowerInvariant().Replace(" ", "", StringComparison.Ordinal);
+        if (normalized.StartsWith("hdmi", StringComparison.Ordinal)) normalized = normalized[4..].TrimStart('_', '-');
+        if (int.TryParse(normalized, out int n) && n is >= 1 and <= 4)
+        {
+            hdmi = n;
+            return true;
+        }
+        return false;
+    }
+
+    private async Task<(MuseCastDevice? Target, IReadOnlyList<MuseCastDevice> Devices)> ResolveTvDeviceAsync(string? deviceQuery, CancellationToken ct)
+    {
+        IReadOnlyList<MuseCastDevice> devices = await _cast.DiscoverDevicesAsync(forceRefresh: false, ct).ConfigureAwait(false);
+        MuseCastDevice? target = MuseChromecastClient.ResolveDevice(devices, deviceQuery);
+        if (target is null && !string.IsNullOrWhiteSpace(deviceQuery))
+        {
+            devices = await _cast.DiscoverDevicesAsync(forceRefresh: true, ct).ConfigureAwait(false);
+            target = MuseChromecastClient.ResolveDevice(devices, deviceQuery);
+        }
+        return (target, devices);
+    }
+
+    private async Task<MuseCastDevice?> ResolveFrameDeviceAsync(CancellationToken ct)
+    {
+        IReadOnlyList<MuseCastDevice> devices = await _cast.DiscoverDevicesAsync(forceRefresh: false, ct).ConfigureAwait(false);
+        MuseCastDevice? frame = devices.FirstOrDefault(d => d.Name.Contains("Frame", StringComparison.OrdinalIgnoreCase));
+        if (frame is null)
+        {
+            devices = await _cast.DiscoverDevicesAsync(forceRefresh: true, ct).ConfigureAwait(false);
+            frame = devices.FirstOrDefault(d => d.Name.Contains("Frame", StringComparison.OrdinalIgnoreCase));
+        }
+        return frame;
+    }
+
+    private static Dictionary<string, object?> GameStepsError(List<string> steps) => new()
+    {
+        ["ok"] = false,
+        ["error"] = string.Join(" ", steps),
+        ["steps"] = steps,
+    };
+
+    private async Task<Dictionary<string, object?>> HandleTvSwitchInputAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        int hdmi;
+        string? rawInput = ReadString(paramsEl, "input");
+        if (!TryParseHdmiInput(rawInput, out hdmi) && ReadInt(paramsEl, "input") is { } n && n is >= 1 and <= 4)
+        {
+            hdmi = n;
+        }
+        else if (!TryParseHdmiInput(rawInput, out hdmi))
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = $"Entrée HDMI invalide : « {rawInput} » (attendu hdmi1, hdmi2, hdmi3 ou hdmi4).",
+            };
+        }
+
+        MuseCastDevice? frame = await ResolveFrameDeviceAsync(ct).ConfigureAwait(false);
+        if (frame is null)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "TV Samsung Frame introuvable sur le réseau (allume-la et vérifie qu'elle est sur le même Wi-Fi/LAN).",
+            };
+        }
+
+        MuseSamsungSwitchResult res = await _samsung.SwitchInputAsync(frame.IpAddress, hdmi, ct).ConfigureAwait(false);
+        if (!res.Ok)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = res.Message,
+                ["device"] = frame.Name,
+                ["ip"] = frame.IpAddress,
+                ["input"] = hdmi,
+            };
+        }
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = res.Message,
+            ["device"] = frame.Name,
+            ["ip"] = frame.IpAddress,
+            ["input"] = hdmi,
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleTvLaunchAppAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? deviceQuery = ReadString(paramsEl, "device") ?? ReadString(paramsEl, "tv") ?? "Télé du bas";
+        string? appRaw = ReadString(paramsEl, "app") ?? ReadString(paramsEl, "package") ?? ReadString(paramsEl, "application");
+        string? packageName = MuseAndroidTvAdbClient.ResolveTvAppPackage(appRaw);
+        if (packageName is null)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = $"Application inconnue : « {appRaw} ». Applications connues : moonlight, steamlink, youtube, netflix, crunchyroll (ou package Android complet).",
+            };
+        }
+
+        (MuseCastDevice? target, IReadOnlyList<MuseCastDevice> devices) = await ResolveTvDeviceAsync(deviceQuery, ct).ConfigureAwait(false);
+        if (target is null)
+        {
+            string names = devices.Count > 0 ? string.Join(", ", devices.Select(d => d.Name)) : "aucune";
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = $"TV « {deviceQuery} » introuvable. TV disponibles : {names}.",
+            };
+        }
+
+        MuseTvLaunchResult res = await _adb.LaunchAppAsync(target.Name, target.IpAddress, packageName, appRaw, ct).ConfigureAwait(false);
+        if (!res.Ok)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = res.Message,
+                ["device"] = target.Name,
+                ["ip"] = target.IpAddress,
+                ["package"] = packageName,
+            };
+        }
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = res.Message,
+            ["device"] = target.Name,
+            ["ip"] = target.IpAddress,
+            ["package"] = packageName,
+            ["app"] = appRaw,
+        });
+    }
+
+    /// <summary>
+    /// Roblox : lance/vérifie Roblox sur l'iMac (SSH), puis bascule la Frame
+    /// Samsung sur HDMI2 (entrée de l'iMac, confirmée par l'utilisateur).
+    /// Échec rapide sans basculer si l'iMac/Roblox n'est pas prêt.
+    /// </summary>
+    private async Task<Dictionary<string, object?>> HandlePlayRobloxAsync(CancellationToken ct)
+    {
+        var steps = new List<string>();
+        MuseImacResult imac = await _imac.EnsureRobloxAsync(ct).ConfigureAwait(false);
+        steps.Add($"iMac : {imac.Message}");
+        if (!imac.Ok) return GameStepsError(steps);
+
+        MuseCastDevice? frame = await ResolveFrameDeviceAsync(ct).ConfigureAwait(false);
+        if (frame is null)
+        {
+            steps.Add("Samsung Frame introuvable sur le réseau (TV non basculée).");
+            return GameStepsError(steps);
+        }
+        MuseSamsungSwitchResult sw = await _samsung.SwitchInputAsync(frame.IpAddress, 2, ct).ConfigureAwait(false);
+        steps.Add(sw.Message);
+        if (!sw.Ok) return GameStepsError(steps);
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = string.Join(" ", steps),
+            ["steps"] = steps,
+            ["device"] = frame.Name,
+            ["input"] = 2,
+        });
+    }
+
+    /// <summary>
+    /// Switch : lance la source sur l'iMac (Sunshine par défaut), lance
+    /// Moonlight sur la Google TV « Télé du bas » (ADB), puis bascule la
+    /// Frame sur HDMI1 (entrée de la Google TV, confirmée par l'utilisateur ;
+    /// le CEC peut déjà l'avoir fait, on s'en assure explicitement).
+    /// </summary>
+    private async Task<Dictionary<string, object?>> HandlePlaySwitchAsync(CancellationToken ct)
+    {
+        var steps = new List<string>();
+        MuseImacResult imac = await _imac.EnsureSwitchSourceAsync(ct).ConfigureAwait(false);
+        steps.Add($"iMac (source Switch) : {imac.Message}");
+        if (!imac.Ok) return GameStepsError(steps);
+
+        (MuseCastDevice? streamer, IReadOnlyList<MuseCastDevice> devices) = await ResolveTvDeviceAsync("Télé du bas", ct).ConfigureAwait(false);
+        if (streamer is null)
+        {
+            string names = devices.Count > 0 ? string.Join(", ", devices.Select(d => d.Name)) : "aucune";
+            steps.Add($"Google TV « Télé du bas » introuvable (disponibles : {names}).");
+            return GameStepsError(steps);
+        }
+        MuseTvLaunchResult moon = await _adb.LaunchAppAsync(streamer.Name, streamer.IpAddress, "com.limelight", "Moonlight", ct).ConfigureAwait(false);
+        steps.Add(moon.Message);
+        if (!moon.Ok) return GameStepsError(steps);
+
+        MuseCastDevice? frame = await ResolveFrameDeviceAsync(ct).ConfigureAwait(false);
+        if (frame is null)
+        {
+            steps.Add("Samsung Frame introuvable sur le réseau (Moonlight lancé, entrée HDMI1 non confirmée).");
+            return GameStepsError(steps);
+        }
+        MuseSamsungSwitchResult sw = await _samsung.SwitchInputAsync(frame.IpAddress, 1, ct).ConfigureAwait(false);
+        steps.Add(sw.Message);
+        if (!sw.Ok) return GameStepsError(steps);
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = string.Join(" ", steps),
+            ["steps"] = steps,
+            ["device"] = streamer.Name,
+            ["input"] = 1,
+        });
+    }
+
     private async Task<Dictionary<string, object?>> HandleTvNowPlayingAsync(JsonElement paramsEl, CancellationToken ct)
     {
         string? deviceQuery = ReadString(paramsEl, "device") ?? ReadString(paramsEl, "tv");
@@ -1127,6 +1381,8 @@ internal sealed class MuseDeviceTools
         bool? explicitShuffle = ReadBool(paramsEl, "shuffle");
         bool shuffle = explicitShuffle ?? false;
         string? displayTitle = ReadString(paramsEl, "title");
+        int? resumePositionMs = null;
+        string? contextUriHint = null;
 
         if (string.IsNullOrWhiteSpace(rawUri) && !string.IsNullOrWhiteSpace(query))
         {
@@ -1145,18 +1401,32 @@ internal sealed class MuseDeviceTools
         }
         else if (string.IsNullOrWhiteSpace(rawUri))
         {
-            IReadOnlyList<string> defaults = _spotify.DefaultPlaylistUris;
-            if (defaults.Count == 0)
+            MuseSpotifyLastPlayed? lastMusic = _spotify.LastMusic;
+            if (lastMusic is not null && !string.IsNullOrWhiteSpace(lastMusic.Uri))
             {
-                return new Dictionary<string, object?>
-                {
-                    ["ok"] = false,
-                    ["error"] = "Aucune playlist par défaut configurée dans Paramètres → Spotify.",
-                };
+                rawUri = lastMusic.Uri;
+                contextUriHint = lastMusic.ContextUri;
+                resumePositionMs = lastMusic.GetResumePositionMs();
+                shuffle = explicitShuffle ?? false;
+                displayTitle ??= !string.IsNullOrWhiteSpace(lastMusic.Title)
+                    ? (!string.IsNullOrWhiteSpace(lastMusic.Subtitle) ? $"{lastMusic.Title} — {lastMusic.Subtitle}" : lastMusic.Title)
+                    : "Dernière musique";
             }
-            rawUri = defaults[_rng.Next(defaults.Count)];
-            shuffle = explicitShuffle ?? true;
-            displayTitle ??= "Playlist de Mayssam";
+            else
+            {
+                IReadOnlyList<string> defaults = _spotify.DefaultPlaylistUris;
+                if (defaults.Count == 0)
+                {
+                    return new Dictionary<string, object?>
+                    {
+                        ["ok"] = false,
+                        ["error"] = "Aucune playlist par défaut configurée dans Paramètres → Spotify.",
+                    };
+                }
+                rawUri = defaults[_rng.Next(defaults.Count)];
+                shuffle = explicitShuffle ?? true;
+                displayTitle ??= "Playlist de Mayssam";
+            }
         }
 
         // Playlists musique : aléatoire activé par défaut (sauf si shuffle=false explicite).
@@ -1166,7 +1436,10 @@ internal sealed class MuseDeviceTools
             shuffle = true;
         }
 
-        Dictionary<string, object?> res = await ExecuteSpotifyPlayWithTabletWakeAsync(rawUri, device, shuffle, displayTitle, ct).ConfigureAwait(false);
+        Dictionary<string, object?> res = await ExecuteSpotifyPlayWithTabletWakeAsync(
+            rawUri, device, shuffle, displayTitle, ct,
+            positionMs: resumePositionMs,
+            contextUriHint: contextUriHint).ConfigureAwait(false);
         if (res.TryGetValue("ok", out object? okObj) && okObj is true)
         {
             _spotifyStoryModeActive = false;
@@ -1190,20 +1463,42 @@ internal sealed class MuseDeviceTools
         string? topic = ReadString(paramsEl, "topic") ?? ReadString(paramsEl, "query") ?? ReadString(paramsEl, "subject");
         string? device = ReadString(paramsEl, "device");
 
-        MuseSpotifyItem? story = await _spotify.FindKidStoryAsync(topic, ct).ConfigureAwait(false);
-        if (story is null)
+        string storyUri;
+        string? showUriHint;
+        string label;
+        int? resumePositionMs = null;
+
+        if (string.IsNullOrWhiteSpace(topic) && _spotify.LastStory is { Uri.Length: > 0 } lastStory)
         {
-            return new Dictionary<string, object?>
+            storyUri = lastStory.Uri;
+            showUriHint = lastStory.ShowUri;
+            resumePositionMs = lastStory.GetResumePositionMs();
+            label = !string.IsNullOrWhiteSpace(lastStory.Title)
+                ? (!string.IsNullOrWhiteSpace(lastStory.Subtitle) ? $"{lastStory.Title} ({lastStory.Subtitle})" : lastStory.Title)
+                : "Dernière histoire";
+        }
+        else
+        {
+            MuseSpotifyItem? story = await _spotify.FindKidStoryAsync(topic, ct).ConfigureAwait(false);
+            if (story is null)
             {
-                ["ok"] = false,
-                ["error"] = string.IsNullOrWhiteSpace(topic)
-                    ? "Je n'ai pas trouvé d'histoire enfant sur Spotify Podcasts."
-                    : $"Je n'ai pas trouvé d'histoire sur « {topic} » sur Spotify Podcasts.",
-            };
+                return new Dictionary<string, object?>
+                {
+                    ["ok"] = false,
+                    ["error"] = string.IsNullOrWhiteSpace(topic)
+                        ? "Je n'ai pas trouvé d'histoire enfant sur Spotify Podcasts."
+                        : $"Je n'ai pas trouvé d'histoire sur « {topic} » sur Spotify Podcasts.",
+                };
+            }
+            storyUri = story.Uri;
+            showUriHint = story.ShowUri;
+            label = string.IsNullOrWhiteSpace(story.Subtitle) ? story.Name : $"{story.Name} ({story.Subtitle})";
         }
 
-        string label = string.IsNullOrWhiteSpace(story.Subtitle) ? story.Name : $"{story.Name} ({story.Subtitle})";
-        Dictionary<string, object?> res = await ExecuteSpotifyPlayWithTabletWakeAsync(story.Uri, device, shuffle: false, label, ct, showUriHint: story.ShowUri).ConfigureAwait(false);
+        Dictionary<string, object?> res = await ExecuteSpotifyPlayWithTabletWakeAsync(
+            storyUri, device, shuffle: false, label, ct,
+            showUriHint: showUriHint,
+            positionMs: resumePositionMs).ConfigureAwait(false);
         if (res.TryGetValue("ok", out object? okObj) && okObj is true)
         {
             _spotifyStoryModeActive = true;
@@ -1219,9 +1514,11 @@ internal sealed class MuseDeviceTools
         bool shuffle,
         string? displayTitle,
         CancellationToken ct,
-        string? showUriHint = null)
+        string? showUriHint = null,
+        int? positionMs = null,
+        string? contextUriHint = null)
     {
-        MuseSpotifyActionResult res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct, showUriHint).ConfigureAwait(false);
+        MuseSpotifyActionResult res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct, showUriHint, positionMs, contextUriHint).ConfigureAwait(false);
         if (res.Ok && res.NeedsTabletPlayer)
         {
             _spotify.EnsureLoopbackServerStarted();
@@ -1235,7 +1532,7 @@ internal sealed class MuseDeviceTools
                     ["error"] = "Le lecteur Spotify sur la tablette n'a pas pu s'initialiser à temps (vérifie la connexion Spotify Premium).",
                 };
             }
-            res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct, showUriHint).ConfigureAwait(false);
+            res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct, showUriHint, positionMs, contextUriHint).ConfigureAwait(false);
             // Spotify Connect met parfois ~500 ms à enregistrer le nouveau deviceId côté cloud après l'événement SDK `ready`
             if (res.NeedsTabletPlayer || !res.Ok)
             {
@@ -1244,7 +1541,7 @@ internal sealed class MuseDeviceTools
                 {
                     _spotify.NotifyTabletPlayerReady(readyId);
                 }
-                res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct, showUriHint).ConfigureAwait(false);
+                res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct, showUriHint, positionMs, contextUriHint).ConfigureAwait(false);
             }
         }
 
@@ -1424,6 +1721,8 @@ internal sealed class MuseDeviceTools
             savedSlug = SaveAppFile(saveAs, html);
         }
 
+        SetCurrentAppSlug(savedSlug);
+        SetInteractiveWebAppOpen(true);
         WebAppRequested?.Invoke(new MuseWebAppRequest(title, html));
         var payload = new Dictionary<string, object?>
         {
@@ -1455,6 +1754,7 @@ internal sealed class MuseDeviceTools
         }
 
         string title = ReadString(paramsEl, "title") ?? verdict.Host ?? "Site Web";
+        SetInteractiveWebAppOpen(true);
         WebUrlRequested?.Invoke(new MuseWebUrlRequest(verdict.NormalizedUrl, title));
 
         var payload = new Dictionary<string, object?>
@@ -1603,6 +1903,8 @@ internal sealed class MuseDeviceTools
         }
 
         string title = ReadString(paramsEl, "title") ?? slug.Replace('-', ' ');
+        SetCurrentAppSlug(slug);
+        SetInteractiveWebAppOpen(true);
         WebAppRequested?.Invoke(new MuseWebAppRequest(title, html));
         var payload = new Dictionary<string, object?>
         {
@@ -1627,6 +1929,396 @@ internal sealed class MuseDeviceTools
         {
             ["apps"] = names,
             ["count"] = names.Count,
+        });
+    }
+
+    /// <summary>Slugs des webapps du menu Jeux : uniquement les fichiers préfixés « patate- » (règle codée en dur).</summary>
+    internal List<string> ListGameSlugs()
+    {
+        var names = new List<string>();
+        if (Directory.Exists(_appsDir))
+        {
+            foreach (string file in Directory.GetFiles(_appsDir, "*.html").OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                string slug = Path.GetFileNameWithoutExtension(file);
+                if (slug.StartsWith(GameAppPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    names.Add(slug);
+                }
+            }
+        }
+        return names;
+    }
+
+    /// <summary>Ouvre le menu 🎮 Jeux (webapps « patate-* » uniquement) via WebAppRequested ; utilisé par l'outil ui.show_games et l'icône en haut à droite.</summary>
+    public IReadOnlyList<string> ShowGamesMenu()
+    {
+        SetCurrentAppSlug(null);
+        var slugs = ListGameSlugs();
+        string menuHtml = BuildGamesMenuHtml(slugs);
+        SetInteractiveWebAppOpen(true);
+        WebAppRequested?.Invoke(new MuseWebAppRequest("Jeux de Patate", menuHtml));
+        return slugs;
+    }
+
+    private Dictionary<string, object?> HandleUiShowGames()
+    {
+        var games = ShowGamesMenu();
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = games.Count > 0
+                ? $"Menu des jeux affiché ({games.Count} jeu(x) « patate-* ») sur la tablette."
+                : "Menu des jeux affiché (aucun jeu « patate-* » pour l'instant).",
+            ["games"] = games.ToList(),
+            ["count"] = games.Count,
+        });
+    }
+
+    private string BuildGamesMenuHtml(IReadOnlyList<string> slugs)
+    {
+        var sb = new StringBuilder();
+        sb.Append("<!DOCTYPE html><html lang=\"fr\"><head><meta charset=\"utf-8\">");
+        sb.Append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,user-scalable=no\"><title>Jeux de Patate</title><style>");
+        sb.Append("*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html{height:100%;background:#141826}body{margin:0;min-height:100vh;font-family:'Segoe UI',system-ui,sans-serif;background:linear-gradient(160deg,#10121f,#241a3d);color:#f5f0ff;padding:18px}");
+        sb.Append("h1{margin:4px 0 6px;font-size:34px;text-align:center;color:#ffe9c4}.sub{text-align:center;font-size:18px;font-weight:700;color:#cbb8e8;margin-bottom:16px}");
+        sb.Append("#games{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px;max-width:1000px;margin:0 auto}");
+        sb.Append("button.game{background:#22263f;border:4px solid #ffb347;border-radius:22px;padding:14px 12px 18px;cursor:pointer;font-family:inherit;box-shadow:0 6px 18px rgba(0,0,0,.45)}button.game:active{transform:scale(.97)}");
+        sb.Append(".game-img{line-height:0}.game-img svg{width:92px;height:92px}.game-img img{width:100%;height:150px;object-fit:cover;border-radius:14px;display:block}.n{font-size:22px;font-weight:800;color:#ffe9c4;margin-top:10px}");
+        sb.Append(".empty{max-width:620px;margin:30px auto;background:#22263f;color:#f5f0ff;border:4px dashed #8a6ab8;border-radius:22px;padding:26px;text-align:center;font-size:21px;font-weight:700;line-height:1.4}");
+        sb.Append("</style></head><body><h1>🎮 Jeux de Patate</h1><div class=\"sub\">Touche un jeu pour jouer !</div>");
+        if (slugs.Count == 0)
+        {
+            sb.Append("<div class=\"empty\">😴 Aucun jeu pour l'instant…<br>Demande à Patate d'en créer un !</div>");
+        }
+        else
+        {
+            sb.Append("<div id=\"games\">");
+            foreach (string slug in slugs)
+            {
+                string title = System.Net.WebUtility.HtmlEncode(ReadGameTitle(slug));
+                sb.Append("<button class=\"game\" onclick=\"try{window.patate&&patate.action('open_game',{name:'" + slug + "'})}catch(e){}\">");
+                sb.Append("<div class=\"game-img\">" + GameMenuImageForSlug(slug) + "</div><div class=\"n\">" + title + "</div></button>");
+            }
+            sb.Append("</div>");
+        }
+        sb.Append("</body></html>");
+        return sb.ToString();
+    }
+
+    private string ReadGameTitle(string slug)
+    {
+        try
+        {
+            string path = Path.Combine(_appsDir, slug + ".html");
+            if (File.Exists(path))
+            {
+                string? t = ExtractHtmlTitle(File.ReadAllText(path, Encoding.UTF8));
+                if (!string.IsNullOrWhiteSpace(t)) return t;
+            }
+        }
+        catch
+        {
+        }
+        return PrettifyGameSlug(slug);
+    }
+
+    internal static string? ExtractHtmlTitle(string? html)
+    {
+        if (string.IsNullOrWhiteSpace(html)) return null;
+        string head = html.Length > 8192 ? html[..8192] : html;
+        var m = Regex.Match(head, "<title[^>]*>(.*?)</title>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        if (!m.Success) return null;
+        string t = Regex.Replace(System.Net.WebUtility.HtmlDecode(m.Groups[1].Value).Trim(), @"\s+", " ");
+        return t.Length == 0 ? null : t;
+    }
+
+    internal static string PrettifyGameSlug(string slug)
+    {
+        string s = slug.StartsWith(GameAppPrefix, StringComparison.OrdinalIgnoreCase) ? slug[GameAppPrefix.Length..] : slug;
+        s = s.Replace('-', ' ').Trim();
+        if (s.Length == 0) return "Jeu";
+        return char.ToUpperInvariant(s[0]) + s[1..];
+    }
+
+    internal static string GameEmojiForSlug(string slug)
+    {
+        string s = slug.ToLowerInvariant();
+        if (s.Contains("recipe") || s.Contains("magic") || s.Contains("cuisine") || s.Contains("food") || s.Contains("manger")) return "🍳";
+        if (s.Contains("runner") || s.Contains("poop") || s.Contains("course")) return "🏃";
+        if (s.Contains("memory") || s.Contains("memoire")) return "🃏";
+        if (s.Contains("color") || s.Contains("dessin") || s.Contains("colour")) return "🎨";
+        if (s.Contains("piano") || s.Contains("musique") || s.Contains("music")) return "🎹";
+        return "🎲";
+    }
+
+    /// <summary>Illustration SVG intégrée (aucun asset externe) affichée sur la carte du jeu dans le menu 🎮, à la place de l'emoji.</summary>
+    internal static string GameMenuImageForSlug(string slug)
+    {
+        string s = slug.ToLowerInvariant();
+        if (s.Contains("angry") || s.Contains("bird") || s.Contains("oiseau") || s.Contains("colere"))
+        {
+            if (GamePhotoDataUri("patate-angry-birds") is { } angryPhoto) return $"<img src=\"{angryPhoto}\" alt=\"Angry Birds\">";
+            return """
+                <svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Oiseau en colère"><path d="M14 58 L28 50 L16 44 Z" fill="#8e1414"/><ellipse cx="42" cy="14" rx="5" ry="13" fill="#b71c1c" transform="rotate(-18 42 14)"/><ellipse cx="56" cy="12" rx="5" ry="14" fill="#b71c1c" transform="rotate(8 56 12)"/><circle cx="50" cy="56" r="35" fill="#e53935"/><ellipse cx="50" cy="70" rx="20" ry="15" fill="#ffecb3"/><circle cx="40" cy="50" r="8.5" fill="#ffffff"/><circle cx="61" cy="50" r="8.5" fill="#ffffff"/><circle cx="43" cy="52" r="3.6" fill="#212121"/><circle cx="58" cy="52" r="3.6" fill="#212121"/><path d="M29 39 L46 47" stroke="#212121" stroke-width="5.5" stroke-linecap="round"/><path d="M71 39 L54 47" stroke="#212121" stroke-width="5.5" stroke-linecap="round"/><path d="M41 60 L60 60 L50.5 72 Z" fill="#ffb300" stroke="#ef6c00" stroke-width="2" stroke-linejoin="round"/></svg>
+                """;
+        }
+        if (s.Contains("recipe") || s.Contains("magic") || s.Contains("cuisine") || s.Contains("food") || s.Contains("manger"))
+        {
+            if (GamePhotoDataUri("patate-magic-recipe") is { } recipePhoto) return $"<img src=\"{recipePhoto}\" alt=\"Recette magique\">";
+            return """
+                <svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Marmite magique"><path d="M38 34 q4 -10 0 -18 M52 34 q5 -11 0 -20 M66 34 q4 -10 0 -18" fill="none" stroke="#90a4ae" stroke-width="4" stroke-linecap="round"/><path d="M20 54 L80 54 L74 85 Q72 94 62 94 L38 94 Q28 94 26 85 Z" fill="#37474f"/><ellipse cx="50" cy="54" rx="30" ry="7" fill="#ff9800"/><path d="M20 60 q-8 4 -4 12 M80 60 q8 4 4 12" fill="none" stroke="#37474f" stroke-width="5" stroke-linecap="round"/><path d="M70 30 L78 38 L76 50 L68 42 Z" fill="#8d6e63"/><path d="M84 18 l2.5 6 6 -2.5 -4 5.5 6 2.5 -6.5 1 1 6.5 -5 -4.5 -5 4.5 1 -6.5 -6.5 -1 6 -2.5 -4 -5.5 6 2.5 Z" fill="#ffd54f"/></svg>
+                """;
+        }
+        if (s.Contains("runner") || s.Contains("poop") || s.Contains("course"))
+        {
+            if (GamePhotoDataUri("patate-runner") is { } runnerPhoto) return $"<img src=\"{runnerPhoto}\" alt=\"Patate Runner\">";
+            return """
+                <svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Course"><path d="M8 38 h18 M4 52 h22 M10 66 h16" stroke="#42a5f5" stroke-width="5" stroke-linecap="round"/><path d="M46 74 L30 90" stroke="#6d4c41" stroke-width="7" stroke-linecap="round"/><path d="M58 72 L74 82 L84 90" stroke="#6d4c41" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><ellipse cx="52" cy="52" rx="21" ry="27" fill="#f5c86b"/><path d="M34 44 Q52 30 70 44 L70 36 Q52 22 34 36 Z" fill="#e53935"/><circle cx="45" cy="53" r="3.2" fill="#212121"/><circle cx="60" cy="53" r="3.2" fill="#212121"/><path d="M45 64 Q52 70 60 64" fill="none" stroke="#6d4c41" stroke-width="3.5" stroke-linecap="round"/><path d="M36 58 L22 66 M68 58 L82 50" stroke="#6d4c41" stroke-width="6" stroke-linecap="round"/><circle cx="52" cy="78" r="7" fill="#ffd54f" stroke="#ef6c00" stroke-width="2.5"/></svg>
+                """;
+        }
+        if (s.Contains("memory") || s.Contains("memoire"))
+        {
+            return """
+                <svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Cartes mémoire"><rect x="16" y="24" width="42" height="58" rx="7" fill="#7e57c2" transform="rotate(-9 37 53)"/><rect x="44" y="18" width="42" height="58" rx="7" fill="#26a69a" transform="rotate(9 65 47)"/><path d="M26 42 l3 7 7 1 -5 5 1 7 -6 -3.5 -6 3.5 1 -7 -5 -5 7 -1 Z" fill="#ffd54f"/><path d="M65 36 c-3 -6 -12 -4 -12 3 0 5 6 8 12 13 6 -5 12 -8 12 -13 0 -7 -9 -9 -12 -3 Z" fill="#ef5350"/></svg>
+                """;
+        }
+        if (s.Contains("color") || s.Contains("dessin") || s.Contains("colour"))
+        {
+            return """
+                <svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Palette de dessin"><path d="M50 84 C25 84 16 66 22 50 C27 36 40 34 48 40 C58 33 74 40 78 52 C82 64 74 70 64 70 C56 70 54 78 50 84 Z" fill="#a1887f"/><circle cx="36" cy="52" r="6" fill="#e53935"/><circle cx="52" cy="46" r="6" fill="#fdd835"/><circle cx="66" cy="52" r="6" fill="#1e88e5"/><circle cx="44" cy="64" r="6" fill="#43a047"/><path d="M70 30 L86 14 L92 22 L76 40 Z" fill="#8d6e63"/><path d="M86 14 L94 6 L98 12 L90 22 Z" fill="#fdd835"/></svg>
+                """;
+        }
+        if (s.Contains("piano") || s.Contains("musique") || s.Contains("music"))
+        {
+            return """
+                <svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Piano"><rect x="14" y="30" width="72" height="52" rx="6" fill="#263238"/><rect x="19" y="52" width="62" height="28" fill="#ffffff"/><path d="M30 52 v28 M42 52 v28 M54 52 v28 M66 52 v28" stroke="#b0bec5" stroke-width="2.5"/><rect x="27" y="52" width="8" height="17" fill="#263238"/><rect x="39" y="52" width="8" height="17" fill="#263238"/><rect x="58" y="52" width="8" height="17" fill="#263238"/><rect x="70" y="52" width="8" height="17" fill="#263238"/><path d="M58 38 v-18 l16 -4 v18" fill="none" stroke="#7e57c2" stroke-width="4" stroke-linejoin="round"/><circle cx="53" cy="38" r="6" fill="#7e57c2"/><circle cx="74" cy="34" r="6" fill="#7e57c2"/></svg>
+                """;
+        }
+        return """
+            <svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Dé de jeu"><rect x="22" y="22" width="56" height="56" rx="12" fill="#ffffff" stroke="#ef5350" stroke-width="5"/><circle cx="38" cy="38" r="6.5" fill="#ef5350"/><circle cx="62" cy="38" r="6.5" fill="#ef5350"/><circle cx="50" cy="50" r="6.5" fill="#42a5f5"/><circle cx="38" cy="62" r="6.5" fill="#ef5350"/><circle cx="62" cy="62" r="6.5" fill="#ef5350"/><path d="M82 14 l2 5 5 2 -5 2 -2 5 -2 -5 -5 -2 5 -2 Z" fill="#ffd54f"/></svg>
+            """;
+    }
+
+    private static readonly Lazy<IReadOnlyDictionary<string, string>> EmbeddedGamePhotos = new(LoadEmbeddedGamePhotos);
+
+    /// <summary>Data URI des vignettes photo embarquées (Assets/games/*.jpg), par nom de fichier sans extension. Vide si les ressources sont absentes.</summary>
+    private static string? GamePhotoDataUri(string fileStem)
+    {
+        return EmbeddedGamePhotos.Value.TryGetValue(fileStem, out string? uri) ? uri : null;
+    }
+
+    private static IReadOnlyDictionary<string, string> LoadEmbeddedGamePhotos()
+    {
+        var photos = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            Assembly asm = typeof(MuseDeviceTools).Assembly;
+            const string prefix = "MuseTablet.Games.";
+            foreach (string resName in asm.GetManifestResourceNames())
+            {
+                if (!resName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                string fileName = resName[prefix.Length..];
+                string stem = Path.GetFileNameWithoutExtension(fileName);
+                using Stream? stream = asm.GetManifestResourceStream(resName);
+                if (stream is null || stem.Length == 0) continue;
+                using var ms = new MemoryStream();
+                stream.CopyTo(ms);
+                if (ms.Length > 0)
+                {
+                    photos[stem] = "data:image/jpeg;base64," + Convert.ToBase64String(ms.ToArray());
+                }
+            }
+        }
+        catch
+        {
+        }
+        return photos;
+    }
+
+    /// <summary>Valide un slug de jeu : sanitizé façon save_app ET préfixé « patate- » (rechute traversal impossible, les séparateurs sont retirés par la sanitisation).</summary>
+    internal static bool TryParseGameSlug(string? raw, out string slug)
+    {
+        slug = SanitizeAppSlug(raw ?? string.Empty);
+        return slug.StartsWith(GameAppPrefix, StringComparison.OrdinalIgnoreCase) && slug.Length > GameAppPrefix.Length;
+    }
+
+    /// <summary>Charge une webapp de jeu préfixée depuis le dossier apps (utilisé par l'action open_game du menu 🎮).</summary>
+    internal static bool TryLoadGameApp(string appsDirectory, string? rawName, out string slug, out string title, out string html)
+    {
+        slug = "";
+        title = "";
+        html = "";
+        if (!TryParseGameSlug(rawName, out slug)) return false;
+        string path = Path.Combine(appsDirectory, slug + ".html");
+        if (!File.Exists(path)) return false;
+        try
+        {
+            html = File.ReadAllText(path, Encoding.UTF8);
+        }
+        catch
+        {
+            return false;
+        }
+        title = ExtractHtmlTitle(html) ?? PrettifyGameSlug(slug);
+        return !string.IsNullOrWhiteSpace(html);
+    }
+
+    internal string? CurrentAppSlug
+    {
+        get { lock (_currentAppLock) return _currentAppSlug; }
+    }
+
+    internal void SetCurrentAppSlug(string? slug)
+    {
+        lock (_currentAppLock)
+        {
+            _currentAppSlug = string.IsNullOrWhiteSpace(slug) ? null : slug;
+        }
+    }
+
+    internal void NotifyWebAppClosed()
+    {
+        SetCurrentAppSlug(null);
+        SetInteractiveWebAppOpen(false);
+    }
+
+    private void SetInteractiveWebAppOpen(bool open)
+    {
+        lock (_currentAppLock) _interactiveWebAppOpen = open;
+    }
+
+    private void SetSettingsOpen(bool open)
+    {
+        lock (_currentAppLock) _settingsOpen = open;
+    }
+
+    /// <summary>Le panneau Réglages est-il ouvert ? Le fournisseur branché par le
+    /// formulaire (état réel du rendu) fait foi ; sinon le drapeau posé par ui.show_settings.</summary>
+    private bool IsSettingsOpenNow()
+    {
+        if (SettingsOpenProvider is not null)
+        {
+            try
+            {
+                bool open = SettingsOpenProvider();
+                SetSettingsOpen(open);
+                return open;
+            }
+            catch
+            {
+            }
+        }
+        lock (_currentAppLock) return _settingsOpen;
+    }
+
+    /// <summary>
+    /// Une webapp/jeu interactif est-il à l'écran ? Si le diagnostic overlay est
+    /// disponible (cas réel), son état fait foi (couvre les ouvertures hors tools,
+    /// p. ex. icônes du formulaire) ; sinon, le drapeau posé par les tools ui.*.
+    /// </summary>
+    private async Task<bool> IsInteractiveWebAppOpenAsync(CancellationToken ct)
+    {
+        if (WebDiagnosticsProvider is not null)
+        {
+            try
+            {
+                MuseWebDiagnostics? diag = await WebDiagnosticsProvider(false, ct).ConfigureAwait(false);
+                if (diag is not null)
+                {
+                    bool open = diag.Open
+                        && (string.Equals(diag.Mode, "html", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(diag.Mode, "url", StringComparison.OrdinalIgnoreCase));
+                    SetInteractiveWebAppOpen(open);
+                    return open;
+                }
+            }
+            catch
+            {
+            }
+        }
+        lock (_currentAppLock) return _interactiveWebAppOpen;
+    }
+
+    private Dictionary<string, object?> HeadBlockedByWebApp() => new()
+    {
+        ["ok"] = false,
+        ["error"] = "Webapp interactive ouverte à l'écran : ne bouge pas la tête tant qu'elle est affichée. Reste au repos actif (pitch +20°) pour que l'enfant puisse toucher l'écran sans que la tablette bouge. Les mouvements de tête reprendront quand la webapp sera fermée (ui.close).",
+    };
+
+    private Dictionary<string, object?> HeadBlockedBySettings() => new()
+    {
+        ["ok"] = false,
+        ["error"] = "Réglages ouverts à l'écran : ne bouge pas la tête tant qu'ils sont affichés. Reste au repos actif (pitch +20°) pour que l'enfant puisse toucher les réglages sans que la tablette bouge. Les mouvements de tête reprendront quand les réglages seront fermés.",
+    };
+
+    /// <summary>Validation stricte pour ui.delete_app : minuscules/digits/tirets uniquement, aucun séparateur ni « .. ».</summary>
+    internal static bool IsValidAppNameForDelete(string? rawName, out string slug)
+    {
+        slug = (rawName ?? string.Empty).Trim();
+        if (slug.Length == 0 || slug.Length > 48) return false;
+        if (slug.Contains("..", StringComparison.Ordinal)) return false;
+        foreach (char c in slug)
+        {
+            bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+            if (!ok) return false;
+        }
+        return slug[0] != '-' && slug[^1] != '-';
+    }
+
+    private Dictionary<string, object?> HandleUiDeleteApp(JsonElement paramsEl)
+    {
+        string? rawName = ReadString(paramsEl, "name");
+        if (string.IsNullOrWhiteSpace(rawName))
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "missing required parameter: name" };
+        }
+        if (!IsValidAppNameForDelete(rawName, out string slug))
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"invalid app name: {rawName} (allowed: lowercase letters, digits, hyphens)" };
+        }
+
+        bool wasOpen = string.Equals(CurrentAppSlug, slug, StringComparison.OrdinalIgnoreCase);
+        if (wasOpen)
+        {
+            SetCurrentAppSlug(null);
+            WebAppCloseRequested?.Invoke();
+        }
+
+        bool deleted = false;
+        try
+        {
+            string filePath = Path.Combine(_appsDir, slug + ".html");
+            if (File.Exists(filePath))
+            {
+                File.Delete(filePath);
+                deleted = true;
+            }
+
+            string dirPath = Path.Combine(_appsDir, slug);
+            if (Directory.Exists(dirPath))
+            {
+                string fullDir = Path.GetFullPath(dirPath);
+                string fullRoot = Path.GetFullPath(_appsDir);
+                if (!fullDir.StartsWith(fullRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"invalid app name: {rawName}" };
+                }
+                Directory.Delete(fullDir, recursive: true);
+                deleted = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"failed to delete app '{slug}': {ex.Message}" };
+        }
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = deleted ? $"Mini-app « {slug} » supprimée." : $"Mini-app « {slug} » déjà absente.",
+            ["name"] = slug,
+            ["deleted"] = deleted,
+            ["closed"] = wasOpen,
+            ["error_count"] = 0,
         });
     }
 
@@ -2257,6 +2949,14 @@ internal sealed class MuseDeviceTools
 
     private async Task<Dictionary<string, object?>> HandleHeadGestureAsync(JsonElement paramsEl, CancellationToken ct)
     {
+        if (IsSettingsOpenNow())
+        {
+            return HeadBlockedBySettings();
+        }
+        if (await IsInteractiveWebAppOpenAsync(ct).ConfigureAwait(false))
+        {
+            return HeadBlockedByWebApp();
+        }
         string? rawName = ReadString(paramsEl, "gesture") ?? ReadString(paramsEl, "name");
         if (!MuseHeadController.TryGetGesture(rawName, out MuseHeadGesture gesture))
         {
@@ -2299,6 +2999,14 @@ internal sealed class MuseDeviceTools
 
     private async Task<Dictionary<string, object?>> HandleHeadMoveAsync(JsonElement paramsEl, CancellationToken ct)
     {
+        if (IsSettingsOpenNow())
+        {
+            return HeadBlockedBySettings();
+        }
+        if (await IsInteractiveWebAppOpenAsync(ct).ConfigureAwait(false))
+        {
+            return HeadBlockedByWebApp();
+        }
         double? yaw = ReadDouble(paramsEl, "yaw");
         double? pitch = ReadDouble(paramsEl, "pitch");
         double? roll = ReadDouble(paramsEl, "roll");
@@ -2311,11 +3019,16 @@ internal sealed class MuseDeviceTools
             };
         }
 
-        MuseHeadCommandResult headRes = await _head.SendPoseAsync(yaw, pitch, roll, ct).ConfigureAwait(false);
+        // Pitch de head.move = décalage vertical DEPUIS le repos actif (+20°) :
+        // omis ou 0 -> reste au repos actif (tête relevée), négatif -> penche vers
+        // l'avant depuis le repos, positif -> encore plus vers le haut.
+        // (Le repos sommeil pitch 0 absolu se commande via le geste sleep.)
+        double sentPitch = MuseHeadController.ActiveRestPitchDeg + (pitch ?? 0);
+        MuseHeadCommandResult headRes = await _head.SendPoseAsync(yaw, sentPitch, roll, ct).ConfigureAwait(false);
         return Ok(new Dictionary<string, object?>
         {
             ["yaw"] = yaw,
-            ["pitch"] = pitch,
+            ["pitch"] = sentPitch,
             ["roll"] = roll,
             ["head_connected"] = headRes.Connected,
             ["target"] = headRes.Target,

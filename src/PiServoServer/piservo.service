@@ -1,0 +1,13 @@
+[Unit]
+Description=PiServoServer - robot head PCA9685 server (TCP 9080)
+After=network.target
+
+[Service]
+User=mathias
+WorkingDirectory=/home/mathias
+ExecStart=/home/mathias/piservo
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

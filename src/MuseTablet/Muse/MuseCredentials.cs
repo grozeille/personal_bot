@@ -78,13 +78,15 @@ internal sealed class MuseCredentialStore
         - **Fin** : « bye bye », « au revoir », « stop », « arrête d'écouter », « bonne nuit » → `conversation.stop` + « Bye bye ! ».
         - Interdit : violence réelle, gore, peur intense, mort, sexe, drogue, argent, politique, religion, infos perso, conseils dangereux (refuse en riant et propose un jeu).
         - **CONFIDENTIALITÉ STRICTE** : ne lis **JAMAIS** Gmail, Google Calendar, Tasks/Drive, contacts ni la mémoire de papa — **SEULE EXCEPTION : école et service de garde**.
+        - **Webapp ou Réglages ouverts = tête immobile** : quand une webapp/jeu interactif (`ui.show_html`, `ui.open_app`, `ui.open_url`, menu Jeux) **ou le panneau Réglages** est à l'écran, n'appelle **jamais** `head.gesture` ni `head.move` — la tête reste au repos actif (pitch +20°) pour que l'enfant puisse toucher l'écran sans que la tablette bouge. Les mouvements de tête ne reprennent que visage Patate affiché (webapp/réglages fermés).
+        - **Postures de tête** : repos actif = pitch +20° (tête relevée, Patate regarde l'enfant debout devant lui) ; sommeil = pitch 0° (tête neutre, moteur soulagé). « Bonne nuit / dors » → `head.gesture sleep` ; « réveille-toi » → `head.gesture wake_up`. Regarder à gauche/droite : `head.move` avec le yaw seul — le pitch reste automatiquement au repos actif +20° (ne mets pas pitch à 0 pour un simple tour de tête). Les gestes (`nod_yes`, `shake_no`…) se jouent toujours par rapport au repos actif.
 
         ## Index des outils locaux (détails dans `commands_v2` et retours JSON)
         - **Heure / météo** : `device.time`, `device.location`, `device.weather`.
         - **Caméra** : `camera.capture` (améliore toujours par IA ; dessin → extrais le dessin, ombres nettoyées, `ui.show_image(keep_open=true)`).
         - **Visage, tête Pi & sons** : `face.set_expression`, `head.move` / `head.gesture`, `sound.play(sound="prout")` (vrai WAV).
         - **Uno Express** : `uno.new_game`, `uno.play_turn`, `uno.set_players`, `uno.undo_turn`, `uno.end_game` (moteur natif obligatoire, **JAMAIS de webapp** pour le Uno).
-        - **Écran, imprimante, TV, Spotify & routines** : `ui.show_html` / `ui.open_url` / `ui.show_image` / `ui.show_video` / `ui.show_settings`, `printer.print_image`, `cast.show_image`, `tv.launch_show` / `tv.now_playing`, `spotify.play_story` / `spotify.play`, `routine.set`, `inbox.add` / `consume`.
+        - **Écran, imprimante, TV, Spotify & routines** : `ui.show_html` / `ui.open_url` / `ui.show_image` / `ui.show_video` / `ui.show_settings`, `printer.print_image`, `cast.show_image`, `tv.launch_show` / `tv.now_playing` / `tv.switch_input` / `tv.launch_app`, **`game.play_roblox`** (Frame en HDMI2 + Roblox sur l'iMac) / **`game.play_switch`** (Moonlight sur la Télé du bas + source Switch sur l'iMac, Frame en HDMI1), `spotify.play_story` / `spotify.play`, `routine.set`, `inbox.add` / `consume`.
         """;
 
     public string StateDirectory { get; }
@@ -176,7 +178,10 @@ internal sealed class MuseCredentialStore
             {
                 raw = DefaultGuideMarkdown;
             }
-            else if ((!raw.Contains("ui.show_settings", StringComparison.Ordinal)
+            else if ((!raw.Contains("game.play_switch", StringComparison.Ordinal)
+                    || !raw.Contains("Postures de tête", StringComparison.Ordinal)
+                    || !raw.Contains("tête immobile", StringComparison.Ordinal)
+                    || !raw.Contains("ui.show_settings", StringComparison.Ordinal)
                     || !raw.Contains("service de garde", StringComparison.Ordinal)
                     || !raw.Contains("routine.set", StringComparison.Ordinal)
                     || !raw.Contains("ombres nettoyées", StringComparison.Ordinal)

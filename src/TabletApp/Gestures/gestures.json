@@ -3,23 +3,44 @@
   "gestures": {
     "nod_yes": {
       "expression": "happy",
-      "intent": "Acquiescement",
+      "intent": "Acquiescement (deux fois)",
       "moves": [
         { "yaw": 0, "pitch": 0, "roll": 0, "t": 0 },
-        { "yaw": 0, "pitch": 20, "roll": 0, "t": 300 },
-        { "yaw": 0, "pitch": -8, "roll": 0, "t": 550 },
-        { "yaw": 0, "pitch": 0, "roll": 0, "t": 800 }
+        { "yaw": 0, "pitch": 20, "roll": 0, "t": 320 },
+        { "yaw": 0, "pitch": 0, "roll": 0, "t": 640 },
+        { "yaw": 0, "pitch": 20, "roll": 0, "t": 960 },
+        { "yaw": 0, "pitch": 0, "roll": 0, "t": 1280 }
+      ]
+    },
+    "sleep": {
+      "expression": "sleep",
+      "intent": "Je m'endors : petit salut vers l'avant puis repos pitch 0",
+      "moves": [
+        { "yaw": 0, "pitch": 0, "roll": 0, "t": 0 },
+        { "yaw": 0, "pitch": 30, "roll": 0, "t": 700 },
+        { "yaw": 0, "pitch": 20, "roll": 0, "t": 1100 }
+      ]
+    },
+    "wake_up": {
+      "expression": "happy",
+      "intent": "Je me reveille : du repos (pitch 0) vers le repos actif (pitch +20)",
+      "sound": { "name": "reveil", "at_ms": 0 },
+      "moves": [
+        { "yaw": 0, "pitch": 20, "roll": 0, "t": 0 },
+        { "yaw": 0, "pitch": -5, "roll": 0, "t": 400 },
+        { "yaw": 0, "pitch": 0, "roll": 0, "t": 700 }
       ]
     },
     "shake_no": {
       "expression": "neutral",
-      "intent": "Refus ferme",
+      "intent": "Refus ferme (deux fois)",
       "moves": [
         { "yaw": 0, "pitch": 0, "roll": 0, "t": 0 },
-        { "yaw": -25, "pitch": 0, "roll": 0, "t": 350 },
-        { "yaw": 25, "pitch": 0, "roll": 0, "t": 700 },
-        { "yaw": -15, "pitch": 0, "roll": 0, "t": 950 },
-        { "yaw": 0, "pitch": 0, "roll": 0, "t": 1200 }
+        { "yaw": -16, "pitch": 0, "roll": 0, "t": 400 },
+        { "yaw": 16, "pitch": 0, "roll": 0, "t": 1000 },
+        { "yaw": -16, "pitch": 0, "roll": 0, "t": 1600 },
+        { "yaw": 16, "pitch": 0, "roll": 0, "t": 2200 },
+        { "yaw": 0, "pitch": 0, "roll": 0, "t": 2600 }
       ]
     },
     "tilt_curious": {

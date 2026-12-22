@@ -23,6 +23,12 @@ internal sealed class MuseCanvasRenderer : IDisposable
     private bool _overlayPinned;
     private double _smoothRms;
     private double _petPulse;
+
+    // Icones SVG (SVG Repo) parsées une fois : caca plein (evenodd), flash contour, manette Ionicons contour + boutons pleins.
+    private static readonly SKPath PoopSvgPath = ParseSvgPath("M35.656 135.492C28.695 127.235 30.609 112.676 41.664 109.749C45.63 123.761 61.838 128.696 76.968 128.696C92.091 128.696 103.92 122.848 106.238 111.654C116.933 114.091 122.695 125.035 114.645 135.393C99.38 155.039 49.508 151.924 35.656 135.492ZM76.769 122.779C63.98 122.779 47.905 116.783 47.905 106.388C47.905 93.332 71.701 92.908 69.594 77.166C79.33 78.813 84.058 83.512 84.058 90.939C84.058 99.058 77.554 102.047 77.554 102.047L80.443 105.987C80.443 105.987 88.094 101.146 90.468 99.834C96.762 100.688 100.332 104.154 100.332 109.654C100.332 117.688 87.387 122.781 76.769 122.779Z", evenOdd: true);
+    private static readonly SKPath FlashSvgPath = ParseSvgPath("M13 2L4.09344 12.6879C3.74463 13.1064 3.57023 13.3157 3.56756 13.4925C3.56524 13.6461 3.63372 13.7923 3.75324 13.8889C3.89073 14 4.16316 14 4.70802 14H12L11 22L19.9065 11.3121C20.2553 10.8936 20.4297 10.3539 20.4324 10.5075C20.4347 10.3539 20.3663 10.2077 20.2467 10.1111C20.1092 10 19.8368 10 19.292 10H12L13 2Z");
+    private static readonly SKPath GamepadBodyPath = ParseSvgPath("M467.51,248.83c-18.4-83.18-45.69-136.24-89.43-149.17A91.5,91.5,0,0,0,352,96c-26.89,0-48.11,16-96,16s-69.15-16-96-16a99.09,99.09,0,0,0-27.2,3.66C89,112.59,61.94,165.7,43.33,248.83c-19,84.91-15.56,152,21.58,164.88,26,9,49.25-9.61,71.27-37,25-31.2,55.79-40.8,119.82-40.8s93.62,9.6,118.66,40.8c22,27.41,46.11,45.79,71.42,37.16C487.1,399.86,486.52,334.74,467.51,248.83Z");
+    private static readonly SKPath GamepadButtonPath = ParseSvgPath("M336,288a20,20,0,1,1,20-19.95A20,20,0,0,1,336,288Z");
     private double _shakePulse;
     private bool _faceDown;
     private bool _ambientDark;
@@ -96,6 +102,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
 
     public RobotExpression CurrentExpression => _expression.Current;
     public bool IsSleeping => !_sleep.IsAwake;
+    public bool IsIdleTired => _idle.IsTiredShown;
 
     public bool HasOverlayImage
     {
@@ -312,12 +319,21 @@ internal sealed class MuseCanvasRenderer : IDisposable
     public static SKRect InboxButtonRect(int width) => new(width - 196f, 16f, width - 144f, 68f);
     public static SKRect PhotoButtonRect(int width) => new(width - 132f, 16f, width - 80f, 68f);
     public static SKRect SettingsButtonRect(int width) => new(width - 68f, 16f, width - 16f, 68f);
+    public static SKRect GamesButtonRect(int width) => new(width - 260f, 16f, width - 208f, 68f);
+    public static SKRect HungerNeedRect(int width) => new(width - 68f, 84f, width - 16f, 136f);
+    public static SKRect BathroomNeedRect(int width) => new(width - 68f, 148f, width - 16f, 200f);
     public static SKRect CloseOverlayButtonRect(int width) => new(width - 244f, 16f, width - 144f, 68f);
     public static SKRect PrintOverlayButtonRect(int width) => new(width - 134f, 16f, width - 16f, 68f);
     public static SKRect ColoringOverlayButtonRect(int width) => new(width - 390f, 16f, width - 254f, 68f);
 
     public MuseSettingsPanel SettingsPanel { get; } = new();
     public bool SettingsOpen { get; set; }
+
+    /// <summary>Faim (à partir de midi, non nourri aujourd'hui) : affiche l'éclair unique en colonne droite.</summary>
+    public bool HungerActive { get; set; }
+
+    /// <summary>Envie de toilette (échéance +30 min après le repas) : affiche l'icône toilette en colonne droite.</summary>
+    public bool BathroomActive { get; set; }
 
     public void Draw(SKCanvas canvas, int width, int height, double timeSec, double dtSec)
     {
@@ -793,6 +809,25 @@ internal sealed class MuseCanvasRenderer : IDisposable
         canvas.DrawText("Puis appuyez sur ↻ en haut à droite (ou touche R).", cx, y, SKTextAlign.Center, _statusFont, _whitePaint);
     }
 
+    private static SKPath ParseSvgPath(string pathData, bool evenOdd = false)
+    {
+        var path = SKPath.ParseSvgPathData(pathData);
+        if (evenOdd) path.FillType = SKPathFillType.EvenOdd;
+        return path;
+    }
+
+    /// <summary>Dessine une icône SVG (coordonnées source) centrée dans la cible, en conservant les proportions.</summary>
+    private static void DrawSvgIcon(SKCanvas canvas, SKRect target, SKRect source, Action draw)
+    {
+        float scale = Math.Min(target.Width / source.Width, target.Height / source.Height);
+        canvas.Save();
+        canvas.Translate(target.MidX, target.MidY);
+        canvas.Scale(scale, scale);
+        canvas.Translate(-source.MidX, -source.MidY);
+        draw();
+        canvas.Restore();
+    }
+
     private void DrawTopChrome(SKCanvas canvas, int width, double timeSec = 0.0)
     {
         using var iconStroke = new SKPaint
@@ -927,6 +962,52 @@ internal sealed class MuseCanvasRenderer : IDisposable
             canvas.DrawCircle(0f, 0f, 11f, iconStroke);
             canvas.DrawCircle(0f, 0f, 4.5f, iconStroke);
             canvas.Restore();
+
+            // Bouton jeux 🎮 (menu des webapps patate-*) — masqué pendant Uno (chevauchement avec « Ranger Uno »)
+            if (UnoTable is null)
+            {
+                SKRect games = GamesButtonRect(width);
+                canvas.DrawRoundRect(games, 14f, 14f, _chipBgPaint);
+                // Manette SVG Repo (Ionicons outline) : corps + croix en contour épais, boutons pleins
+                using var controllerStroke = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Stroke, StrokeWidth = 32f, StrokeCap = SKStrokeCap.Round, StrokeJoin = SKStrokeJoin.Round, IsAntialias = true };
+                using var controllerFill = new SKPaint { Color = SKColors.White, IsAntialias = true };
+                var controllerBox = new SKRect(games.Left + 6f, games.Top + 6f, games.Right - 6f, games.Bottom - 6f);
+                DrawSvgIcon(canvas, controllerBox, new SKRect(0f, 0f, 512f, 512f), () =>
+                {
+                    canvas.DrawPath(GamepadBodyPath, controllerStroke);
+                    canvas.DrawPath(GamepadButtonPath, controllerFill);
+                    canvas.DrawCircle(292f, 224f, 20f, controllerFill);
+                    canvas.DrawCircle(336f, 180f, 20f, controllerFill);
+                    canvas.DrawCircle(380f, 224f, 20f, controllerFill);
+                    canvas.DrawLine(160f, 176f, 160f, 272f, controllerStroke);
+                    canvas.DrawLine(208f, 224f, 112f, 224f, controllerStroke);
+                });
+            }
+
+            // Besoins Patate : colonne verticale à droite de l'écran (header déjà chargé, footer = statut/STT).
+            // Une icône par besoin actif ; tap dessus = lance le jeu lié (voir MuseTabletForm).
+            if (UnoTable is null && (HungerActive || BathroomActive))
+            {
+                float pulse = 0.72f + 0.28f * MathF.Sin((float)(timeSec * 3.2));
+                if (HungerActive)
+                {
+                    SKRect need = HungerNeedRect(width);
+                    using var hungerBg = new SKPaint { Color = new SKColor(232, 132, 26, (byte)(235 * pulse)), IsAntialias = true };
+                    canvas.DrawRoundRect(need, 14f, 14f, hungerBg);
+                    using var boltPaint = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Stroke, StrokeWidth = 2f, StrokeCap = SKStrokeCap.Round, StrokeJoin = SKStrokeJoin.Round, IsAntialias = true };
+                    var boltBox = new SKRect(need.Left + 8f, need.Top + 8f, need.Right - 8f, need.Bottom - 8f);
+                    DrawSvgIcon(canvas, boltBox, FlashSvgPath.Bounds, () => canvas.DrawPath(FlashSvgPath, boltPaint));
+                }
+                if (BathroomActive)
+                {
+                    SKRect need = BathroomNeedRect(width);
+                    using var bathBg = new SKPaint { Color = new SKColor(35, 110, 190, (byte)(235 * pulse)), IsAntialias = true };
+                    canvas.DrawRoundRect(need, 14f, 14f, bathBg);
+                    using var poopFill = new SKPaint { Color = SKColors.White, IsAntialias = true };
+                    var poopBox = new SKRect(need.Left + 7f, need.Top + 7f, need.Right - 7f, need.Bottom - 7f);
+                    DrawSvgIcon(canvas, poopBox, PoopSvgPath.Bounds, () => canvas.DrawPath(PoopSvgPath, poopFill));
+                }
+            }
         }
     }
 

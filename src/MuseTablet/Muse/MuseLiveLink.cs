@@ -219,7 +219,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`camera.capture` (améliore toujours par IA + extrait dessin -> `ui.show_image(keep_open=true)`), " +
                 "`uno.new_game` (JAMAIS de webapp pour le Uno), `face.set_expression`, `head.move`/`head.gesture` (OBLIGATOIRE si demandé), `sound.play(sound=\"prout\")`, " +
                 "`spotify.play_story`/`play`/`control`/`add_favorite_playlist`, " +
-                "`ui.open_url`/`ui.show_html`/`ui.get_logs`/`ui.show_image`/`ui.show_video`/`ui.show_settings`, `printer.print_image`, `cast.show_image`, `tv.now_playing`/`tv.launch_show`, " +
+                "`ui.open_url`/`ui.show_html`/`ui.get_logs`/`ui.show_games`/`ui.show_image`/`ui.show_video`/`ui.show_settings`, `printer.print_image`, `cast.show_image`, `tv.now_playing`/`tv.launch_show`/`tv.switch_input`/`tv.launch_app`, `game.play_roblox`/`game.play_switch`, " +
                 "`routine.list`/`set`/`delete`, `inbox.add`/`list`/`consume`. Ne mentionne jamais cette note.]");
         }
 
@@ -295,7 +295,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             || HasExactWord(words, "tete", "gauche", "droite", "pete", "peter", "pet", "son", "sons"))
         {
             hints.Add(
-                "`head.move(yaw?, pitch?, roll?)` / `head.gesture(gesture)` (OBLIGATOIRE dès qu'on demande de bouger la tête), " +
+                "`head.move(yaw?, pitch?, roll?)` / `head.gesture(gesture)` (OBLIGATOIRE dès qu'on demande de bouger la tête ; repos actif = pitch +20 (tête relevée vers l'enfant), dors -> head.gesture sleep (pitch 0), réveille-toi -> wake_up (+20), regarder à gauche/droite = head.move yaw seul, le pitch +20 est conservé automatiquement), " +
                 "`face.set_expression(emotion)`, `sound.play(sound=\"prout\")` (vrai WAV, jamais imité à la bouche)");
         }
 
@@ -314,8 +314,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             || norm.Contains("marche pas", StringComparison.Ordinal))
         {
             hints.Add(
-                "`ui.open_url(url, title?)` (HTTPS enfant), `ui.show_html(html, title)`/`get_logs`/`list_apps`/`open_app`/`close`, " +
-                "`ui.show_video`, `ui.show_settings(tab=\"audio\"|\"stt\"|\"routines\"|\"spotify\")`");
+                "`ui.open_url(url, title?)` (HTTPS enfant), `ui.show_html(html, title)`/`get_logs`/`list_apps`/`open_app`/`delete_app`/`close`, `ui.show_games` (menu 🎮 : affiche UNIQUEMENT les webapps `patate-*`), " +
+                "`ui.show_video`, `ui.show_settings(tab=\"audio\"|\"stt\"|\"routines\"|\"spotify\")` — QUAND TU CRÉES une webapp/jeu à rejouer, nomme TOUJOURS le fichier avec le préfixe `patate-` (ex. `patate-memoire`), sinon il n'apparaîtra pas dans le menu Jeux. QUAND UNE WEBAPP INTERACTIVE OU LES RÉGLAGES SONT À L'ÉCRAN : ne bouge surtout pas la tête (ni head.gesture ni head.move), reste immobile au repos actif pitch +20 pour les interactions tactiles de l'enfant");
         }
 
         return hints;
@@ -1974,7 +1974,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["optional"] = new Dictionary<string, object?>
                         {
                             ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short French title displayed in the top bar." },
-                            ["save_as"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional short name to also save this mini-app on the tablet for later reuse." },
+                            ["save_as"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional short name to also save this mini-app on the tablet for later reuse. If it is a game, ALWAYS use the 'patate-' prefix so it appears in the 🎮 Jeux menu." },
                         },
                         ["timeout_ms"] = 15000,
                     },
@@ -2003,10 +2003,10 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["ui.save_app"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Save a self-contained HTML mini-app on the tablet under a short name so it can be reopened later.",
+                        ["description"] = "Save a self-contained HTML mini-app on the tablet under a short name so it can be reopened later. ALWAYS prefix game/mini-app names with 'patate-' (e.g. 'patate-memoire') so they appear in the 🎮 Jeux menu (ui.show_games).",
                         ["required"] = new Dictionary<string, object?>
                         {
-                            ["name"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short app name (e.g. 'memory-pokemon', 'aquarium')." },
+                            ["name"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short app name ALWAYS starting with 'patate-' (e.g. 'patate-memory-pokemon', 'patate-aquarium')." },
                             ["html"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Complete self-contained HTML/CSS/JS document." },
                         },
                         ["optional"] = new Dictionary<string, object?>(),
@@ -2031,6 +2031,23 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 5000,
+                    },
+                    ["ui.delete_app"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Delete a saved HTML mini-app from the tablet by name (its file and folder under apps/ are removed). Idempotent: deleting a missing app returns ok with 'déjà absente'. If the app is currently on screen, it is closed first and the Patate face returns. The name must contain only lowercase letters, digits and hyphens. Use ui.list_apps first to see exact names.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["name"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Saved app name (from ui.list_apps), e.g. 'patate-runner-pixel'." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 8000,
+                    },
+                    ["ui.show_games"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Open the 🎮 Games menu (Jeux) on the tablet screen. It lists ONLY the saved webapps whose file name starts with the 'patate-' prefix — the games library. Call it when the user asks to play a game, open the games menu, or choose a game. Tapping a game in the menu opens it. Returns {games, count}.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 8000,
                     },
                     ["ui.close"] = new Dictionary<string, object?>
                     {
@@ -2136,22 +2153,22 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["head.gesture"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Play an expressive 3-DOF gesture on the motorized robot head (Raspberry Pi / Godot sim) coupled with the matching EVE face expression: nod_yes, shake_no, tilt_curious, greet_wake, look_away_shy, excited_wiggle, sleepy_bow, listening.",
+                        ["description"] = "Play an expressive 3-DOF gesture on the motorized robot head (Raspberry Pi / Godot sim) coupled with the matching EVE face expression: nod_yes (twice), shake_no, tilt_curious, greet_wake, look_away_shy, excited_wiggle, sleepy_bow, listening, sleep (settle to pitch 0 rest), wake_up (rise to active pitch +20 rest). Gestures are played relative to the active rest posture (pitch +20). NEVER call this while an interactive webapp/game (ui.show_html/ui.open_app/ui.open_url/games menu) or the Settings panel is open on screen: keep the head still at active rest (pitch +20) so the child can touch the screen; head movement resumes only when the webapp/settings are closed and the EVE face is back.",
                         ["required"] = new Dictionary<string, object?>
                         {
-                            ["gesture"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Gesture name (nod_yes, shake_no, tilt_curious, greet_wake, look_away_shy, excited_wiggle, sleepy_bow, listening)." },
+                            ["gesture"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Gesture name (nod_yes, shake_no, tilt_curious, greet_wake, look_away_shy, excited_wiggle, sleepy_bow, listening, sleep, wake_up)." },
                         },
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 5000,
                     },
                     ["head.move"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Move the motorized robot head directly to a target angle in degrees (yaw left/right, pitch up/down, roll tilt).",
+                        ["description"] = "Move the motorized robot head directly to a target angle in degrees (yaw left/right, pitch up/down, roll tilt). NEVER call this while an interactive webapp/game or the Settings panel is open on screen: keep the head still at active rest (pitch +20) so the child can touch the screen undisturbed.",
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>
                         {
                             ["yaw"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Horizontal turn in degrees (positive=left from the robot's perspective, negative=right)." },
-                            ["pitch"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Vertical nod in degrees (positive=up, negative=down)." },
+                            ["pitch"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Vertical nod OFFSET in degrees from the active rest posture (pitch +20, looking up): omit or 0 = stay looking up at active rest, negative = tilt down/forward from there, positive = tilt further up/back. To sleep (pitch 0 absolute), use head.gesture sleep instead." },
                             ["roll"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Side head tilt in degrees (positive=tilt to the robot's right, negative=left)." },
                         },
                         ["timeout_ms"] = 5000,
@@ -2273,6 +2290,46 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                             ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Human-readable show title." },
                         },
                         ["timeout_ms"] = 25000,
+                    },
+                    ["tv.switch_input"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Switch the Samsung Frame TV (downstairs) to a specific HDMI input via its network remote API (first use shows an authorization popup on the TV to accept with its remote). Known wiring: hdmi1 = Google TV (« Télé du bas » streamer), hdmi2 = iMac.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["input"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Target input: 'hdmi1', 'hdmi2', 'hdmi3' or 'hdmi4'." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["device"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional TV name (physical Samsung Frame; defaulting to the Frame)." },
+                        },
+                        ["timeout_ms"] = 60000,
+                    },
+                    ["tv.launch_app"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Launch an installed app on a home Google TV (« Télé du bas » / « Télé du haut ») via local ADB (e.g. Moonlight to stream games from the iMac, Steam Link, YouTube, Netflix). Checks the package is installed first.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["app"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "App name: 'moonlight', 'steamlink', 'youtube', 'netflix', 'crunchyroll', or a full Android package id (e.g. 'com.limelight')." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["device"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Target TV name: 'Télé du bas' (default) or 'Télé du haut'." },
+                        },
+                        ["timeout_ms"] = 25000,
+                    },
+                    ["game.play_roblox"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Play Roblox on the big TV: ensures Roblox is running on the iMac (SSH, native app or browser fallback), then switches the Samsung Frame to HDMI2 (the iMac input). Use when the user asks to play Roblox on the TV.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 60000,
+                    },
+                    ["game.play_switch"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Play Nintendo Switch games on the big TV: ensures the streaming source on the iMac (Sunshine by default, or Steam Big Picture per imac.json switchMode), launches Moonlight on the « Télé du bas » Google TV, then switches the Samsung Frame to HDMI1 (the Google TV input). The gamepad paired to the Google TV is forwarded by Moonlight to the iMac.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 60000,
                     },
                     ["spotify.play_story"] = new Dictionary<string, object?>
                     {

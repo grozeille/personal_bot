@@ -613,9 +613,13 @@ internal sealed class MuseChromecastClient : IDisposable
 
         var multicastEp = new IPEndPoint(IPAddress.Parse("224.0.0.251"), 5353);
         await udp.SendAsync(query, query.Length, multicastEp).ConfigureAwait(false);
+        // Deuxième envoi : le multicast wifi -> segment filaire (TV sur Ethernet)
+        // perd facilement le premier paquet sur ce réseau domestique.
+        try { await Task.Delay(300, ct).ConfigureAwait(false); } catch (OperationCanceledException) { return; }
+        try { await udp.SendAsync(query, query.Length, multicastEp).ConfigureAwait(false); } catch { }
 
         using var listenCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        listenCts.CancelAfter(TimeSpan.FromMilliseconds(1200));
+        listenCts.CancelAfter(TimeSpan.FromMilliseconds(2000));
 
         while (!listenCts.IsCancellationRequested)
         {
@@ -776,8 +780,20 @@ internal sealed class MuseChromecastClient : IDisposable
         {
         }
 
+        // Repli balayage du sous-réseau local : une TV sur Ethernet jamais
+        // contactée par la tablette n'est pas dans son cache ARP, et sa réponse
+        // mDNS peut se perdre entre le Wi-Fi et le segment filaire (cas réel :
+        // « Télé du bas » (.22, Ethernet) invisible le 21/12 alors qu'elle répond
+        // en unicast). On sonde donc toutes les IP du /24 de l'interface locale.
+        foreach (string ip in SubnetCandidates(GetLocalIpv4ForTarget("192.168.0.1")))
+        {
+            candidateIps.Add(ip);
+        }
+
+        using var gate = new SemaphoreSlim(48);
         var tasks = candidateIps.Select(async ip =>
         {
+            await gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -796,9 +812,30 @@ internal sealed class MuseChromecastClient : IDisposable
             catch
             {
             }
+            finally
+            {
+                gate.Release();
+            }
         });
 
         await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    /// <summary>Toutes les IP du /24 d'une IPv4 locale (hors elle-même), pour le balayage eureka.</summary>
+    internal static IReadOnlyList<string> SubnetCandidates(string? localIpv4)
+    {
+        var result = new List<string>();
+        if (!IPAddress.TryParse(localIpv4, out IPAddress? ip) || ip.AddressFamily != AddressFamily.InterNetwork)
+        {
+            return result;
+        }
+        byte[] b = ip.GetAddressBytes();
+        if (b[0] == 127) return result; // pas d'interface LAN réelle
+        for (int i = 1; i <= 254; i++)
+        {
+            if (i != b[3]) result.Add($"{b[0]}.{b[1]}.{b[2]}.{i}");
+        }
+        return result;
     }
 
     internal static string GetLocalIpv4ForTarget(string targetIp)

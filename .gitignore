@@ -37,6 +37,9 @@ logs/
 
 ## Secrets locaux (ne jamais committer)
 MUSE_GADGET_TOKEN
+WIFI
+SPOTIFY_CLIENTID
+src/PiServoServer/piservo
 src/TabletApp/appsettings.Development.json
 src/TabletApp/appsettings.Local.json
 src/LocalVoiceServer/appsettings.Development.json

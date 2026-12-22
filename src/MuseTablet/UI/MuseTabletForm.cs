@@ -21,6 +21,7 @@ internal sealed class MuseTabletForm : Form
 
     private readonly MuseCredentialStore _store;
     private readonly MuseVoiceHistoryStore _voiceHistory;
+    private readonly MusePetStore _petStore;
     private readonly MuseUpdater _updater;
     private readonly MuseApiClient _api = new();
     private readonly MuseAvatarSync _avatarSync;
@@ -84,6 +85,7 @@ internal sealed class MuseTabletForm : Form
     private DateTime _lastRoutineCheckUtc = DateTime.MinValue;
     private int _routineInProgress;
     private DateTime _lastEventRoutinePollUtc = DateTime.MinValue;
+    private bool _headSleepSent; // dernier mode sommeil signalé au serveur de tête (synchro visage <-> cou)
     private int _eventRoutinePollInProgress;
     private string? _youtubeCandidateVideoKey;
     private DateTime _youtubeCandidateFirstSeenUtc;
@@ -131,6 +133,7 @@ internal sealed class MuseTabletForm : Form
         _store = store;
         _autoTestPhoto = autoTestPhoto;
         _voiceHistory = new MuseVoiceHistoryStore(store.StateDirectory);
+        _petStore = new MusePetStore(store.StateDirectory);
         _ = Task.Run(() => _voiceHistory.PruneNow());
         MuseAudioSelection.Load(store.StateDirectory, sttUrl);
         string feed = string.IsNullOrWhiteSpace(updateSource) ? MuseUpdater.DefaultSource : updateSource.Trim();
@@ -184,6 +187,7 @@ internal sealed class MuseTabletForm : Form
                 : Task.FromResult<byte[]?>(null);
         _webAppOverlay.Closed += () =>
         {
+            _liveLink?.DeviceTools.NotifyWebAppClosed();
             _renderer.WakeUp(_clock.Elapsed);
             ResumeWakeWordIfIdle();
             _canvas.Invalidate();
@@ -219,6 +223,7 @@ internal sealed class MuseTabletForm : Form
         _frameTimer = new System.Windows.Forms.Timer { Interval = 33 };
         _frameTimer.Tick += (_, _) =>
         {
+            RefreshPetNeedIcons();
             if ((DateTime.UtcNow - _lastPowerPollUtc).TotalSeconds >= 5.0)
             {
                 _lastPowerPollUtc = DateTime.UtcNow;
@@ -307,6 +312,25 @@ internal sealed class MuseTabletForm : Form
                     _renderer.SettingsPanel.RevealMetaApiKey = false;
                     _renderer.SettingsPanel.RevealSpotifyClientId = false;
                     _canvas.Invalidate();
+                }
+
+                // Couplage visage <-> tête motorisée : stade fatigué (45 min) ou
+                // endormissement (60 min) -> repos pitch 0 (le Tilt ne force plus
+                // pour tenir la tablette relevée) ; activité/réveil -> repos actif +20°.
+                bool restingNow = _renderer.IsSleeping || _renderer.IsIdleTired;
+                if (restingNow != _headSleepSent)
+                {
+                    _headSleepSent = restingNow;
+                    bool sentSleeping = restingNow;
+                    _ = Task.Run(async () =>
+                    {
+                        MuseHeadCommandResult? res = null;
+                        if (_liveLink?.DeviceTools is { } tools)
+                        {
+                            res = await tools.Head.SendSleepModeAsync(sentSleeping, _appCts.Token).ConfigureAwait(false);
+                        }
+                        Ui(() => AppendLog($"Head rest sync: resting(pitch0)={sentSleeping} connected={res?.Connected} ({res?.ReplyOrReason})"));
+                    });
                 }
 
                 // Retour auto sur le visage EVE après 30 min d'inactivité sur une image épinglée (dessin/coloriage) ou une table Uno
@@ -592,6 +616,8 @@ internal sealed class MuseTabletForm : Form
 
         link.DeviceTools.WebDiagnosticsProvider = async (clear, ct) =>
             await _webAppOverlay.GetDiagnosticsAsync(clear, ct).ConfigureAwait(false);
+
+        link.DeviceTools.SettingsOpenProvider = () => _renderer.SettingsOpen;
 
         link.DeviceTools.WebAppCloseRequested += () => Ui(() =>
         {
@@ -1323,6 +1349,24 @@ internal sealed class MuseTabletForm : Form
             return;
         }
 
+        if (_renderer.IsPaired && !_renderer.HasOverlayImage && _renderer.UnoTable is null && MuseCanvasRenderer.GamesButtonRect(ClientSize.Width).Contains(up.X, up.Y))
+        {
+            OpenGamesMenu();
+            return;
+        }
+
+        if (_renderer.IsPaired && !_renderer.HasOverlayImage && _renderer.UnoTable is null && _renderer.HungerActive && MuseCanvasRenderer.HungerNeedRect(ClientSize.Width).Contains(up.X, up.Y))
+        {
+            LaunchFeedGame();
+            return;
+        }
+
+        if (_renderer.IsPaired && !_renderer.HasOverlayImage && _renderer.UnoTable is null && _renderer.BathroomActive && MuseCanvasRenderer.BathroomNeedRect(ClientSize.Width).Contains(up.X, up.Y))
+        {
+            LaunchBathroomGame();
+            return;
+        }
+
         // Un clic sur l'image (temporaire ou épinglée `keep_open`) la referme pour revenir au visage EVE
         // (les boutons dédiés « Coloriage », « Imprimer » et « Fermer » sont déjà traités au-dessus).
         if (_renderer.HasOverlayImage)
@@ -1347,6 +1391,89 @@ internal sealed class MuseTabletForm : Form
         {
             HandleFaceTap();
         }
+    }
+
+    private void OpenGamesMenu()
+    {
+        IReadOnlyList<string>? games = _liveLink?.DeviceTools.ShowGamesMenu();
+        AppendLog($"Games menu opened ({games?.Count ?? 0} jeu(x) patate-*)");
+    }
+
+    private void RefreshPetNeedIcons()
+    {
+        DateTime now = DateTime.Now;
+        bool hunger;
+        bool bathroom;
+        try
+        {
+            hunger = _petStore.IsHungry(now);
+            bathroom = _petStore.IsBathroomDue(now);
+        }
+        catch
+        {
+            return;
+        }
+        if (_renderer.HungerActive != hunger || _renderer.BathroomActive != bathroom)
+        {
+            _renderer.HungerActive = hunger;
+            _renderer.BathroomActive = bathroom;
+            AppendLog($"Pet needs: hunger={hunger} bathroom={bathroom} energy={_petStore.Energy}/5");
+            _canvas.Invalidate();
+        }
+    }
+
+    private void LaunchFeedGame()
+    {
+        if (TryLoadWebAppFile(new[] { "patate-magic-recipe", "magic-recipe" }, out string title, out string html, out string slug))
+        {
+            AppendLog($"Pet hunger icon: launching feed game '{slug}'");
+            _liveLink?.DeviceTools.SetCurrentAppSlug(slug);
+            _ = _webAppOverlay.ShowHtmlAsync(html, title);
+        }
+        else
+        {
+            AppendLog("Pet hunger icon: feed game not found, opening games menu");
+            OpenGamesMenu();
+        }
+    }
+
+    private void LaunchBathroomGame()
+    {
+        if (MuseDeviceTools.TryLoadGameApp(Path.Combine(_store.StateDirectory, "apps"), "patate-runner", out string slug, out string title, out string html))
+        {
+            AppendLog($"Pet bathroom icon: launching runner '{slug}'");
+            _liveLink?.DeviceTools.SetCurrentAppSlug(slug);
+            _ = _webAppOverlay.ShowHtmlAsync(html, title);
+        }
+        else
+        {
+            AppendLog("Pet bathroom icon: patate-runner not installed yet, opening games menu");
+            OpenGamesMenu();
+        }
+    }
+
+    private bool TryLoadWebAppFile(string[] slugs, out string title, out string html, out string foundSlug)
+    {
+        title = "";
+        html = "";
+        foundSlug = "";
+        foreach (string slug in slugs)
+        {
+            string path = Path.Combine(_store.StateDirectory, "apps", slug + ".html");
+            try
+            {
+                if (!File.Exists(path)) continue;
+                html = File.ReadAllText(path, System.Text.Encoding.UTF8);
+                if (string.IsNullOrWhiteSpace(html)) continue;
+                foundSlug = slug;
+                title = MuseDeviceTools.ExtractHtmlTitle(html) ?? MuseDeviceTools.PrettifyGameSlug(slug);
+                return true;
+            }
+            catch
+            {
+            }
+        }
+        return false;
     }
 
     private void OpenSettings(SettingsTab? tab = null)
@@ -3238,11 +3365,66 @@ internal sealed class MuseTabletForm : Form
         }
         sp.EnsureLoopbackServerStarted();
         _renderer.SettingsOpen = false;
-        _ = _webAppOverlay.ShowSpotifyPlayerAsync(sp.PlayerPageUrl, "Spotify Patate");
+        _ = _webAppOverlay.ShowSpotifyPlayerAsync(sp.GetPlayerPageUrl(autoResumeLast: true), "Spotify Patate");
+    }
+
+    private bool HandlePetGameAction(string actionName, string dataJson)
+    {
+        bool isWon = string.Equals(actionName, "game_won", StringComparison.OrdinalIgnoreCase);
+        bool isLost = string.Equals(actionName, "game_lost", StringComparison.OrdinalIgnoreCase);
+        bool isEnergy = string.Equals(actionName, "energy_changed", StringComparison.OrdinalIgnoreCase);
+        if (!isWon && !isLost && !isEnergy) return false;
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(dataJson) ? "{}" : dataJson);
+            JsonElement root = doc.RootElement;
+            string? game = root.TryGetProperty("game", out JsonElement g) && g.ValueKind == JsonValueKind.String ? g.GetString() : null;
+            DateTime now = DateTime.Now;
+            if (isEnergy)
+            {
+                if (root.TryGetProperty("energy", out JsonElement e) && e.TryGetInt32(out int energy))
+                {
+                    bool increased = _petStore.SetEnergyMirror(energy, now);
+                    AppendLog($"Pet energy_changed: energy={_petStore.Energy} (increased={increased})");
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            else if (isWon && string.Equals(game, "feed_patate", StringComparison.OrdinalIgnoreCase))
+            {
+                _petStore.RecordMeal(now);
+                AppendLog($"Pet meal recorded (feed_patate won): energy={_petStore.Energy}/5, bathroom due in 30 min");
+            }
+            else if (isWon && string.Equals(game, "patate_runner", StringComparison.OrdinalIgnoreCase))
+            {
+                _petStore.ClearBathroom();
+                AppendLog("Pet bathroom done (patate_runner won)");
+            }
+            else if (isLost)
+            {
+                AppendLog($"Pet game_lost: {game} (no state change)");
+            }
+            else
+            {
+                return false;
+            }
+            RefreshPetNeedIcons();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Pet game action error: {ex.Message}");
+            return true;
+        }
     }
 
     private void HandleWebOverlayAction(string actionName, string dataJson)
     {
+        if (HandlePetGameAction(actionName, dataJson)) return;
+
         MuseLiveLink? link = _liveLink;
         if (link is null) return;
 
@@ -3255,7 +3437,21 @@ internal sealed class MuseTabletForm : Form
                     ? el.GetString()
                     : null;
 
-            if (string.Equals(actionName, "spotify_ready", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(actionName, "open_game", StringComparison.OrdinalIgnoreCase))
+            {
+                string? gameName = ReadStr("name");
+                if (MuseDeviceTools.TryLoadGameApp(Path.Combine(_store.StateDirectory, "apps"), gameName, out string slug, out string title, out string html))
+                {
+                    AppendLog($"Games menu: opening game '{slug}'");
+                    _liveLink?.DeviceTools.SetCurrentAppSlug(slug);
+                    _ = _webAppOverlay.ShowHtmlAsync(html, title);
+                }
+                else
+                {
+                    AppendLog($"Games menu: game not found or invalid prefix: '{gameName}'");
+                }
+            }
+            else if (string.Equals(actionName, "spotify_ready", StringComparison.OrdinalIgnoreCase))
             {
                 string? deviceId = ReadStr("deviceId");
                 if (!string.IsNullOrWhiteSpace(deviceId))

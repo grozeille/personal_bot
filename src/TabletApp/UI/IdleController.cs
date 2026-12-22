@@ -31,6 +31,9 @@ internal sealed class IdleController
         return wasTired;
     }
 
+    /// <summary>État fatigué automatique courant (après PollTired, jusqu'à la prochaine activité).</summary>
+    public bool IsTiredShown => _tiredShown;
+
     /// <summary>Vrai une seule fois quand le seuil fatigué est franchi.</summary>
     public bool PollTired(TimeSpan now)
     {

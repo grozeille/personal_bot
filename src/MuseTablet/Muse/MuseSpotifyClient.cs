@@ -35,6 +35,69 @@ internal sealed class MuseSpotifyConfig
 
     [JsonPropertyName("volume_percent")]
     public int? VolumePercent { get; set; }
+
+    [JsonPropertyName("last_played")]
+    public MuseSpotifyLastPlayed? LastPlayed { get; set; }
+
+    [JsonPropertyName("last_music")]
+    public MuseSpotifyLastPlayed? LastMusic { get; set; }
+
+    [JsonPropertyName("last_story")]
+    public MuseSpotifyLastPlayed? LastStory { get; set; }
+}
+
+internal sealed class MuseSpotifyLastPlayed
+{
+    [JsonPropertyName("uri")]
+    public string Uri { get; set; } = "";
+
+    [JsonPropertyName("title")]
+    public string? Title { get; set; }
+
+    [JsonPropertyName("subtitle")]
+    public string? Subtitle { get; set; }
+
+    [JsonPropertyName("context_uri")]
+    public string? ContextUri { get; set; }
+
+    [JsonPropertyName("show_uri")]
+    public string? ShowUri { get; set; }
+
+    [JsonPropertyName("image_url")]
+    public string? ImageUrl { get; set; }
+
+    [JsonPropertyName("is_story")]
+    public bool IsStory { get; set; }
+
+    [JsonPropertyName("position_ms")]
+    public int PositionMs { get; set; }
+
+    [JsonPropertyName("duration_ms")]
+    public int DurationMs { get; set; }
+
+    [JsonPropertyName("updated_utc")]
+    public DateTime UpdatedUtc { get; set; }
+
+    public int GetResumePositionMs()
+    {
+        if (PositionMs <= 0) return 0;
+        if (DurationMs > 0 && PositionMs >= DurationMs - 15_000) return 0;
+        return PositionMs;
+    }
+
+    public MuseSpotifyLastPlayed Clone() => new()
+    {
+        Uri = Uri,
+        Title = Title,
+        Subtitle = Subtitle,
+        ContextUri = ContextUri,
+        ShowUri = ShowUri,
+        ImageUrl = ImageUrl,
+        IsStory = IsStory,
+        PositionMs = PositionMs,
+        DurationMs = DurationMs,
+        UpdatedUtc = UpdatedUtc,
+    };
 }
 
 internal sealed record MuseSpotifyFavoritePlaylist(string Uri, string Name);
@@ -158,6 +221,92 @@ internal sealed class MuseSpotifyClient : IDisposable
         return clamped;
     }
 
+    public MuseSpotifyLastPlayed? LastPlayed
+    {
+        get { lock (_stateLock) return _config.LastPlayed?.Clone(); }
+    }
+
+    public MuseSpotifyLastPlayed? LastMusic
+    {
+        get { lock (_stateLock) return _config.LastMusic?.Clone(); }
+    }
+
+    public MuseSpotifyLastPlayed? LastStory
+    {
+        get { lock (_stateLock) return _config.LastStory?.Clone(); }
+    }
+
+    public void RememberLastPlayed(
+        string rawUri,
+        string? title = null,
+        string? subtitle = null,
+        string? contextUri = null,
+        string? showUri = null,
+        string? imageUrl = null,
+        bool? isStoryOverride = null,
+        int positionMs = 0,
+        int durationMs = 0)
+    {
+        string? uri = NormalizeSpotifyUri(rawUri);
+        if (uri is null) return;
+
+        bool isStory = isStoryOverride
+            ?? (uri.StartsWith("spotify:episode:", StringComparison.Ordinal)
+                || uri.StartsWith("spotify:show:", StringComparison.Ordinal));
+        string? normCtx = !string.IsNullOrWhiteSpace(contextUri) ? NormalizeSpotifyUri(contextUri) : null;
+        string? normShow = !string.IsNullOrWhiteSpace(showUri) ? NormalizeSpotifyUri(showUri) : null;
+        int safePos = Math.Max(0, positionMs);
+        int safeDur = Math.Max(0, durationMs);
+        string? cleanTitle = string.IsNullOrWhiteSpace(title) ? null : title.Trim();
+        string? cleanSub = string.IsNullOrWhiteSpace(subtitle) ? null : subtitle.Trim();
+        string? cleanImg = string.IsNullOrWhiteSpace(imageUrl) ? null : imageUrl.Trim();
+
+        lock (_stateLock)
+        {
+            MuseSpotifyLastPlayed? prev = _config.LastPlayed;
+            bool sameUri = prev is not null && string.Equals(prev.Uri, uri, StringComparison.Ordinal);
+
+            // Conserve les métadonnées existantes si la mise à jour n'en fournit pas (ex: ping de position)
+            if (sameUri && prev is not null)
+            {
+                cleanTitle ??= prev.Title;
+                cleanSub ??= prev.Subtitle;
+                normCtx ??= prev.ContextUri;
+                normShow ??= prev.ShowUri;
+                cleanImg ??= prev.ImageUrl;
+                if (safeDur <= 0) safeDur = prev.DurationMs;
+
+                bool posUnchanged = Math.Abs(prev.PositionMs - safePos) < 2000;
+                bool metaUnchanged = prev.Title == cleanTitle
+                    && prev.Subtitle == cleanSub
+                    && prev.ContextUri == normCtx
+                    && prev.ShowUri == normShow
+                    && prev.ImageUrl == cleanImg
+                    && prev.DurationMs == safeDur;
+                if (posUnchanged && metaUnchanged) return;
+            }
+
+            var entry = new MuseSpotifyLastPlayed
+            {
+                Uri = uri,
+                Title = cleanTitle,
+                Subtitle = cleanSub,
+                ContextUri = normCtx,
+                ShowUri = normShow,
+                ImageUrl = cleanImg,
+                IsStory = isStory,
+                PositionMs = safePos,
+                DurationMs = safeDur,
+                UpdatedUtc = DateTime.UtcNow,
+            };
+
+            _config.LastPlayed = entry;
+            if (isStory) _config.LastStory = entry.Clone();
+            else _config.LastMusic = entry.Clone();
+            SaveConfigLocked();
+        }
+    }
+
     public IReadOnlyList<MuseSpotifyFavoritePlaylist> GetFavoritePlaylists()
     {
         lock (_stateLock)
@@ -175,7 +324,9 @@ internal sealed class MuseSpotifyClient : IDisposable
         }
     }
 
-    public string PlayerPageUrl => $"http://127.0.0.1:{LoopbackPort}/player?s={_sessionSecret}";
+    public string PlayerPageUrl => GetPlayerPageUrl(autoResumeLast: false);
+    public string GetPlayerPageUrl(bool autoResumeLast)
+        => $"http://127.0.0.1:{LoopbackPort}/player?s={_sessionSecret}{(autoResumeLast ? "&auto_resume=1" : "")}";
 
     public event Action<string>? LogMessage;
 
@@ -1102,7 +1253,9 @@ internal sealed class MuseSpotifyClient : IDisposable
         bool shuffle = false,
         string? displayTitle = null,
         CancellationToken ct = default,
-        string? showUriHint = null)
+        string? showUriHint = null,
+        int? positionMs = null,
+        string? contextUriHint = null)
     {
         string? uri = NormalizeSpotifyUri(rawUri);
         if (uri is null)
@@ -1171,39 +1324,64 @@ internal sealed class MuseSpotifyClient : IDisposable
         string playUrl = $"https://api.spotify.com/v1/me/player/play?device_id={Uri.EscapeDataString(deviceId!)}";
         object bodyObj;
         bool usedShowOffsetFallback = false;
+        bool usedContextOffsetFallback = false;
+        int safePosMs = Math.Max(0, positionMs ?? 0);
+        string? normCtxHint = !string.IsNullOrWhiteSpace(contextUriHint) ? NormalizeSpotifyUri(contextUriHint) : null;
 
         if (isEpisode)
         {
             var (storyQueue, resolvedShowUri) = await ResolveStoryPlaybackQueueAsync(uri, showUriHint, maxItems: 12, ct).ConfigureAwait(false);
             if (storyQueue.Count > 0)
             {
-                bodyObj = new { uris = storyQueue };
+                bodyObj = safePosMs > 0
+                    ? new { uris = storyQueue, position_ms = safePosMs }
+                    : (object)new { uris = storyQueue };
             }
             else if (!string.IsNullOrWhiteSpace(resolvedShowUri))
             {
-                bodyObj = new { context_uri = resolvedShowUri, offset = new { uri } };
+                bodyObj = safePosMs > 0
+                    ? new { context_uri = resolvedShowUri, offset = new { uri }, position_ms = safePosMs }
+                    : (object)new { context_uri = resolvedShowUri, offset = new { uri } };
                 usedShowOffsetFallback = true;
             }
             else
             {
-                bodyObj = new { uris = new[] { uri } };
+                bodyObj = safePosMs > 0
+                    ? new { uris = new[] { uri }, position_ms = safePosMs }
+                    : (object)new { uris = new[] { uri } };
             }
+        }
+        else if (isContext)
+        {
+            bodyObj = new { context_uri = uri };
+        }
+        else if (!string.IsNullOrWhiteSpace(normCtxHint)
+            && (normCtxHint.StartsWith("spotify:playlist:", StringComparison.Ordinal)
+                || normCtxHint.StartsWith("spotify:album:", StringComparison.Ordinal)))
+        {
+            bodyObj = safePosMs > 0
+                ? new { context_uri = normCtxHint, offset = new { uri }, position_ms = safePosMs }
+                : (object)new { context_uri = normCtxHint, offset = new { uri } };
+            usedContextOffsetFallback = true;
         }
         else
         {
-            bodyObj = isContext
-                ? new { context_uri = uri }
-                : new { uris = new[] { uri } };
+            bodyObj = safePosMs > 0
+                ? new { uris = new[] { uri }, position_ms = safePosMs }
+                : (object)new { uris = new[] { uri } };
         }
 
         HttpResponseMessage resp = await SendAuthedAsync(HttpMethod.Put, playUrl, token, JsonSerializer.Serialize(bodyObj), ct).ConfigureAwait(false);
         try
         {
-            // Si Spotify refuse `context_uri + offset` sur un vieil épisode, repli propre sur l'épisode seul
-            if (!resp.IsSuccessStatusCode && usedShowOffsetFallback && (int)resp.StatusCode is 400 or 404)
+            // Si Spotify refuse `context_uri + offset` sur un vieil épisode ou une piste retirée, repli propre sur l'URI seul
+            if (!resp.IsSuccessStatusCode && (usedShowOffsetFallback || usedContextOffsetFallback) && (int)resp.StatusCode is 400 or 404)
             {
                 resp.Dispose();
-                resp = await SendAuthedAsync(HttpMethod.Put, playUrl, token, JsonSerializer.Serialize(new { uris = new[] { uri } }), ct).ConfigureAwait(false);
+                object fallbackBody = safePosMs > 0
+                    ? new { uris = new[] { uri }, position_ms = safePosMs }
+                    : (object)new { uris = new[] { uri } };
+                resp = await SendAuthedAsync(HttpMethod.Put, playUrl, token, JsonSerializer.Serialize(fallbackBody), ct).ConfigureAwait(false);
             }
 
             if (!resp.IsSuccessStatusCode)
@@ -1226,6 +1404,14 @@ internal sealed class MuseSpotifyClient : IDisposable
         {
             resp.Dispose();
         }
+
+        RememberLastPlayed(
+            uri,
+            title: displayTitle,
+            contextUri: isContext ? uri : normCtxHint,
+            showUri: isShow ? uri : showUriHint,
+            isStoryOverride: isEpisode || isShow,
+            positionMs: safePosMs);
 
         // Confirme l'état shuffle juste après `play` (indispensable au démarrage à froid du Web Playback SDK)
         if (desiredShuffle.HasValue)
@@ -1377,10 +1563,13 @@ internal sealed class MuseSpotifyClient : IDisposable
                 int n = await stream.ReadAsync(buf, ct).ConfigureAwait(false);
                 if (n <= 0) return;
 
-                string req = Encoding.ASCII.GetString(buf, 0, n);
-                string firstLine = req.Split('\n')[0].Trim();
+                string rawHead = Encoding.UTF8.GetString(buf, 0, n);
+                int headerEndIdx = rawHead.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                string headerText = headerEndIdx >= 0 ? rawHead[..headerEndIdx] : rawHead;
+                string firstLine = headerText.Split('\n')[0].Trim();
                 string[] parts = firstLine.Split(' ');
                 if (parts.Length < 2) return;
+                string method = parts[0];
 
                 string rawPathAndQuery = parts[1];
                 string path = rawPathAndQuery;
@@ -1422,8 +1611,60 @@ internal sealed class MuseSpotifyClient : IDisposable
 
                 if (string.Equals(path, "/player", StringComparison.OrdinalIgnoreCase))
                 {
-                    string html = BuildPlayerHtml(_sessionSecret, TabletPlayerName, VolumePercent);
+                    bool autoResume = qs.TryGetValue("auto_resume", out string? ar) && ar == "1";
+                    string html = BuildPlayerHtml(_sessionSecret, TabletPlayerName, VolumePercent, LastPlayed, autoResume);
                     await WriteHttpResponseAsync(stream, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html), ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (string.Equals(path, "/last-played", StringComparison.OrdinalIgnoreCase) && string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase))
+                {
+                    int contentLen = 0;
+                    foreach (string line in headerText.Split('\n'))
+                    {
+                        if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)
+                            && int.TryParse(line["Content-Length:".Length..].Trim(), out int parsedLen))
+                        {
+                            contentLen = Math.Clamp(parsedLen, 0, 16 * 1024);
+                        }
+                    }
+
+                    string bodyText = "";
+                    if (headerEndIdx >= 0)
+                    {
+                        int bodyStartByte = Encoding.UTF8.GetByteCount(rawHead[..(headerEndIdx + 4)]);
+                        using var ms = new MemoryStream();
+                        if (n > bodyStartByte) ms.Write(buf, bodyStartByte, n - bodyStartByte);
+                        while (ms.Length < contentLen)
+                        {
+                            int more = await stream.ReadAsync(buf, 0, Math.Min(buf.Length, contentLen - (int)ms.Length), ct).ConfigureAwait(false);
+                            if (more <= 0) break;
+                            ms.Write(buf, 0, more);
+                        }
+                        bodyText = Encoding.UTF8.GetString(ms.ToArray());
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(bodyText))
+                    {
+                        using JsonDocument doc = JsonDocument.Parse(bodyText);
+                        JsonElement root = doc.RootElement;
+                        string? uri = root.TryGetProperty("uri", out JsonElement uEl) ? uEl.GetString() : null;
+                        if (!string.IsNullOrWhiteSpace(uri))
+                        {
+                            string? title = root.TryGetProperty("title", out JsonElement tEl) ? tEl.GetString() : null;
+                            string? sub = root.TryGetProperty("subtitle", out JsonElement sEl) ? sEl.GetString() : null;
+                            string? ctx = root.TryGetProperty("context_uri", out JsonElement cEl) ? cEl.GetString() : null;
+                            string? show = root.TryGetProperty("show_uri", out JsonElement shEl) ? shEl.GetString() : null;
+                            string? img = root.TryGetProperty("image_url", out JsonElement iEl) ? iEl.GetString() : null;
+                            bool? isStory = root.TryGetProperty("is_story", out JsonElement stEl) && (stEl.ValueKind == JsonValueKind.True || stEl.ValueKind == JsonValueKind.False)
+                                ? stEl.GetBoolean()
+                                : null;
+                            int posMs = root.TryGetProperty("position_ms", out JsonElement pEl) && pEl.TryGetInt32(out int pVal) ? pVal : 0;
+                            int durMs = root.TryGetProperty("duration_ms", out JsonElement dEl) && dEl.TryGetInt32(out int dVal) ? dVal : 0;
+                            RememberLastPlayed(uri, title, sub, ctx, show, img, isStory, posMs, durMs);
+                        }
+                    }
+                    await WriteHttpResponseAsync(stream, 200, "application/json", Encoding.UTF8.GetBytes("{\"ok\":true}"), ct).ConfigureAwait(false);
                     return;
                 }
 
@@ -1535,12 +1776,37 @@ internal sealed class MuseSpotifyClient : IDisposable
         }
     }
 
-    internal static string BuildPlayerHtml(string sessionSecret, string deviceName, int initialVolumePercent = DefaultVolumePercent)
+    internal static string BuildPlayerHtml(
+        string sessionSecret,
+        string deviceName,
+        int initialVolumePercent = DefaultVolumePercent,
+        MuseSpotifyLastPlayed? lastPlayed = null,
+        bool autoResumeLast = false)
     {
         string jsSecret = JsonSerializer.Serialize(sessionSecret);
         string jsName = JsonSerializer.Serialize(deviceName);
         int clampedInitVol = Math.Clamp(initialVolumePercent, 5, 100);
         string jsInitVol = (clampedInitVol / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
+        string jsLastPlayed = lastPlayed is not null && !string.IsNullOrWhiteSpace(lastPlayed.Uri)
+            ? JsonSerializer.Serialize(new
+            {
+                uri = lastPlayed.Uri,
+                title = lastPlayed.Title ?? "",
+                subtitle = lastPlayed.Subtitle ?? "",
+                context_uri = lastPlayed.ContextUri ?? "",
+                show_uri = lastPlayed.ShowUri ?? "",
+                image_url = lastPlayed.ImageUrl ?? "",
+                is_story = lastPlayed.IsStory,
+                position_ms = lastPlayed.GetResumePositionMs(),
+                duration_ms = Math.Max(0, lastPlayed.DurationMs),
+            })
+            : "null";
+        string jsAutoResume = autoResumeLast ? "true" : "false";
+        string initialTitleHtml = WebUtility.HtmlEncode(!string.IsNullOrWhiteSpace(lastPlayed?.Title) ? lastPlayed!.Title! : "Spotify Patate");
+        string initialSubHtml = WebUtility.HtmlEncode(!string.IsNullOrWhiteSpace(lastPlayed?.Subtitle) ? lastPlayed!.Subtitle! : "Prêt pour la musique et les histoires !");
+        string initialStatusHtml = lastPlayed is not null && !string.IsNullOrWhiteSpace(lastPlayed.Uri)
+            ? WebUtility.HtmlEncode("Connexion… reprise de la dernière écoute")
+            : "Connexion au lecteur Spotify…";
         return $$"""
             <!DOCTYPE html>
             <html lang="fr">
@@ -1589,7 +1855,9 @@ internal sealed class MuseSpotifyClient : IDisposable
               .title { font-size: 20px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
               .sub { font-size: 14px; color: #9ecbb0; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
               .status { font-size: 12.5px; color: #7be8a2; margin-top: 4px; }
-              .controls { display: flex; gap: 10px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+              .controls { display: flex; gap: 10px; align-items: center; margin-top: 8px; flex-wrap: nowrap; }
+              .vol-controls { display: flex; gap: 10px; align-items: center; margin-top: 8px; flex-wrap: nowrap; }
+              .vol-controls button { padding: 8px 13px; font-size: 15px; }
               .btn-exit-fs {
                 display: none; margin-top: 18px; align-self: flex-start;
                 padding: 13px 22px; border-radius: 999px; font-size: 16px;
@@ -1640,6 +1908,12 @@ internal sealed class MuseSpotifyClient : IDisposable
               }
               body.fullscreen .controls .btn-play {
                 min-width: 96px; font-size: 26px;
+              }
+              body.fullscreen .vol-controls {
+                margin-top: 14px; gap: 14px;
+              }
+              body.fullscreen .vol-controls button {
+                padding: 14px 20px; font-size: 22px; border-radius: 18px;
               }
               body.fullscreen .btn-exit-fs {
                 display: inline-flex; align-items: center; gap: 8px;
@@ -1717,13 +1991,15 @@ internal sealed class MuseSpotifyClient : IDisposable
             <div class="now">
               <img class="cover" id="cover" onclick="toggleFullscreen()" title="Appuie pour agrandir / réduire" src="data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231db954'/%3E%3Cstop offset='100%25' stop-color='%23103622'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23g)'/%3E%3Cpath d='M52 80a10 10 0 1 1-6-9.2V40l36-8v38a10 10 0 1 1-6-9.2V45.5l-24 5.3V80z' fill='%23ffffff'/%3E%3C/svg%3E" alt="Pochette">
               <div class="meta">
-                <div class="title" id="title">Spotify Patate</div>
-                <div class="sub" id="sub">Prêt pour la musique et les histoires !</div>
-                <div class="status" id="status">Connexion au lecteur Spotify…</div>
+                <div class="title" id="title">{{initialTitleHtml}}</div>
+                <div class="sub" id="sub">{{initialSubHtml}}</div>
+                <div class="status" id="status">{{initialStatusHtml}}</div>
                 <div class="controls">
                   <button onclick="prevTrack()">⏮</button>
                   <button class="btn-play" id="btnPlay" onclick="togglePlay()">▶</button>
                   <button onclick="nextTrack()">⏭</button>
+                </div>
+                <div class="vol-controls">
                   <button onclick="changeVol(-0.08)">🔉</button>
                   <span class="vol-pill" id="volLabel">{{clampedInitVol}} %</span>
                   <button onclick="changeVol(0.08)">🔊</button>
@@ -1739,6 +2015,8 @@ internal sealed class MuseSpotifyClient : IDisposable
             <script>
               const SECRET = {{jsSecret}};
               const DEVICE_NAME = {{jsName}};
+              const LAST_PLAYED = {{jsLastPlayed}};
+              const AUTO_RESUME_LAST = {{jsAutoResume}};
               const DEFAULT_MUSIC_IMG = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231db954'/%3E%3Cstop offset='100%25' stop-color='%23103622'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23g)'/%3E%3Cpath d='M52 80a10 10 0 1 1-6-9.2V40l36-8v38a10 10 0 1 1-6-9.2V45.5l-24 5.3V80z' fill='%23ffffff'/%3E%3C/svg%3E";
               const DEFAULT_STORY_IMG = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='s' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%238b5cf6'/%3E%3Cstop offset='100%25' stop-color='%232e1065'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23s)'/%3E%3Cpath d='M28 36c11-4 22-4 32 2 10-6 21-6 32-2v48c-11-4-22-4-32 2-10-6-21-6-32-2V36zm32 6v40' stroke='%23ffffff' stroke-width='5' fill='none' stroke-linejoin='round'/%3E%3C/svg%3E";
               let player = null;
@@ -1753,13 +2031,66 @@ internal sealed class MuseSpotifyClient : IDisposable
               let storiesLoading = false;
               let storiesLoaded = false;
               let activePlIdx = 0; // -1 = onglet Histoires
-              let currentTrackUri = '';
+              let currentTrackUri = (LAST_PLAYED && LAST_PLAYED.uri) ? LAST_PLAYED.uri : '';
+              let currentContextUri = (LAST_PLAYED && LAST_PLAYED.context_uri) ? LAST_PLAYED.context_uri : '';
+              let currentShowUri = (LAST_PLAYED && LAST_PLAYED.show_uri) ? LAST_PLAYED.show_uri : '';
+              let currentTitle = (LAST_PLAYED && LAST_PLAYED.title) ? LAST_PLAYED.title : '';
+              let currentSubtitle = (LAST_PLAYED && LAST_PLAYED.subtitle) ? LAST_PLAYED.subtitle : '';
+              let currentImage = (LAST_PLAYED && LAST_PLAYED.image_url) ? LAST_PLAYED.image_url : '';
+              let currentIsStory = !!(LAST_PLAYED && LAST_PLAYED.is_story);
+              let lastSavedTrackUri = '';
+              let lastSavedPosMs = 0;
+              let lastSavedAtMs = 0;
+              let hasAutoResumed = false;
+              let hasUserPlaybackAction = false;
               let isPlayingNow = false;
               let isFullscreen = false;
               let autoFsTimer = null;
               let fsFadeTimer = null;
               let lastPlayTapMs = 0;
               const AUTO_FS_DELAY_MS = 30000;
+              if (LAST_PLAYED && LAST_PLAYED.image_url) {
+                const cov = document.getElementById('cover');
+                if (cov) cov.src = LAST_PLAYED.image_url;
+              }
+              if (LAST_PLAYED && LAST_PLAYED.is_story) {
+                activePlIdx = -1;
+              }
+
+              function postLastPlayed(payload, force) {
+                if (!payload || !payload.uri) return;
+                const nowMs = Date.now();
+                const pos = Math.max(0, Math.round(payload.position_ms || 0));
+                if (!force) {
+                  const sameUri = payload.uri === lastSavedTrackUri;
+                  const tooSoon = (nowMs - lastSavedAtMs) < 20000;
+                  const tinyMove = Math.abs(pos - lastSavedPosMs) < 5000;
+                  if (sameUri && (tooSoon || tinyMove)) return;
+                }
+                lastSavedTrackUri = payload.uri;
+                lastSavedPosMs = pos;
+                lastSavedAtMs = nowMs;
+                fetch('/last-played?s=' + encodeURIComponent(SECRET), {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(payload)
+                }).catch(() => {});
+              }
+
+              async function resumeLastPlayedIfAny() {
+                if (!LAST_PLAYED || !LAST_PLAYED.uri) return false;
+                const uri = LAST_PLAYED.uri;
+                const isCtx = uri.indexOf('spotify:playlist:') === 0
+                  || uri.indexOf('spotify:album:') === 0
+                  || uri.indexOf('spotify:show:') === 0;
+                const ctx = !isCtx ? (LAST_PLAYED.context_uri || null) : null;
+                const isStory = !!LAST_PLAYED.is_story
+                  || uri.indexOf('spotify:episode:') === 0
+                  || uri.indexOf('spotify:show:') === 0;
+                const posMs = (!isCtx && LAST_PLAYED.position_ms > 0) ? Math.round(LAST_PLAYED.position_ms) : 0;
+                await playUriOnTablet(uri, isCtx, ctx, isStory, LAST_PLAYED.show_uri || null, posMs);
+                return true;
+              }
 
               function clearAutoFullscreenTimer() {
                 if (autoFsTimer) {
@@ -1829,7 +2160,8 @@ internal sealed class MuseSpotifyClient : IDisposable
                 } catch (e) {}
               }
 
-              async function playUriOnTablet(uri, isContext, contextUri, isStory, showUri) {
+              async function playUriOnTablet(uri, isContext, contextUri, isStory, showUri, positionMs) {
+                hasUserPlaybackAction = true;
                 const nowMs = Date.now();
                 if (nowMs - lastPlayTapMs < 850) return;
                 lastPlayTapMs = nowMs;
@@ -1848,6 +2180,7 @@ internal sealed class MuseSpotifyClient : IDisposable
                   (isContext && typeof uri === 'string' && uri.indexOf('spotify:playlist:') === 0) ||
                   (typeof contextUri === 'string' && contextUri.indexOf('spotify:playlist:') === 0)
                 );
+                const safePosMs = (typeof positionMs === 'number' && positionMs > 0) ? Math.round(positionMs) : 0;
 
                 document.getElementById('status').textContent = isStory ? 'Lancement de l\'histoire…' : 'Lancement de la lecture…';
 
@@ -1865,24 +2198,32 @@ internal sealed class MuseSpotifyClient : IDisposable
                       const qr = await fetch(qUrl);
                       const qj = qr.ok ? await qr.json() : null;
                       if (qj && Array.isArray(qj.uris) && qj.uris.length > 0) {
-                        body = { uris: qj.uris };
+                        body = safePosMs > 0 ? { uris: qj.uris, position_ms: safePosMs } : { uris: qj.uris };
                       } else if (qj && qj.show_uri) {
-                        body = { context_uri: qj.show_uri, offset: { uri: uri } };
+                        body = safePosMs > 0
+                          ? { context_uri: qj.show_uri, offset: { uri: uri }, position_ms: safePosMs }
+                          : { context_uri: qj.show_uri, offset: { uri: uri } };
                         usedShowOffset = true;
                       } else {
-                        body = { uris: [uri] };
+                        body = safePosMs > 0 ? { uris: [uri], position_ms: safePosMs } : { uris: [uri] };
                       }
                     } catch (e) {
-                      body = { uris: [uri] };
+                      body = safePosMs > 0 ? { uris: [uri], position_ms: safePosMs } : { uris: [uri] };
                     }
                   }
                 } else {
                   if (isPlaylistPlayback && isContext) {
                     await setSpotifyShuffle(tok, true);
                   }
-                  body = isContext
-                    ? { context_uri: uri }
-                    : (contextUri ? { context_uri: contextUri, offset: { uri: uri } } : { uris: [uri] });
+                  if (isContext) {
+                    body = { context_uri: uri };
+                  } else if (contextUri) {
+                    body = safePosMs > 0
+                      ? { context_uri: contextUri, offset: { uri: uri }, position_ms: safePosMs }
+                      : { context_uri: contextUri, offset: { uri: uri } };
+                  } else {
+                    body = safePosMs > 0 ? { uris: [uri], position_ms: safePosMs } : { uris: [uri] };
+                  }
                 }
 
                 let resp = await fetch('https://api.spotify.com/v1/me/player/play?device_id=' + encodeURIComponent(deviceId), {
@@ -1890,11 +2231,12 @@ internal sealed class MuseSpotifyClient : IDisposable
                   headers: { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' },
                   body: JSON.stringify(body)
                 });
-                if (!resp.ok && usedShowOffset && (resp.status === 400 || resp.status === 404)) {
+                if (!resp.ok && (usedShowOffset || (!isContext && contextUri)) && (resp.status === 400 || resp.status === 404)) {
+                  const fallback = safePosMs > 0 ? { uris: [uri], position_ms: safePosMs } : { uris: [uri] };
                   resp = await fetch('https://api.spotify.com/v1/me/player/play?device_id=' + encodeURIComponent(deviceId), {
                     method: 'PUT',
                     headers: { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ uris: [uri] })
+                    body: JSON.stringify(fallback)
                   });
                 }
                 if (!resp.ok) {
@@ -1903,6 +2245,26 @@ internal sealed class MuseSpotifyClient : IDisposable
                   document.getElementById('status').textContent = 'Erreur lecture (HTTP ' + resp.status + ')' + (detail ? ' : ' + detail.slice(0, 80) : '');
                   return;
                 }
+                const isSameTrack = uri === currentTrackUri;
+                currentTrackUri = uri;
+                currentContextUri = isContext ? uri : (contextUri || '');
+                currentShowUri = showUri || '';
+                currentIsStory = !!isStory;
+                if (!isSameTrack) {
+                  currentTitle = '';
+                  currentSubtitle = '';
+                  currentImage = '';
+                }
+                postLastPlayed({
+                  uri: uri,
+                  title: currentTitle,
+                  subtitle: currentSubtitle,
+                  context_uri: currentContextUri,
+                  show_uri: currentShowUri,
+                  image_url: currentImage,
+                  is_story: currentIsStory,
+                  position_ms: safePosMs
+                }, true);
                 // Confirme le mode aléatoire (ON pour playlist musique, OFF pour histoires) après démarrage du lecteur
                 if (isStory) {
                   await setSpotifyShuffle(tok, false);
@@ -1947,6 +2309,17 @@ internal sealed class MuseSpotifyClient : IDisposable
                   if (window.patate && window.patate.action) {
                     window.patate.action('spotify_ready', { deviceId: device_id });
                   }
+                  if (AUTO_RESUME_LAST && LAST_PLAYED && LAST_PLAYED.uri && !hasAutoResumed) {
+                    hasAutoResumed = true;
+                    setTimeout(async () => {
+                      if (hasUserPlaybackAction || !player) return;
+                      try {
+                        const st = await player.getCurrentState();
+                        if (st) return;
+                      } catch (e) {}
+                      resumeLastPlayedIfAny().catch(() => {});
+                    }, 700);
+                  }
                 });
 
                 player.addListener('not_ready', () => {
@@ -1967,14 +2340,36 @@ internal sealed class MuseSpotifyClient : IDisposable
                   if (!state) return;
                   const tr = state.track_window && state.track_window.current_track;
                   if (tr) {
+                    const prevUri = currentTrackUri;
                     currentTrackUri = tr.uri || '';
-                    document.getElementById('title').textContent = tr.name || 'Spotify';
+                    currentTitle = tr.name || 'Spotify';
+                    document.getElementById('title').textContent = currentTitle;
                     const artists = (tr.artists || []).map(a => a.name).join(', ');
-                    document.getElementById('sub').textContent = artists || (tr.album && tr.album.name) || '';
+                    currentSubtitle = artists || (tr.album && tr.album.name) || '';
+                    document.getElementById('sub').textContent = currentSubtitle;
                     const imgs = (tr.album && tr.album.images) || [];
                     const bestImg = imgs.reduce((best, cur) => (!best || (cur.width || 0) > (best.width || 0)) ? cur : best, null);
-                    if (bestImg && bestImg.url) document.getElementById('cover').src = bestImg.url;
+                    if (bestImg && bestImg.url) {
+                      currentImage = bestImg.url;
+                      document.getElementById('cover').src = currentImage;
+                    }
+                    if (state.context && state.context.uri) currentContextUri = state.context.uri;
+                    currentIsStory = currentTrackUri.indexOf('spotify:episode:') === 0
+                      || currentTrackUri.indexOf('spotify:show:') === 0
+                      || (tr.type === 'episode');
                     highlightPlayingCard();
+                    const uriChanged = currentTrackUri && currentTrackUri !== prevUri;
+                    postLastPlayed({
+                      uri: currentTrackUri,
+                      title: currentTitle,
+                      subtitle: currentSubtitle,
+                      context_uri: currentContextUri,
+                      show_uri: currentShowUri,
+                      image_url: currentImage,
+                      is_story: currentIsStory,
+                      position_ms: Math.max(0, Math.round(state.position || 0)),
+                      duration_ms: Math.max(0, Math.round(state.duration || 0))
+                    }, uriChanged || !!state.paused);
                   }
                   const wasPlaying = isPlayingNow;
                   isPlayingNow = !state.paused;
@@ -2011,6 +2406,7 @@ internal sealed class MuseSpotifyClient : IDisposable
                 try {
                   const st = await player.getCurrentState();
                   if (!st) {
+                    if (await resumeLastPlayedIfAny()) return;
                     if (activePlIdx === -1 && storiesData.length > 0) {
                       const pick = storiesData[Math.floor(Math.random() * storiesData.length)];
                       await playUriOnTablet(pick.uri, pick.type === 'show', null, true, pick.show_uri);
@@ -2333,6 +2729,26 @@ internal sealed class MuseSpotifyClient : IDisposable
               document.getElementById('tracks').addEventListener('pointerdown', function() {
                 if (isPlayingNow && !isFullscreen) scheduleAutoFullscreenIfPlaying();
               });
+
+              setInterval(() => {
+                if (!isPlayingNow || !player || !player.getCurrentState) return;
+                player.getCurrentState().then(st => {
+                  if (!st || st.paused) return;
+                  const tr = st.track_window && st.track_window.current_track;
+                  if (!tr || !tr.uri) return;
+                  postLastPlayed({
+                    uri: tr.uri,
+                    title: tr.name || currentTitle,
+                    subtitle: ((tr.artists || []).map(a => a.name).join(', ')) || currentSubtitle,
+                    context_uri: (st.context && st.context.uri) || currentContextUri,
+                    show_uri: currentShowUri,
+                    image_url: currentImage,
+                    is_story: tr.uri.indexOf('spotify:episode:') === 0 || tr.uri.indexOf('spotify:show:') === 0 || tr.type === 'episode',
+                    position_ms: Math.max(0, Math.round(st.position || 0)),
+                    duration_ms: Math.max(0, Math.round(st.duration || 0))
+                  }, false);
+                }).catch(() => {});
+              }, 20000);
 
               fetch('/playlists?s=' + encodeURIComponent(SECRET))
                 .then(r => r.json())

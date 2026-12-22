@@ -929,6 +929,176 @@ public sealed class MuseProtocolAndClientTests
     }
 
     [Fact]
+    public async Task MuseDeviceTools_ShowGames_OnlyPatatePrefixedApps_AndMenuOpensGames()
+    {
+        string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r2g", "gadget-test", "Patate"));
+        Assert.Contains("\"ui.show_games\"", regJson);
+
+        Assert.True(MuseDeviceTools.TryParseGameSlug("patate-runner", out string slug1));
+        Assert.Equal("patate-runner", slug1);
+        Assert.False(MuseDeviceTools.TryParseGameSlug("runner", out _));
+        Assert.False(MuseDeviceTools.TryParseGameSlug("../magic-recipe", out _));
+        Assert.False(MuseDeviceTools.TryParseGameSlug("patate-", out _));
+
+        string appsDir = Path.Combine(Path.GetTempPath(), "musetablet-games-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(appsDir);
+            File.WriteAllText(Path.Combine(appsDir, "patate-magic-recipe.html"), "<html><head><title>Recette Magique</title></head><body>jeu</body></html>");
+            File.WriteAllText(Path.Combine(appsDir, "patate-runner.html"), "<html><body>sans titre</body></html>");
+            File.WriteAllText(Path.Combine(appsDir, "magic-recipe.html"), "<html><head><title>Sans préfixe</title></head><body>x</body></html>");
+            File.WriteAllText(Path.Combine(appsDir, "angry-birds.html"), "<html><body>x</body></html>");
+
+            Assert.True(MuseDeviceTools.TryLoadGameApp(appsDir, "patate-runner", out string loadedSlug, out string loadedTitle, out string loadedHtml));
+            Assert.Equal("patate-runner", loadedSlug);
+            Assert.Equal("Runner", loadedTitle);
+            Assert.Contains("sans titre", loadedHtml);
+            Assert.False(MuseDeviceTools.TryLoadGameApp(appsDir, "magic-recipe", out _, out _, out _));
+
+            var tools = new MuseDeviceTools(appsDirectory: appsDir);
+            MuseTablet.UI.MuseWebAppRequest? lastReq = null;
+            tools.WebAppRequested += r => lastReq = r;
+
+            using JsonDocument emptyDoc = JsonDocument.Parse("{}");
+            var res = await tools.TryExecuteAsync("ui.show_games", emptyDoc.RootElement, CancellationToken.None);
+            Assert.Equal(true, res!["ok"]);
+            var payload = Assert.IsType<Dictionary<string, object?>>(res!["payload"]);
+            var games = Assert.IsType<List<string>>(payload["games"]);
+            Assert.Equal(new[] { "patate-magic-recipe", "patate-runner" }, games);
+            Assert.Equal(2, payload["count"]);
+
+            Assert.NotNull(lastReq);
+            Assert.Equal("Jeux de Patate", lastReq!.Title);
+            Assert.Contains("patate-magic-recipe", lastReq.Html);
+            Assert.Contains("Recette Magique", lastReq.Html);
+            Assert.Contains("Runner", lastReq.Html);
+            Assert.Contains("open_game", lastReq.Html);
+            Assert.DoesNotContain("angry-birds", lastReq.Html);
+            Assert.DoesNotContain("Sans préfixe", lastReq.Html);
+
+            // Cartes du menu : vignettes photo intégrées (data URI) à la place des emojis.
+            Assert.Contains("data:image/jpeg;base64,", lastReq.Html);
+            Assert.Contains("min-height:100vh", lastReq.Html);
+            Assert.DoesNotContain("🍳", lastReq.Html);
+            Assert.DoesNotContain("🏃", lastReq.Html);
+            Assert.Contains("data:image/jpeg;base64,", MuseDeviceTools.GameMenuImageForSlug("patate-angry-birds"));
+            Assert.Contains("data:image/jpeg;base64,", MuseDeviceTools.GameMenuImageForSlug("patate-runner"));
+        }
+        finally
+        {
+            if (Directory.Exists(appsDir)) Directory.Delete(appsDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task MuseDeviceTools_DeleteApp_RemovesFileAndFolder_Idempotent_ClosesOpenApp_AndValidatesName()
+    {
+        string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r2d", "gadget-test", "Patate"));
+        Assert.Contains("\"ui.delete_app\"", regJson);
+        Assert.True(MuseDeviceTools.IsValidAppNameForDelete("patate-runner-pixel", out string validSlug));
+        Assert.Equal("patate-runner-pixel", validSlug);
+        Assert.False(MuseDeviceTools.IsValidAppNameForDelete("../patate-runner", out _));
+        Assert.False(MuseDeviceTools.IsValidAppNameForDelete("a/b", out _));
+        Assert.False(MuseDeviceTools.IsValidAppNameForDelete("bad name", out _));
+        Assert.False(MuseDeviceTools.IsValidAppNameForDelete("UPPER", out _));
+        Assert.False(MuseDeviceTools.IsValidAppNameForDelete("-patate", out _));
+
+        string appsDir = Path.Combine(Path.GetTempPath(), "musetablet-delete-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(appsDir);
+            File.WriteAllText(Path.Combine(appsDir, "patate-runner.html"), "<html><head><title>Patate Runner</title></head><body>runner</body></html>");
+            File.WriteAllText(Path.Combine(appsDir, "patate-runner-pixel.html"), "<html><head><title>Patate Runner Pixel</title></head><body>pixel</body></html>");
+            string folderApp = Path.Combine(appsDir, "patate-folder");
+            Directory.CreateDirectory(folderApp);
+            File.WriteAllText(Path.Combine(folderApp, "index.html"), "<html>folder</html>");
+
+            var tools = new MuseDeviceTools(appsDirectory: appsDir);
+            MuseTablet.UI.MuseWebAppRequest? lastReq = null;
+            int closeCount = 0;
+            tools.WebAppRequested += r => lastReq = r;
+            tools.WebAppCloseRequested += () => closeCount++;
+
+            // Ouverture de patate-runner (appli courante), puis suppression de patate-runner-pixel.
+            using JsonDocument openParams = JsonDocument.Parse("""{"name":"patate-runner"}""");
+            var openRes = await tools.TryExecuteAsync("ui.open_app", openParams.RootElement, CancellationToken.None);
+            Assert.Equal(true, openRes!["ok"]);
+            Assert.Equal("patate-runner", tools.CurrentAppSlug);
+
+            using JsonDocument delPixel = JsonDocument.Parse("""{"name":"patate-runner-pixel"}""");
+            var delRes = await tools.TryExecuteAsync("ui.delete_app", delPixel.RootElement, CancellationToken.None);
+            Assert.Equal(true, delRes!["ok"]);
+            var delPayload = Assert.IsType<Dictionary<string, object?>>(delRes!["payload"]);
+            Assert.Equal("Mini-app « patate-runner-pixel » supprimée.", delPayload["message"]);
+            Assert.Equal(true, delPayload["deleted"]);
+            Assert.Equal(0, delPayload["error_count"]);
+            Assert.False(File.Exists(Path.Combine(appsDir, "patate-runner-pixel.html")));
+            Assert.Equal(0, closeCount); // patate-runner est ouverte, pas pixel : aucune fermeture
+
+            // Idempotent : deuxième suppression = ok:true, déjà absente.
+            var delAgain = await tools.TryExecuteAsync("ui.delete_app", delPixel.RootElement, CancellationToken.None);
+            Assert.Equal(true, delAgain!["ok"]);
+            var againPayload = Assert.IsType<Dictionary<string, object?>>(delAgain!["payload"]);
+            Assert.Equal(false, againPayload["deleted"]);
+            Assert.Contains("déjà absente", (string)againPayload["message"]!);
+
+            // list_apps ne contient plus pixel, patate-runner reste ouvrable.
+            using JsonDocument emptyDoc = JsonDocument.Parse("{}");
+            var listRes = await tools.TryExecuteAsync("ui.list_apps", emptyDoc.RootElement, CancellationToken.None);
+            var apps = Assert.IsType<List<string>>(Assert.IsType<Dictionary<string, object?>>(listRes!["payload"])["apps"]);
+            Assert.DoesNotContain("patate-runner-pixel", apps);
+            Assert.Contains("patate-runner", apps);
+            lastReq = null;
+            var reopenRes = await tools.TryExecuteAsync("ui.open_app", openParams.RootElement, CancellationToken.None);
+            Assert.Equal(true, reopenRes!["ok"]);
+            Assert.Contains("runner", lastReq!.Html);
+
+            // Le menu Jeux ne montre plus l'appli supprimée.
+            var menuGames = tools.ShowGamesMenu();
+            Assert.DoesNotContain("patate-runner-pixel", menuGames);
+            Assert.Contains("patate-runner", menuGames);
+            Assert.DoesNotContain("patate-runner-pixel", lastReq!.Html);
+
+            // Suppression d'un dossier d'appli (forme dossier + index.html).
+            Assert.True(Directory.Exists(folderApp));
+            using JsonDocument delFolder = JsonDocument.Parse("""{"name":"patate-folder"}""");
+            var delFolderRes = await tools.TryExecuteAsync("ui.delete_app", delFolder.RootElement, CancellationToken.None);
+            Assert.Equal(true, delFolderRes!["ok"]);
+            Assert.False(Directory.Exists(folderApp));
+
+            // Appli actuellement ouverte : fermée d'abord (WebAppCloseRequested), puis supprimée.
+            _ = await tools.TryExecuteAsync("ui.open_app", openParams.RootElement, CancellationToken.None);
+            Assert.Equal("patate-runner", tools.CurrentAppSlug);
+            int closesBefore = closeCount;
+            using JsonDocument delRunner = JsonDocument.Parse("""{"name":"patate-runner"}""");
+            var delRunnerRes = await tools.TryExecuteAsync("ui.delete_app", delRunner.RootElement, CancellationToken.None);
+            Assert.Equal(true, delRunnerRes!["ok"]);
+            Assert.Equal(closesBefore + 1, closeCount);
+            Assert.Null(tools.CurrentAppSlug);
+            Assert.False(File.Exists(Path.Combine(appsDir, "patate-runner.html")));
+
+            // Noms invalides refusés, paramètres manquants refusés.
+            foreach (string badJson in new[]
+            {
+                """{"name":"../patate-runner"}""",
+                """{"name":"a/b"}""",
+                """{"name":"bad name"}""",
+                """{"name":"UPPER"}""",
+                """{}""",
+            })
+            {
+                using JsonDocument badDoc = JsonDocument.Parse(badJson);
+                var badRes = await tools.TryExecuteAsync("ui.delete_app", badDoc.RootElement, CancellationToken.None);
+                Assert.Equal(false, badRes!["ok"]);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(appsDir)) Directory.Delete(appsDir, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task MuseDeviceTools_ShowImage_RendersFullHeightOnBlack_And_AutoClosesAfterDuration()
     {
         string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r3", "gadget-test", "Patate"));
@@ -1065,6 +1235,8 @@ public sealed class MuseProtocolAndClientTests
         string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r4", "gadget-test", "Patate"));
         Assert.Contains("\"ui.show_video\"", regJson);
         Assert.Contains("ui.show_video", MuseCredentialStore.DefaultGuideMarkdown);
+        Assert.Contains("Postures de tête", MuseCredentialStore.DefaultGuideMarkdown);
+        Assert.Contains("repos actif", MuseCredentialStore.DefaultGuideMarkdown);
 
         string sandboxMp4 = "sandbox://workspace/imagine_media/media-generation-nezuko-tanjiro-0-939d78ea-a3a6-4fda-9fbe-4a58d805a52d.mp4";
         Assert.Equal(
@@ -1255,6 +1427,10 @@ public sealed class MuseProtocolAndClientTests
         Assert.True(MuseHeadController.TryGetGesture("nod_yes", out _));
         Assert.True(MuseHeadController.TryGetGesture("oui", out var nodAlias));
         Assert.Equal("nod_yes", nodAlias.Name);
+        Assert.True(MuseHeadController.TryGetGesture("sleep", out var sleepGesture));
+        Assert.Equal("sleep", sleepGesture.Name);
+        Assert.True(MuseHeadController.TryGetGesture("wake_up", out var wakeGesture));
+        Assert.Equal("wake_up", wakeGesture.Name);
 
         var sentLines = new List<string>();
         var head = new MuseHeadController(
@@ -1280,7 +1456,207 @@ public sealed class MuseProtocolAndClientTests
         Assert.Equal(true, mRes!["ok"]);
         Assert.Equal(2, sentLines.Count);
         Assert.Contains("\"yaw\":-15", sentLines[1]);
-        Assert.Contains("\"pitch\":10", sentLines[1]);
+        // head.move pitch=10 est un décalage depuis le repos actif +20 -> envoyé 30.
+        Assert.Contains("\"pitch\":30", sentLines[1]);
+
+        // Gestes : pitch relatif au repos actif (+20°) converti en absolu à l'envoi.
+        // nod_yes (double, vers l'avant d'abord) : [20, 0, 20, 0, 20].
+        static double[] SentPitches(string line)
+        {
+            using JsonDocument sent = JsonDocument.Parse(line);
+            return sent.RootElement.GetProperty("moves").EnumerateArray()
+                .Select(k => k.GetProperty("pitch").GetDouble()).ToArray();
+        }
+
+        using JsonDocument nParams = JsonDocument.Parse("""{"gesture":"nod_yes"}""");
+        var nRes = await tools.TryExecuteAsync("head.gesture", nParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, nRes!["ok"]);
+        Assert.Equal(new[] { 20.0, 0.0, 20.0, 0.0, 20.0 }, SentPitches(sentLines[^1]));
+
+        // sleep se termine au repos 0, wake_up au repos actif +20.
+        using JsonDocument sParams = JsonDocument.Parse("""{"gesture":"sleep"}""");
+        var sRes = await tools.TryExecuteAsync("head.gesture", sParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, sRes!["ok"]);
+        Assert.Equal(0.0, SentPitches(sentLines[^1])[^1]);
+
+        using JsonDocument wParams = JsonDocument.Parse("""{"gesture":"wake_up"}""");
+        var wRes = await tools.TryExecuteAsync("head.gesture", wParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, wRes!["ok"]);
+        Assert.Equal(20.0, SentPitches(sentLines[^1])[^1]);
+
+        // Webapp interactive ouverte : la tête ne doit pas bouger (garde-fou tools).
+        int sentBeforeWebApp = sentLines.Count;
+        using JsonDocument showParams = JsonDocument.Parse("""{"title":"Jeu test","html":"<h1>Jeu</h1>"}""");
+        var showRes = await tools.TryExecuteAsync("ui.show_html", showParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, showRes!["ok"]);
+
+        using JsonDocument blockedParams = JsonDocument.Parse("""{"gesture":"nod_yes"}""");
+        var blockedRes = await tools.TryExecuteAsync("head.gesture", blockedParams.RootElement, CancellationToken.None);
+        Assert.Equal(false, blockedRes!["ok"]);
+        Assert.Contains("Webapp interactive ouverte", blockedRes["error"]?.ToString() ?? "");
+        Assert.Equal(sentBeforeWebApp, sentLines.Count); // rien n'a été envoyé à la tête
+
+        using JsonDocument closeParams = JsonDocument.Parse("""{}""");
+        var closeRes2 = await tools.TryExecuteAsync("ui.close", closeParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, closeRes2!["ok"]);
+
+        var afterCloseRes = await tools.TryExecuteAsync("head.gesture", blockedParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, afterCloseRes!["ok"]);
+        Assert.Equal(sentBeforeWebApp + 1, sentLines.Count);
+
+        // Réglages ouverts : même garde, rien n'est envoyé à la tête.
+        using JsonDocument settingsParams = JsonDocument.Parse("""{"tab":"audio"}""");
+        var settingsRes = await tools.TryExecuteAsync("ui.show_settings", settingsParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, settingsRes!["ok"]);
+        int sentBeforeSettings = sentLines.Count;
+        var blockedSettingsRes = await tools.TryExecuteAsync("head.gesture", blockedParams.RootElement, CancellationToken.None);
+        Assert.Equal(false, blockedSettingsRes!["ok"]);
+        Assert.Contains("Réglages ouverts", blockedSettingsRes["error"]?.ToString() ?? "");
+        Assert.Equal(sentBeforeSettings, sentLines.Count);
+
+        // Mode sommeil du cou : commandes {"sleep":true/false} au serveur Go.
+        var sleepOnRes = await head.SendSleepModeAsync(true, CancellationToken.None);
+        Assert.True(sleepOnRes.Connected);
+        Assert.Contains("\"sleep\":true", sentLines[^1]);
+        var sleepOffRes = await head.SendSleepModeAsync(false, CancellationToken.None);
+        Assert.True(sleepOffRes.Connected);
+        Assert.Contains("\"sleep\":false", sentLines[^1]);
+    }
+
+    [Fact]
+    public void IdleController_TiredShown_TransitionsWithActivity()
+    {
+        // Le repos tête pitch 0 se déclenche dès le stade fatigué (45 min),
+        // et revient au repos actif dès la première activité.
+        var idle = new TabletApp.UI.IdleController(TimeSpan.FromMinutes(45), TimeSpan.FromMinutes(60));
+        Assert.False(idle.IsTiredShown);
+        Assert.False(idle.PollTired(TimeSpan.FromMinutes(44)));
+        Assert.False(idle.IsTiredShown);
+        Assert.True(idle.PollTired(TimeSpan.FromMinutes(45)));
+        Assert.True(idle.IsTiredShown);
+        idle.NotifyActivity(TimeSpan.FromMinutes(46));
+        Assert.False(idle.IsTiredShown);
+    }
+
+    [Fact]
+    public async Task MuseDeviceTools_GamePlayRobloxAndSwitch_OrchestratesImacMoonlightAndFrameInput()
+    {
+        // Payloads/URL Samsung Tizen + parsing d'entrée HDMI + mapping d'app ADB.
+        Assert.Contains("KEY_HDMI2", MuseSamsungTvClient.BuildRemoteKeyPayload("KEY_HDMI2"));
+        Assert.Contains("ms.remote.control", MuseSamsungTvClient.BuildRemoteKeyPayload("KEY_HDMI2"));
+        Assert.Contains("token=abc123", MuseSamsungTvClient.BuildConnectUri("192.168.0.66", "abc123").ToString());
+        Assert.DoesNotContain("token=", MuseSamsungTvClient.BuildConnectUri("192.168.0.66", null).ToString());
+        // Canal local Frame : KEY_HDMIn est ignoré sur les Frame récentes, on
+        // lance l'entrée par launch.extsource (vérifié sur la TV du salon).
+        string bffPayload = MuseSamsungTvClient.BuildMobileBffEmitPayload("launch.extsource", "3", "s/source.layer.hdmi@HDMI2");
+        Assert.Contains("ms.channel.emit", bffPayload);
+        Assert.Contains("/sec/tv/appdata/mobilebff", bffPayload);
+        Assert.Contains("launch.extsource", bffPayload);
+        Assert.Contains("s/source.layer.hdmi@HDMI2", bffPayload);
+        Assert.Contains("com.samsung.tv.mobilebff", MuseSamsungTvClient.BuildMobileBffConnectUri("192.168.0.66").ToString());
+        using JsonDocument sourcesDoc = JsonDocument.Parse("[{\"sourceId\":\"s/source.layer.tv@TV\",\"title\":\"TV\"},{\"sourceId\":\"s/source.layer.hdmi@HDMI1\",\"title\":\"Google TV\"},{\"sourceId\":\"s/source.layer.hdmi@HDMI2\",\"title\":\"iMac\"}]");
+        Assert.Equal("s/source.layer.hdmi@HDMI2", MuseSamsungTvClient.FindMobileBffInputId(sourcesDoc.RootElement, 2, tiles: false));
+        using JsonDocument tilesDoc = JsonDocument.Parse("[{\"appId\":\"s/source.layer.hdmi@HDMI1/1\",\"title\":\"Google TV\"}]");
+        Assert.Equal("s/source.layer.hdmi@HDMI1/1", MuseSamsungTvClient.FindMobileBffInputId(tilesDoc.RootElement, 1, tiles: true));
+        string bffRaw = JsonSerializer.Serialize(new { @event = "/sec/tv/appdata/mobilebff", data = "{\"id\":\"launch.extsource\",\"seqId\":\"3\",\"statusCode\":\"100\",\"response\":{\"status\":\"ok\"}}" });
+        Assert.True(MuseSamsungTvClient.TryParseMobileBffMessage(bffRaw, out string? bffOuter, out JsonElement bffInner));
+        Assert.Equal("/sec/tv/appdata/mobilebff", bffOuter);
+        Assert.True(MuseSamsungTvClient.IsMobileBffOk(bffInner));
+        Assert.True(MuseDeviceTools.TryParseHdmiInput("hdmi2", out int hdmi2));
+        Assert.Equal(2, hdmi2);
+        Assert.False(MuseDeviceTools.TryParseHdmiInput("hdmi9", out _));
+        Assert.Equal("com.limelight", MuseAndroidTvAdbClient.ResolveTvAppPackage("Moonlight"));
+
+        var devices = new List<MuseCastDevice>
+        {
+            new("65\" The Frame", "192.168.0.66", 8009, "Samsung Frame"),
+            new("Télé du bas", "192.168.0.22", 8009, "Google TV Streamer"),
+        };
+        var cast = new MuseChromecastClient(
+            discoverOverride: _ => Task.FromResult<IReadOnlyList<MuseCastDevice>>(devices));
+        var adbCommands = new List<string>();
+        var adb = new MuseAndroidTvAdbClient(shellOverride: (ip, cmd, ct) =>
+        {
+            adbCommands.Add(cmd);
+            return Task.FromResult(cmd.StartsWith("pm list packages", StringComparison.Ordinal)
+                ? "package:com.limelight\n"
+                : "Events injected: 1\n");
+        });
+        var samsungInputs = new List<int>();
+        var samsung = new MuseSamsungTvClient(
+            stateDirectory: Path.GetTempPath(),
+            switchOverride: (ip, hdmi, ct) =>
+            {
+                samsungInputs.Add(hdmi);
+                return Task.FromResult(new MuseSamsungSwitchResult(true, $"HDMI{hdmi} OK", ip, hdmi));
+            });
+        var imacCommands = new List<string>();
+        var imac = new MuseImacClient(
+            stateDirectory: Path.GetTempPath(),
+            runOverride: (cmd, ct) =>
+            {
+                imacCommands.Add(cmd);
+                return Task.FromResult("RUNNING");
+            });
+        var tools = new MuseDeviceTools(
+            chromecastClient: cast,
+            androidTvAdbClient: adb,
+            samsungTvClient: samsung,
+            imacClient: imac);
+
+        using JsonDocument empty = JsonDocument.Parse("{}");
+
+        // Roblox : iMac prêt, puis Frame -> HDMI2 (iMac).
+        var robloxRes = await tools.TryExecuteAsync("game.play_roblox", empty.RootElement, CancellationToken.None);
+        Assert.Equal(true, robloxRes!["ok"]);
+        Assert.Equal(new[] { 2 }, samsungInputs);
+
+        // Switch : source iMac (Sunshine), Moonlight sur la Télé du bas, Frame -> HDMI1.
+        var switchRes = await tools.TryExecuteAsync("game.play_switch", empty.RootElement, CancellationToken.None);
+        Assert.Equal(true, switchRes!["ok"]);
+        Assert.Equal(new[] { 2, 1 }, samsungInputs);
+        Assert.Contains(adbCommands, c => c.Contains("monkey -p com.limelight", StringComparison.Ordinal));
+        Assert.Contains(imacCommands, c => c.Contains("Sunshine", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task MuseImacClient_WindowsPlatform_UsesEncodedPowerShellCommands()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "muse-imac-win-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "imac.json"),
+                "{\"host\":\"192.168.0.44\",\"user\":\"mathias.kluba@gmail.com\",\"port\":22,\"platform\":\"windows\",\"switchMode\":\"sunshine\"}");
+            var commands = new List<string>();
+            var client = new MuseImacClient(
+                stateDirectory: dir,
+                runOverride: (cmd, ct) =>
+                {
+                    commands.Add(cmd);
+                    string script = DecodePs(cmd);
+                    return Task.FromResult(script.Contains("Sunshine.exe", StringComparison.Ordinal) ? "LAUNCHED_SUNSHINE" : "RUNNING");
+                });
+
+            var roblox = await client.EnsureRobloxAsync(CancellationToken.None);
+            Assert.True(roblox.Ok);
+            Assert.StartsWith("powershell -NoProfile -EncodedCommand ", commands[0]);
+            Assert.Contains("RobloxPlayerLauncher.exe", DecodePs(commands[0]));
+
+            var sw = await client.EnsureSwitchSourceAsync(CancellationToken.None);
+            Assert.True(sw.Ok);
+            Assert.Contains("Sunshine.exe", DecodePs(commands[1]));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+
+        static string DecodePs(string cmd)
+        {
+            string b64 = cmd.Split(' ').Last();
+            return Encoding.Unicode.GetString(Convert.FromBase64String(b64));
+        }
     }
 
     [Fact]

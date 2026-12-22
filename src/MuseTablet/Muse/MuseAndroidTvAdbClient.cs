@@ -199,6 +199,64 @@ internal sealed class MuseAndroidTvAdbClient
         }
     }
 
+    /// <summary>Nom convivial -> package Android TV, ou le package lui-même s'il est déjà valide. Null si inconnu.</summary>
+    internal static string? ResolveTvAppPackage(string? app)
+    {
+        if (string.IsNullOrWhiteSpace(app)) return null;
+        string normalized = app.Trim().ToLowerInvariant().Replace(" ", "", StringComparison.Ordinal);
+        return normalized switch
+        {
+            "moonlight" => "com.limelight",
+            "steamlink" or "steam" or "steam-link" => "com.valvesoftware.steamlink",
+            "youtube" => "com.google.android.youtube.tv",
+            "netflix" => "com.netflix.ninja",
+            "crunchyroll" => "com.crunchyroid",
+            _ => Regex.IsMatch(app.Trim(), @"^[A-Za-z][A-Za-z0-9_.]*$") ? app.Trim() : null,
+        };
+    }
+
+    /// <summary>
+    /// Lance une application installée sur la Google TV via ADB (`monkey` LAUNCHER),
+    /// après vérification de sa présence (`pm list packages`). Réveil auto de la TV.
+    /// </summary>
+    public async Task<MuseTvLaunchResult> LaunchAppAsync(
+        string deviceName,
+        string ipAddress,
+        string packageName,
+        string? label = null,
+        CancellationToken ct = default)
+    {
+        packageName = packageName?.Trim() ?? "";
+        if (!Regex.IsMatch(packageName, @"^[A-Za-z][A-Za-z0-9_.]*$"))
+        {
+            return new MuseTvLaunchResult(false, $"Package invalide : « {packageName} ».", deviceName, ipAddress, label, packageName);
+        }
+        string display = string.IsNullOrWhiteSpace(label) ? packageName : label.Trim();
+        try
+        {
+            string installed = await RunShellAsync(ipAddress, $"pm list packages {packageName}", ct).ConfigureAwait(false);
+            if (!installed.Contains($"package:{packageName}", StringComparison.OrdinalIgnoreCase))
+            {
+                return new MuseTvLaunchResult(false,
+                    $"Application {display} ({packageName}) non installée sur « {deviceName} ». Installe-la d'abord sur la TV.",
+                    deviceName, ipAddress, display, packageName);
+            }
+            string cmd = $"input keyevent KEYCODE_WAKEUP; monkey -p {packageName} -c android.intent.category.LAUNCHER 1";
+            string output = await RunShellAsync(ipAddress, cmd, ct).ConfigureAwait(false);
+            bool launched = output.Contains("Events injected: 1", StringComparison.OrdinalIgnoreCase)
+                || output.Contains("Starting: Intent", StringComparison.OrdinalIgnoreCase);
+            if (!launched)
+            {
+                return new MuseTvLaunchResult(false, $"La TV « {deviceName} » n'a pas pu lancer {display} : {output.Trim()}", deviceName, ipAddress, display, packageName);
+            }
+            return new MuseTvLaunchResult(true, $"{display} lancé sur « {deviceName} » !", deviceName, ipAddress, display, packageName);
+        }
+        catch (Exception ex)
+        {
+            return new MuseTvLaunchResult(false, $"ADB indisponible sur « {deviceName} » ({ipAddress}) : {ex.Message}", deviceName, ipAddress, display, packageName);
+        }
+    }
+
     internal static MuseTvNowPlaying ParseNowPlaying(string deviceName, string ipAddress, string rawOutput)
     {
         if (string.IsNullOrWhiteSpace(rawOutput))

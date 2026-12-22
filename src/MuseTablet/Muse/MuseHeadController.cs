@@ -27,6 +27,16 @@ internal sealed class MuseHeadController
     public const string DefaultHost = "127.0.0.1";
     public const int DefaultPort = 9080;
 
+    /// <summary>
+    /// Posture de repos actif du cou réel : pitch +20° (tête relevée vers le haut,
+    /// Patate est plus petit que nous). Les gestes de la bibliothèque sont écrits
+    /// **relativement à ce repos**, avec un pitch positif = inclinaison vers l'avant
+    /// (acquiescement) ; à l'envoi, chaque pitch de geste est donc converti en
+    /// pitch absolu du protocole (positif = vers le haut) : envoyé = 20 − geste.
+    /// Le yaw et le roll sont transmis tels quels. `head.move` reste absolu.
+    /// </summary>
+    public const double ActiveRestPitchDeg = 20.0;
+
     private static readonly Lazy<Dictionary<string, MuseHeadGesture>> EmbeddedGestures = new(LoadEmbeddedGestures);
 
     private readonly Func<string, int, string, CancellationToken, Task<string>> _tcpSender;
@@ -64,7 +74,9 @@ internal sealed class MuseHeadController
             "wake" or "hello" or "salut" or "coucou" => "greet_wake",
             "shy" or "timide" => "look_away_shy",
             "wiggle" or "happy" or "joie" or "content" => "excited_wiggle",
-            "sleepy" or "tired" or "fatigue" or "fatigué" or "dodo" => "sleepy_bow",
+            "dodo" or "dors" or "nuit" => "sleep",
+            "reveille" or "réveille" or "wake_up" => "wake_up",
+            "sleepy" or "tired" or "fatigue" or "fatigué" => "sleepy_bow",
             "listen" or "ecoute" or "écoute" => "listening",
             _ => "",
         };
@@ -80,9 +92,52 @@ internal sealed class MuseHeadController
     public async Task<MuseHeadCommandResult> SendMovesAsync(string movesJson, CancellationToken ct = default)
     {
         using JsonDocument doc = JsonDocument.Parse(movesJson);
-        string compact = JsonSerializer.Serialize(doc.RootElement);
+        string compact = ApplyActiveRestPose(doc.RootElement);
         string line = "{\"moves\":" + compact + "}\n";
         return await SendLineGracefullyAsync(line, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Convertit une piste de la bibliothèque (pitch relatif au repos actif,
+    /// positif = vers l'avant) en pitch absolus du protocole
+    /// (positif = vers le haut) : envoyé = ActiveRestPitchDeg − geste.
+    /// Les keyframes sans pitch sont transmises telles quelles.
+    /// </summary>
+    internal static string ApplyActiveRestPose(JsonElement movesRoot)
+    {
+        if (movesRoot.ValueKind != JsonValueKind.Array)
+        {
+            return JsonSerializer.Serialize(movesRoot);
+        }
+        using var ms = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(ms))
+        {
+            writer.WriteStartArray();
+            foreach (JsonElement kf in movesRoot.EnumerateArray())
+            {
+                if (kf.ValueKind != JsonValueKind.Object)
+                {
+                    kf.WriteTo(writer);
+                    continue;
+                }
+                writer.WriteStartObject();
+                foreach (JsonProperty prop in kf.EnumerateObject())
+                {
+                    if (prop.Name == "pitch" && prop.Value.ValueKind == JsonValueKind.Number
+                        && prop.Value.TryGetDouble(out double gesturePitch))
+                    {
+                        writer.WriteNumber("pitch", ActiveRestPitchDeg - gesturePitch);
+                    }
+                    else
+                    {
+                        prop.WriteTo(writer);
+                    }
+                }
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+        }
+        return Encoding.UTF8.GetString(ms.ToArray());
     }
 
     public async Task<MuseHeadCommandResult> SendPoseAsync(double? yaw, double? pitch, double? roll, CancellationToken ct = default)
@@ -97,6 +152,14 @@ internal sealed class MuseHeadController
             writer.WriteEndObject();
         }
         string line = Encoding.UTF8.GetString(ms.ToArray()) + "\n";
+        return await SendLineGracefullyAsync(line, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Signale au serveur Go le mode sommeil du visage : true = tête au repos
+    /// pitch 0° (sans forcer le Tilt), false = retour au repos actif pitch +20°.</summary>
+    public async Task<MuseHeadCommandResult> SendSleepModeAsync(bool sleeping, CancellationToken ct = default)
+    {
+        string line = sleeping ? "{\"sleep\":true}\n" : "{\"sleep\":false}\n";
         return await SendLineGracefullyAsync(line, ct).ConfigureAwait(false);
     }
 

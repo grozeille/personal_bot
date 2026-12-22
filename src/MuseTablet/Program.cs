@@ -58,6 +58,33 @@ internal static class Program
             return;
         }
 
+        string? deleteAppName = ReadOption(args, "--delete-app");
+        if (deleteAppName is not null || args.Contains("--list-apps"))
+        {
+            var tools = new MuseDeviceTools(appsDirectory: Path.Combine(store.StateDirectory, "apps"));
+            tools.WebAppCloseRequested += () => Console.WriteLine("WebAppCloseRequested (appli ouverte fermée)");
+            string command = deleteAppName is not null ? "ui.delete_app" : "ui.list_apps";
+            string json = deleteAppName is not null
+                ? System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string> { ["name"] = deleteAppName })
+                : "{}";
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            var result = tools.TryExecuteAsync(command, doc.RootElement, CancellationToken.None).GetAwaiter().GetResult();
+            Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(result));
+            Environment.ExitCode = result is not null && result.TryGetValue("ok", out var ok) && ok is true ? 0 : 1;
+            return;
+        }
+
+        if (ReadOption(args, "--tv-switch-input") is { } tvInput)
+        {
+            var tools = new MuseDeviceTools(appsDirectory: Path.Combine(store.StateDirectory, "apps"));
+            string json = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string> { ["input"] = tvInput });
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            var result = tools.TryExecuteAsync("tv.switch_input", doc.RootElement, CancellationToken.None).GetAwaiter().GetResult();
+            Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(result));
+            Environment.ExitCode = result is not null && result.TryGetValue("ok", out var ok) && ok is true ? 0 : 1;
+            return;
+        }
+
         if (ReadOption(args, "--test-wake") is { } pcmPath && File.Exists(pcmPath))
         {
             using var engine = OpenWakeWordEngine.CreateDefault(store.StateDirectory, threshold: wakeThreshold, patience: 3);

@@ -1,6 +1,7 @@
-// Stub du serveur cou (issue #28) : parle le contrat TCP de
-// src/Simulator3D/PROTOCOL.md, affiche les ordres reçus, répond comme le
-// simu. Pas de PCA9685 pour l'instant : validation du tuyau uniquement.
+// Serveur cou du robot : parle le contrat TCP de src/Simulator3D/PROTOCOL.md
+// et pilote réellement les servos via un PCA9685 en I2C (/dev/i2c-1, 0x40) sous Linux.
+// Hors Linux (dev Windows), l'I2C est indisponible : le serveur reste un stub
+// protocole (il journalise et répond comme le simu, sans mouvement physique).
 package main
 
 import (
@@ -8,8 +9,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"net"
 	"os"
+	"sync"
 	"time"
 )
 
@@ -19,11 +22,18 @@ type pose struct {
 	Roll  float64 `json:"roll"`
 }
 
+type keyframe struct {
+	t    float64
+	pose pose
+}
+
 type limits struct{ Min, Max float64 }
 
+// Limites de sécurité du cou réel :
+// Pan (gauche/droite) ±90°, Tilt (haut/bas) ±45°, Roll ±30° (aucun servo de roll affecté pour l'instant).
 var axisLimits = map[string]limits{
 	"yaw":   {-90, 90},
-	"pitch": {-30, 45},
+	"pitch": {-45, 45},
 	"roll":  {-30, 30},
 }
 
@@ -38,6 +48,56 @@ func clamp(axis string, v float64) float64 {
 	return v
 }
 
+// Calibration des axes : impulsion 1500 µs = centre, ~11,11 µs/degré mesurés
+// au banc sur les MG996R (500 µs de décalage ≈ 45°).
+// Mapping actuel des canaux PCA9685 (vérifié au banc par les sens de rotation) :
+// RDS3218 libre = canal 0 (non piloté ici), MG Pan = canal 1, MG Tilt = canal 2.
+type axisCfg struct {
+	channel  int
+	centreUs float64
+	usPerDeg float64
+	sign     float64
+	maxVel   float64 // °/s
+	accel    float64 // °/s²
+	jerk     float64 // °/s³
+}
+
+var (
+	// Profil ×2 plus dynamique : maintient le MG996R au-dessus de sa zone morte
+	// / friction statique (mouvement plus fluide, moins de micro-crans visibles).
+	panCfg  = axisCfg{channel: 1, centreUs: 1500, usPerDeg: 2000.0 / 180.0, sign: 1, maxVel: 110, accel: 440, jerk: 2200}
+	tiltCfg = axisCfg{channel: 2, centreUs: 1500, usPerDeg: 2000.0 / 180.0, sign: 1, maxVel: maxVelDegPerSec, accel: accelDegPerSec2, jerk: jerkDegPerSec3}
+	// Roll : aucun servo affecté pour l'instant (MG996R Roll futur ou RDS3218 en Tilt).
+)
+
+const (
+	tickInterval    = 20 * time.Millisecond // un pas par frame PCA9685 (50 Hz)
+	maxVelDegPerSec = 90.0                  // vitesse de croisière max des axes (×2)
+	accelDegPerSec2 = 360.0                 // accélération/décélération max (×2)
+	jerkDegPerSec3  = 1600.0                // variation max de l'accélération (courbe en S)
+	// Suivi de piste (gestes) : ressort amorti critique limité en vitesse,
+	// accélération et jerk — fluide sur les inversions de gestes (nod_yes,
+	// shake_no) sans écraser les cycles ni claquer aux keyframes.
+	trackPanMaxVel   = 120.0 // °/s
+	trackPanAccel    = 480.0 // °/s²
+	trackPanJerk     = 2600.0
+	trackTiltMaxVel  = 140.0 // °/s
+	trackTiltAccel   = 560.0 // °/s²
+	trackTiltJerk    = 3200.0
+	trackRollMaxVel  = 110.0 // °/s
+	trackRollAccel   = 440.0 // °/s²
+	trackRollJerk    = 2400.0
+	trackSpringOmega = 20.0  // rad/s (ζ = 1 : amortissement critique, 0 dépassement)
+	frameUs         = 20000.0               // 20 ms par frame à 50 Hz (standard des servos analogiques)
+	pcaAddr         = 0x40
+	idleRestTimeout = 3 * time.Minute // sans commande tête pendant ce délai -> retour au repos
+)
+
+// restPose est la posture de repos actif : Pan 0° (face devant), Tilt +20°
+// (tête relevée, Patate regarde vers le haut). Le sommeil, c'est pitch 0
+// via une commande explicite (head.move / geste sleep côté tablette).
+var restPose = pose{Yaw: 0, Pitch: 20, Roll: 0}
+
 func stateJSON(yaw, pitch, roll float64) string {
 	return fmt.Sprintf(`{"yaw": %.1f, "pitch": %.1f, "roll": %.1f}`, yaw, pitch, roll)
 }
@@ -46,16 +106,402 @@ func log(format string, args ...any) {
 	fmt.Printf("[%s] %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
 }
 
+// --- État de mouvement global (un seul cou physique) ---
+
+type motionState struct {
+	mu         sync.Mutex
+	current    pose
+	velocity   pose // vitesse courante par axe (°/s), pour le profil trapézoïdal
+	accel      pose // accélération courante par axe (°/s²), limitée en jerk (courbe en S)
+	target     pose
+	track      []keyframe
+	trackStart time.Time
+	lastCmd    time.Time // dernière pose/piste/commande reçue (le ping ne compte pas)
+	sleepMode  bool      // true = Patate endormie : le repos est pitch 0° au lieu de +20°
+}
+
+var motion = &motionState{current: restPose, target: restPose}
+
+func snapshotTarget() pose {
+	motion.mu.Lock()
+	defer motion.mu.Unlock()
+	return motion.target
+}
+
+func setPoseTarget(p pose) {
+	motion.mu.Lock()
+	defer motion.mu.Unlock()
+	motion.target = p
+	motion.track = nil
+	motion.lastCmd = time.Now()
+}
+
+func playTrack(kfs []keyframe) {
+	if len(kfs) == 0 {
+		return
+	}
+	motion.mu.Lock()
+	defer motion.mu.Unlock()
+	prepared := prependLeadInIfNeeded(motion.current, kfs)
+	motion.track = prepared
+	motion.trackStart = time.Now()
+	motion.target = prepared[len(prepared)-1].pose
+	motion.lastCmd = motion.trackStart
+}
+
+// prependLeadInIfNeeded insère une rampe douce depuis la pose réelle courante
+// si la première keyframe (t=0) est éloignée (> 2°), évitant tout saut brutal
+// au démarrage d'un geste.
+func prependLeadInIfNeeded(current pose, kfs []keyframe) []keyframe {
+	if len(kfs) == 0 {
+		return kfs
+	}
+	first := kfs[0]
+	maxDelta := math.Max(
+		math.Abs(first.pose.Yaw-current.Yaw),
+		math.Max(math.Abs(first.pose.Pitch-current.Pitch), math.Abs(first.pose.Roll-current.Roll)),
+	)
+	if first.t > 0 || maxDelta <= 2.0 {
+		return kfs
+	}
+	leadMs := maxDelta / 50.0 * 1000.0
+	if leadMs < 180 {
+		leadMs = 180
+	} else if leadMs > 600 {
+		leadMs = 600
+	}
+	out := make([]keyframe, 0, len(kfs)+1)
+	out = append(out, keyframe{t: 0, pose: current})
+	for _, kf := range kfs {
+		out = append(out, keyframe{t: kf.t + leadMs, pose: kf.pose})
+	}
+	return out
+}
+
+// restPoseLocked est la pose de repos selon le mode courant
+// (actif : pitch +20° ; sommeil : pitch 0°, moteur sans effort de maintien relevé).
+func (m *motionState) restPoseLocked() pose {
+	if m.sleepMode {
+		return pose{Yaw: 0, Pitch: 0, Roll: 0}
+	}
+	return restPose
+}
+
+// setSleepMode bascule le mode sommeil et vise immédiatement le repos associé.
+func (m *motionState) setSleepMode(sleep bool, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sleepMode = sleep
+	m.track = nil
+	m.target = m.restPoseLocked()
+	m.lastCmd = now
+}
+
+// checkIdle déclenche le retour au repos (actif ou sommeil selon le mode)
+// après idleRestTimeout sans commande de tête.
+// Retourne true si le retour vient d'être déclenché.
+func (m *motionState) checkIdle(now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastCmd.IsZero() || now.Sub(m.lastCmd) < idleRestTimeout {
+		return false
+	}
+	rest := m.restPoseLocked()
+	if m.target == rest && len(m.track) == 0 {
+		return false // déjà au repos (ou en route vers le repos)
+	}
+	m.target = rest
+	m.track = nil
+	m.lastCmd = now // éviter de redéclencher en boucle tant qu'on y retourne
+	return true
+}
+
+// desiredLocked calcule la pose visée à l'instant donné (piste en cours ou cible fixe).
+// Les keyframes `moves` sont horodatées en millisecondes (PROTOCOL.md).
+func (m *motionState) desiredLocked(now time.Time) pose {
+	if len(m.track) == 0 {
+		return m.target
+	}
+	elapsed := float64(now.Sub(m.trackStart).Microseconds()) / 1000.0 // ms
+	last := m.track[len(m.track)-1]
+	if elapsed >= last.t {
+		m.track = nil
+		return m.target
+	}
+	prev := m.track[0].pose
+	prevT := 0.0
+	for _, kf := range m.track {
+		if elapsed < kf.t {
+			f := 0.0
+			if kf.t > prevT {
+				f = (elapsed - prevT) / (kf.t - prevT)
+				f = f * f * (3 - 2*f) // smoothstep : vitesse nulle aux keyframes, pas d'à-coup aux inversions
+			}
+			return pose{
+				Yaw:   prev.Yaw + (kf.pose.Yaw-prev.Yaw)*f,
+				Pitch: prev.Pitch + (kf.pose.Pitch-prev.Pitch)*f,
+				Roll:  prev.Roll + (kf.pose.Roll-prev.Roll)*f,
+			}
+		}
+		prev = kf.pose
+		prevT = kf.t
+	}
+	return last.pose
+}
+
+func tickLoop() {
+	ticker := time.NewTicker(tickInterval)
+	defer ticker.Stop()
+	for range ticker.C {
+		if motion.checkIdle(time.Now()) {
+			rest := snapshotTarget()
+			log("inactivité %s : retour au repos (Pan %.0f°, Tilt %+.0f°)", idleRestTimeout, rest.Yaw, rest.Pitch)
+		}
+		stepMotion()
+	}
+}
+
+// stepMotion avance la pose courante vers la pose visée avec un profil
+// trapézoïdal à jerk limité par axe (courbe en S : l'accélération elle-même
+// monte progressivement, puis la décélération ramène à l'arrêt exact sur la
+// cible sans dépassement) et réécrit les impulsions PCA9685 si la pose a changé.
+func stepMotion() {
+	motion.mu.Lock()
+	trackActive := len(motion.track) > 0
+	desired := motion.desiredLocked(time.Now())
+	dt := tickInterval.Seconds()
+	var ny, vy, ay, np, vp, ap, nr, vr, ar float64
+	if trackActive {
+		// Piste en cours : ressort amorti critique limité en accélération/jerk
+		// (zéro cassure de vitesse aux inversions, continuité exacte avec stepAxis).
+		ny, vy, ay = stepTrackAxis(motion.current.Yaw, motion.velocity.Yaw, motion.accel.Yaw, desired.Yaw, dt, trackPanMaxVel, trackPanAccel, trackPanJerk)
+		np, vp, ap = stepTrackAxis(motion.current.Pitch, motion.velocity.Pitch, motion.accel.Pitch, desired.Pitch, dt, trackTiltMaxVel, trackTiltAccel, trackTiltJerk)
+		nr, vr, ar = stepTrackAxis(motion.current.Roll, motion.velocity.Roll, motion.accel.Roll, desired.Roll, dt, trackRollMaxVel, trackRollAccel, trackRollJerk)
+	} else {
+		ny, vy, ay = stepAxis(motion.current.Yaw, motion.velocity.Yaw, motion.accel.Yaw, desired.Yaw, dt, panCfg.maxVel, panCfg.accel, panCfg.jerk)
+		np, vp, ap = stepAxis(motion.current.Pitch, motion.velocity.Pitch, motion.accel.Pitch, desired.Pitch, dt, tiltCfg.maxVel, tiltCfg.accel, tiltCfg.jerk)
+		nr, vr, ar = stepAxis(motion.current.Roll, motion.velocity.Roll, motion.accel.Roll, desired.Roll, dt, maxVelDegPerSec, accelDegPerSec2, jerkDegPerSec3)
+	}
+	next := pose{Yaw: ny, Pitch: np, Roll: nr}
+	changed := next != motion.current
+	motion.current = next
+	motion.velocity = pose{Yaw: vy, Pitch: vp, Roll: vr}
+	motion.accel = pose{Yaw: ay, Pitch: ap, Roll: ar}
+	motion.mu.Unlock()
+	if changed {
+		applyPose(next)
+	}
+}
+
+// stepTrackAxis suit une trajectoire de geste via un ressort amorti critique
+// (ζ = 1 : a = ω²·(cible − pos) − 2·ω·v) plafonné en accélération, jerk et vitesse.
+// Contrairement à une simple limite de vitesse, les démarrages et inversions de
+// sens restent C² continus sans à-coup mécanique.
+func stepTrackAxis(pos, vel, accel, target, dt, maxVel, accelMax, jerkMax float64) (float64, float64, float64) {
+	if dt <= 0 {
+		return pos, vel, accel
+	}
+	wn := trackSpringOmega
+	aNeeded := wn*wn*(target-pos) - 2.0*wn*vel
+	if aNeeded > accelMax {
+		aNeeded = accelMax
+	} else if aNeeded < -accelMax {
+		aNeeded = -accelMax
+	}
+	maxDAcc := jerkMax * dt
+	if aNeeded > accel+maxDAcc {
+		accel += maxDAcc
+	} else if aNeeded < accel-maxDAcc {
+		accel -= maxDAcc
+	} else {
+		accel = aNeeded
+	}
+	vel += accel * dt
+	if vel > maxVel {
+		vel = maxVel
+	} else if vel < -maxVel {
+		vel = -maxVel
+	}
+	pos += vel * dt
+	return pos, vel, accel
+}
+
+// stepAxis fait avancer un axe d'un tick de profil à jerk limité :
+// la vitesse visée suit la courbe de freinage sqrt(2·a·distance) avec une
+// marge de sécurité, l'accélération nécessaire est plafonnée, puis
+// l'accélération réelle ne peut varier que de jerk·dt par tick — le couple
+// monte et redescend progressivement, sans à-coups au départ ni claquement à l'arrêt.
+func stepAxis(pos, vel, accel, target, dt, maxVel, accelMax, jerkMax float64) (float64, float64, float64) {
+	dist := target - pos
+	absDist := math.Abs(dist)
+	desiredVel := 0.0
+	if absDist > 0 {
+		// Anticipation de la rampe de jerk : si on est encore en train d'accélérer
+		// vers la cible, on soustrait la distance parcourue pendant le retour
+		// d'accélération à 0 (t = |a|/jerk) pour amorcer le freinage à temps même
+		// sur les déplacements courts (ex. 20–30°).
+		effDist := absDist
+		if vel*dist > 0 && accel*dist > 0 && jerkMax > 0 {
+			tUnwind := math.Abs(accel) / jerkMax
+			dUnwind := math.Abs(vel)*tUnwind + 0.5*math.Abs(accel)*tUnwind*tUnwind
+			effDist = math.Max(0, absDist-dUnwind)
+		}
+		// Enveloppe de freinage lisse : courbe sqrt loin de la cible, puis rampe
+		// linéaire amortie (k=4,2 s⁻¹) sur l'approche finale pour que vitesse ET
+		// accélération redescendent proprement vers 0 (zéro butée sèche).
+		vSqrt := 0.50 * math.Sqrt(2*accelMax*effDist)
+		vLin := 4.2 * effDist
+		mag := maxVel
+		if vSqrt < mag {
+			mag = vSqrt
+		}
+		if vLin < mag {
+			mag = vLin
+		}
+		desiredVel = math.Copysign(mag, dist)
+	}
+	// Accélération proportionnelle à l'erreur de vitesse, plafonnée, puis limitée en jerk.
+	aNeeded := 12.0 * (desiredVel - vel)
+	if aNeeded > accelMax {
+		aNeeded = accelMax
+	} else if aNeeded < -accelMax {
+		aNeeded = -accelMax
+	}
+	maxDAcc := jerkMax * dt
+	if aNeeded > accel+maxDAcc {
+		accel += maxDAcc
+	} else if aNeeded < accel-maxDAcc {
+		accel -= maxDAcc
+	} else {
+		accel = aNeeded
+	}
+	vel += accel * dt
+	if vel > maxVel {
+		vel = maxVel
+	} else if vel < -maxVel {
+		vel = -maxVel
+	}
+	pos += vel * dt
+	// Pas de dépassement : si on a atteint ou franchi la cible, arrêt dessus.
+	if (dist > 0 && pos >= target) || (dist < 0 && pos <= target) {
+		return target, 0, 0
+	}
+	// Capture finale sous le pas PWM du PCA9685 (0,25° < 0,44°/cran) et vitesse quasi nulle.
+	if math.Abs(target-pos) < 0.25 && math.Abs(vel) < 6.0 {
+		return target, 0, 0
+	}
+	return pos, vel, accel
+}
+
+func applyPose(p pose) {
+	setPulseFor(panCfg, p.Yaw)
+	setPulseFor(tiltCfg, p.Pitch)
+	// Roll : aucun canal affecté pour l'instant.
+}
+
+func setPulseFor(cfg axisCfg, degrees float64) {
+	if cfg.channel < 0 {
+		return
+	}
+	setChannelPulse(cfg.channel, pulseCounts(cfg, degrees))
+}
+
+// pulseCounts convertit un angle d'axe en counts PCA9685 (0..4095 sur la frame),
+// avec l'impulsion clampée à [500, 2500] µs.
+func pulseCounts(cfg axisCfg, degrees float64) int {
+	us := cfg.centreUs + cfg.sign*degrees*cfg.usPerDeg
+	if us < 500 {
+		us = 500
+	} else if us > 2500 {
+		us = 2500
+	}
+	return int(us*4096.0/frameUs + 0.5)
+}
+
+// --- PCA9685 (I2C) ---
+
+var (
+	pca        *pcaDevice
+	lastCounts = [16]int{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}
+)
+
+func initPCA() {
+	dev, err := openPCA()
+	if err != nil {
+		log("PCA9685 indisponible (%v) : mode stub (protocole seul, aucun mouvement)", err)
+		return
+	}
+	pca = dev
+	if err := pcaWriteReg(0x00, 0x10); err != nil { // MODE1: SLEEP, pour régler le prescale
+		log("PCA9685 init: %v", err)
+		return
+	}
+	if err := pcaWriteReg(0xFE, 121); err != nil { // PRE_SCALE : 25 MHz / (4096*50 Hz) - 1 ≈ 121
+		log("PCA9685 init prescale: %v", err)
+		return
+	}
+	time.Sleep(10 * time.Millisecond)
+	if err := pcaWriteReg(0x00, 0x80); err != nil { // MODE1: RESTART
+		log("PCA9685 init restart: %v", err)
+		return
+	}
+	time.Sleep(2 * time.Millisecond)
+	if err := pcaWriteReg(0x00, 0x21); err != nil { // MODE1: AI (auto-incrément) + ALLCALL
+		log("PCA9685 init AI: %v", err)
+		return
+	}
+	if err := pcaWriteReg(0x01, 0x04); err != nil { // MODE2: OUTDRV (sorties totem-pole)
+		log("PCA9685 init mode2: %v", err)
+		return
+	}
+	for i := range lastCounts {
+		lastCounts[i] = -1
+	}
+	applyPose(restPose)
+	log("PCA9685 prêt sur /dev/i2c-1 (0x%02X), 50 Hz, Pan canal %d, Tilt canal %d", pcaAddr, panCfg.channel, tiltCfg.channel)
+}
+
+func pcaWriteReg(reg, val byte) error {
+	if pca == nil {
+		return nil
+	}
+	return pca.writeBytes([]byte{reg, val})
+}
+
+// setChannelPulse écrit ON=0 / OFF=counts pour un canal, en une seule transaction
+// (bloc auto-incrémenté : les deux octets de OFF partent ensemble, aucun à-coup).
+// Évite les écritures I2C redondantes si la valeur quantifiée n'a pas changé.
+func setChannelPulse(channel, counts int) {
+	if pca == nil || channel < 0 || channel >= len(lastCounts) {
+		return
+	}
+	if lastCounts[channel] == counts {
+		return
+	}
+	reg := byte(0x06 + 4*channel) // LEDn_ON_L
+	data := []byte{reg, 0x00, 0x00, byte(counts & 0xFF), byte((counts >> 8) & 0xFF)}
+	if err := pca.writeBytes(data); err != nil {
+		log("PCA9685 canal %d: %v", channel, err)
+		return
+	}
+	lastCounts[channel] = counts
+}
+
 func main() {
 	port := flag.Int("port", 9080, "port TCP")
 	flag.Parse()
+	motion.mu.Lock()
+	motion.lastCmd = time.Now()
+	motion.mu.Unlock()
+	initPCA()
+	go tickLoop()
 	addr := fmt.Sprintf("0.0.0.0:%d", *port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "listen:", err)
 		os.Exit(1)
 	}
-	log("SERVO-STUB prêt sur tcp://%s (Ctrl+C pour arrêter)", addr)
+	log("SERVO prêt sur tcp://%s (Pan ±90°, Tilt ±45°, Ctrl+C pour arrêter)", addr)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -70,7 +516,6 @@ func handle(conn net.Conn) {
 	defer conn.Close()
 	remote := conn.RemoteAddr().String()
 	log("client connecté : %s", remote)
-	target := pose{}
 	scan := bufio.NewScanner(conn)
 	scan.Buffer(make([]byte, 64*1024), 64*1024)
 	for scan.Scan() {
@@ -81,12 +526,26 @@ func handle(conn net.Conn) {
 			reply(conn, `{"ok": false, "error": "JSON objet attendu"}`)
 			continue
 		}
+		if rawSleep, ok := msg["sleep"]; ok {
+			sleeping, isBool := rawSleep.(bool)
+			if !isBool {
+				reply(conn, `{"ok": false, "error": "sleep doit être un booléen"}`)
+				continue
+			}
+			motion.setSleepMode(sleeping, time.Now())
+			st := snapshotTarget()
+			log("<- %s : sleep=%v (repos pitch %.0f°)", remote, sleeping, st.Pitch)
+			reply(conn, fmt.Sprintf(`{"ok": true, "sleep": %t, "state": %s}`, sleeping, stateJSON(st.Yaw, st.Pitch, st.Roll)))
+			continue
+		}
 		if _, ok := msg["ping"]; ok {
+			st := snapshotTarget()
 			log("<- %s : ping", remote)
-			reply(conn, `{"ok": true, "pong": true, "state": `+stateJSON(target.Yaw, target.Pitch, target.Roll)+`}`)
+			reply(conn, `{"ok": true, "pong": true, "state": `+stateJSON(st.Yaw, st.Pitch, st.Roll)+`}`)
 			continue
 		}
 		applied := false
+		target := snapshotTarget()
 		for _, axis := range []string{"yaw", "pitch", "roll"} {
 			if v, ok := num(msg[axis]); ok {
 				setAxis(&target, axis, clamp(axis, v))
@@ -94,15 +553,18 @@ func handle(conn net.Conn) {
 			}
 		}
 		if applied {
+			setPoseTarget(target)
 			log("<- %s : pose yaw=%.1f pitch=%.1f roll=%.1f", remote, target.Yaw, target.Pitch, target.Roll)
 			reply(conn, `{"ok": true, "state": `+stateJSON(target.Yaw, target.Pitch, target.Roll)+`}`)
 			continue
 		}
 		if raw, ok := msg["moves"]; ok {
-			n, errMsg := checkTrack(raw)
+			kfs, errMsg := parseTrack(raw, snapshotTarget())
 			if errMsg == "" {
-				log("<- %s : piste %d keyframes", remote, n)
-				reply(conn, fmt.Sprintf(`{"ok": true, "track_accepted": %d, "state": %s}`, n, stateJSON(target.Yaw, target.Pitch, target.Roll)))
+				playTrack(kfs)
+				final := kfs[len(kfs)-1].pose
+				log("<- %s : piste %d keyframes", remote, len(kfs))
+				reply(conn, fmt.Sprintf(`{"ok": true, "track_accepted": %d, "state": %s}`, len(kfs), stateJSON(final.Yaw, final.Pitch, final.Roll)))
 			} else {
 				log("<- %s : piste invalide (%s)", remote, errMsg)
 				reply(conn, `{"ok": false, "error": "piste invalide (liste de {yaw?,pitch?,roll?,t} avec t croissant)"}`)
@@ -131,27 +593,37 @@ func setAxis(p *pose, axis string, v float64) {
 	}
 }
 
-func checkTrack(raw any) (int, string) {
+// parseTrack valide la piste et la convertit en poses complètes
+// (les axes absents conservent la valeur précédente, base = pose courante visée).
+func parseTrack(raw any, base pose) ([]keyframe, string) {
 	list, ok := raw.([]any)
 	if !ok || len(list) == 0 {
-		return 0, "pas une liste"
+		return nil, "pas une liste"
 	}
+	out := make([]keyframe, 0, len(list))
+	cur := base
 	last := -1.0
 	for _, k := range list {
 		m, ok := k.(map[string]any)
 		if !ok {
-			return 0, "keyframe non objet"
+			return nil, "keyframe non objet"
 		}
 		t, ok := num(m["t"])
 		if !ok {
-			return 0, "keyframe sans t"
+			return nil, "keyframe sans t"
 		}
 		if t < last {
-			return 0, "t non croissant"
+			return nil, "t non croissant"
 		}
 		last = t
+		for _, axis := range []string{"yaw", "pitch", "roll"} {
+			if v, ok := num(m[axis]); ok {
+				setAxis(&cur, axis, clamp(axis, v))
+			}
+		}
+		out = append(out, keyframe{t: t, pose: cur})
 	}
-	return len(list), ""
+	return out, ""
 }
 
 func reply(conn net.Conn, payload string) {

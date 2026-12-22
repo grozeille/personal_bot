@@ -1165,6 +1165,15 @@ public sealed class MuseAudioSettingsTests
         Assert.Equal(8009, merged["192.168.0.16"].Port);
         Assert.Equal("Google TV Streamer", merged["192.168.0.16"].Model);
 
+        // 3c. Balayage eureka du /24 local (TV sur Ethernet jamais contactée -> absente du cache ARP) :
+        // toutes les IP du sous-réseau sauf celle de la tablette elle-même.
+        var subnet = MuseChromecastClient.SubnetCandidates("192.168.0.52");
+        Assert.Equal(253, subnet.Count);
+        Assert.Contains("192.168.0.22", subnet);
+        Assert.DoesNotContain("192.168.0.52", subnet);
+        Assert.Empty(MuseChromecastClient.SubnetCandidates("127.0.0.1"));
+        Assert.Empty(MuseChromecastClient.SubnetCandidates("pas-une-ip"));
+
         // 4. Outils cast.list_devices / cast.show_image / cast.stop
         string? castedTv = null;
         string? stoppedTv = null;
@@ -1653,6 +1662,11 @@ public sealed class MuseAudioSettingsTests
         Assert.Contains("AUTO_FS_DELAY_MS = 30000", html);
         Assert.Contains("stage.classList.add('fading')", html);
         Assert.Contains("btnExitFs", html);
+        int playControlsIdx = html.IndexOf("<div class=\"controls\">", StringComparison.Ordinal);
+        int volControlsIdx = html.IndexOf("<div class=\"vol-controls\">", StringComparison.Ordinal);
+        Assert.True(playControlsIdx >= 0 && volControlsIdx > playControlsIdx);
+        Assert.Contains("changeVol(-0.08)", html);
+        Assert.Contains("changeVol(0.08)", html);
         Assert.Contains("Histoires", html);
         Assert.Contains("spotify_story_started", html);
         Assert.Contains("aspect-ratio: 1 / 1", html);
@@ -1727,6 +1741,78 @@ public sealed class MuseAudioSettingsTests
         Assert.Contains("/story-queue?s=", html, StringComparison.Ordinal);
         Assert.Contains("setSpotifyShuffle(tok, false)", html, StringComparison.Ordinal);
         Assert.Contains("setSpotifyShuffle(tok, true)", html, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SpotifyLastPlayed_PersistsMusicAndStory_AndResumesSafely()
+    {
+        string tmpDir = Path.Combine(Path.GetTempPath(), "musetablet-sp-last-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            using (var sp = new MuseSpotifyClient(tmpDir))
+            {
+                Assert.Null(sp.LastPlayed);
+                Assert.Null(sp.LastMusic);
+                Assert.Null(sp.LastStory);
+                Assert.DoesNotContain("auto_resume=1", sp.GetPlayerPageUrl(autoResumeLast: false), StringComparison.Ordinal);
+                Assert.Contains("auto_resume=1", sp.GetPlayerPageUrl(autoResumeLast: true), StringComparison.Ordinal);
+
+                // 1. Mémorise une musique dans une playlist
+                sp.RememberLastPlayed(
+                    "spotify:track:1111111111111111111111",
+                    title: "Libérée, Délivrée",
+                    subtitle: "Anaïs Delva",
+                    contextUri: "spotify:playlist:0SotIeLMpGSAIMLwaUsszV",
+                    positionMs: 42_000,
+                    durationMs: 220_000);
+
+                // 2. Mémorise ensuite une histoire en cours (devient LastPlayed & LastStory sans écraser LastMusic)
+                sp.RememberLastPlayed(
+                    "spotify:episode:2222222222222222222222",
+                    title: "Peppa Pig S02E03",
+                    subtitle: "Paul à la crème",
+                    showUri: "spotify:show:3333333333333333333333",
+                    positionMs: 125_000,
+                    durationMs: 300_000);
+
+                // 3. Ping de position sans métadonnées -> conserve titre/show existants
+                sp.RememberLastPlayed(
+                    "spotify:episode:2222222222222222222222",
+                    positionMs: 160_000);
+            }
+
+            // Rechargement à froid depuis spotify.json
+            using var reloaded = new MuseSpotifyClient(tmpDir);
+            Assert.NotNull(reloaded.LastMusic);
+            Assert.Equal("spotify:track:1111111111111111111111", reloaded.LastMusic!.Uri);
+            Assert.Equal("spotify:playlist:0SotIeLMpGSAIMLwaUsszV", reloaded.LastMusic.ContextUri);
+            Assert.Equal(42_000, reloaded.LastMusic.GetResumePositionMs());
+
+            Assert.NotNull(reloaded.LastStory);
+            Assert.Equal("spotify:episode:2222222222222222222222", reloaded.LastStory!.Uri);
+            Assert.Equal("Peppa Pig S02E03", reloaded.LastStory.Title);
+            Assert.Equal("spotify:show:3333333333333333333333", reloaded.LastStory.ShowUri);
+            Assert.Equal(160_000, reloaded.LastStory.GetResumePositionMs());
+
+            Assert.NotNull(reloaded.LastPlayed);
+            Assert.Equal("spotify:episode:2222222222222222222222", reloaded.LastPlayed!.Uri);
+
+            // Près de la fin (<= 15 s) -> repart du début (0 ms)
+            reloaded.RememberLastPlayed("spotify:episode:2222222222222222222222", positionMs: 292_000, durationMs: 300_000);
+            Assert.Equal(0, reloaded.LastStory!.GetResumePositionMs());
+
+            // HTML embarque l'état mémorisé, l'endpoint POST /last-played et le drapeau autoResume
+            string html = MuseSpotifyClient.BuildPlayerHtml("sec", "Patate", 15, reloaded.LastPlayed, autoResumeLast: true);
+            Assert.Contains("AUTO_RESUME_LAST = true", html, StringComparison.Ordinal);
+            Assert.Contains("/last-played?s=", html, StringComparison.Ordinal);
+            Assert.Contains("Peppa Pig S02E03", html, StringComparison.Ordinal);
+            Assert.Contains("spotify:episode:2222222222222222222222", html, StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
     }
 
     [Fact]
