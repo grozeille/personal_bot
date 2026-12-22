@@ -17,6 +17,12 @@ internal sealed record MuseHeadCommandResult(
     string Target,
     string ReplyOrReason);
 
+internal sealed record MuseHeadPoseState(
+    bool Connected,
+    double Yaw,
+    double Pitch,
+    double Roll);
+
 /// <summary>
 /// Client TCP JSON-line pour la tête motorisée Raspberry Pi (ou simulateur Godot),
 /// compatible 100 % avec le protocole TabletApp (HEAD_SIM_HOST / HEAD_SIM_PORT / motion-override.json, défaut 127.0.0.1:9080).
@@ -161,6 +167,34 @@ internal sealed class MuseHeadController
     {
         string line = sleeping ? "{\"sleep\":true}\n" : "{\"sleep\":false}\n";
         return await SendLineGracefullyAsync(line, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Interroge la pose courante via {"ping":1} pour démarrer un cadrage sans à-coup.</summary>
+    public async Task<MuseHeadPoseState> TryPingPoseAsync(CancellationToken ct = default)
+    {
+        MuseHeadCommandResult res = await SendLineGracefullyAsync("{\"ping\":1}\n", ct).ConfigureAwait(false);
+        if (!res.Connected)
+        {
+            return new MuseHeadPoseState(false, 0.0, ActiveRestPitchDeg, 0.0);
+        }
+
+        double yaw = 0.0;
+        double pitch = ActiveRestPitchDeg;
+        double roll = 0.0;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(res.ReplyOrReason);
+            if (doc.RootElement.TryGetProperty("state", out JsonElement state) && state.ValueKind == JsonValueKind.Object)
+            {
+                if (state.TryGetProperty("yaw", out JsonElement yEl) && yEl.TryGetDouble(out double y) && double.IsFinite(y)) yaw = y;
+                if (state.TryGetProperty("pitch", out JsonElement pEl) && pEl.TryGetDouble(out double p) && double.IsFinite(p)) pitch = p;
+                if (state.TryGetProperty("roll", out JsonElement rEl) && rEl.TryGetDouble(out double r) && double.IsFinite(r)) roll = r;
+            }
+        }
+        catch
+        {
+        }
+        return new MuseHeadPoseState(true, yaw, pitch, roll);
     }
 
     private async Task<MuseHeadCommandResult> SendLineGracefullyAsync(string line, CancellationToken ct)

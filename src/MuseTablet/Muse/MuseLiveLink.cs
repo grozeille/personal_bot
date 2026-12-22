@@ -91,6 +91,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             appsDirectory: Path.Combine(store.StateDirectory, "apps"),
             imageFetcher: FetchImageFromUrlOrNoiseAsync,
             routineStore: new MuseRoutineStore(store.StateDirectory));
+        _tools.DiagnosticLog ??= Log;
         _textSenderOverride = textSenderOverride;
         _requestedVmId = requestedVmId;
         _rawSideChatId = string.IsNullOrWhiteSpace(sideChatSessionId) ? null : sideChatSessionId.Trim();
@@ -255,7 +256,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             || HasExactWord(words, "vois", "voir", "tiens"))
         {
             hints.Add(
-                "`camera.capture(facing=\"front\"|\"back\")` (lis TOUJOURS la capture neuve par son `capture_id`, jamais un ancien fichier ; " +
+                "`camera.capture(facing=\"front\"|\"back\", frame_face=true|false)` (mets `frame_face=true` pour photographier une personne/selfie afin que la tête du robot cadre automatiquement le visage en local, et `frame_face=false` pour un dessin/objet ; lis TOUJOURS la capture neuve par son `capture_id`, jamais un ancien fichier ; " +
                 "après chaque photo, améliore-la par IA — et si c'est un DESSIN, extrais UNIQUEMENT le dessin sans mains/personne/fond en nettoyant les ombres — puis affiche via `ui.show_image(keep_open=true)`)");
         }
 
@@ -1263,7 +1264,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         pDict.TryGetValue("bytes", out object? bObj);
                         pDict.TryGetValue("raw_bytes", out object? rbObj);
                         pDict.TryGetValue("capture_id", out object? cidObj);
-                        detail = $"capture_id={cidObj} bytes={bObj} raw_bytes={rbObj}";
+                        pDict.TryGetValue("face_framed", out object? ffObj);
+                        pDict.TryGetValue("faces_count", out object? fcObj);
+                        detail = $"capture_id={cidObj} bytes={bObj} raw_bytes={rbObj} face_framed={ffObj} faces={fcObj}";
                     }
                 }
                 if (command == "camera.capture" || command.StartsWith("cast.", StringComparison.Ordinal) || command.StartsWith("printer.", StringComparison.Ordinal) || command.StartsWith("tv.", StringComparison.Ordinal) || command.StartsWith("inbox.", StringComparison.Ordinal) || command.StartsWith("routine.", StringComparison.Ordinal) || command.StartsWith("spotify.", StringComparison.Ordinal))
@@ -2148,6 +2151,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         {
                             ["facing"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'front' (default, facing the child/user) or 'back' (behind the tablet)." },
                             ["show_preview"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Briefly show the captured photo on the tablet screen (default true)." },
+                            ["frame_face"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "When true (with facing='front'), runs local real-time ONNX YuNet face detection and smoothly turns the robot head to center the person before snapping the photo (e.g. 'prends-moi en photo' / selfie). Keep false (default) for drawings or objects." },
                         },
                         ["timeout_ms"] = 30000,
                     },

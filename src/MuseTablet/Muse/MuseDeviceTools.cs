@@ -21,7 +21,15 @@ namespace MuseTablet.Muse;
 internal sealed record MuseImageDisplayRequest(byte[] ImageBytes, string? Caption, double DurationSeconds, bool KeepOpen = false);
 internal sealed record MuseVideoDisplayRequest(byte[] VideoBytes, string MimeType, string? Title, bool AutoCloseOnEnd);
 internal sealed record MuseSoundEffectRequest(string SoundName, byte[] Pcm24k);
-internal sealed record MuseCameraCaptureResult(byte[] JpegBytes, string Facing, string DeviceName);
+internal sealed record MuseCameraCaptureResult(
+    byte[] JpegBytes,
+    string Facing,
+    string DeviceName,
+    bool FaceFramed = false,
+    int FacesCount = 0,
+    bool HeadConnected = false,
+    double? FinalYaw = null,
+    double? FinalPitch = null);
 
 /// <summary>
 /// Exécuteur des outils locaux exposés par MuseTablet à Meta Muse (via link.register / commands_v2) :
@@ -42,7 +50,7 @@ internal sealed class MuseDeviceTools
     //   du flux `/api/gadget/control`, sinon le serveur coupe la connexion avec EOF !).
     internal const int MinMuseSpilloverJpegBytes = 49_152;
     internal const int MaxCameraJpegBytes = 150 * 1024;
-    private static readonly SemaphoreSlim HighResCameraGate = new(1, 1);
+    internal static readonly SemaphoreSlim HighResCameraGate = new(1, 1);
     private readonly IDeviceLocationService _location;
     private readonly IWeatherService _weather;
     private readonly UnoGame _uno = new();
@@ -52,6 +60,7 @@ internal sealed class MuseDeviceTools
     private readonly string _appsDir;
     private readonly Func<string, CancellationToken, Task<byte[]?>> _imageFetcher;
     private readonly Func<string, CancellationToken, Task<MuseCameraCaptureResult>> _cameraCapturer;
+    private readonly Func<string, bool, CancellationToken, Task<MuseCameraCaptureResult?>> _framedCameraCapturer;
     private readonly MuseHeadController _head;
     private readonly MuseRoutineStore _routines;
     private readonly MuseUrlSafetyFilter _urlFilter;
@@ -88,6 +97,9 @@ internal sealed class MuseDeviceTools
 
     /// <summary>Fournisseur optionnel branché par MuseTabletForm : le panneau Réglages est-il ouvert ? (garde tête immobile)</summary>
     public Func<bool>? SettingsOpenProvider { get; set; }
+
+    /// <summary>Callback optionnel de diagnostic (ex. trace détaillée du cadrage visage ONNX).</summary>
+    public Action<string>? DiagnosticLog { get; set; }
 
     private static readonly Lazy<IReadOnlyList<byte[]>> EmbeddedProutSamples = new(LoadEmbeddedProutSamples);
     private int _lastProutIndex = -1;
@@ -126,7 +138,8 @@ internal sealed class MuseDeviceTools
         MuseSamsungTvClient? samsungTvClient = null,
         MuseImacClient? imacClient = null,
         MuseInboxStore? inboxStore = null,
-        MuseSpotifyClient? spotifyClient = null)
+        MuseSpotifyClient? spotifyClient = null,
+        Func<string, bool, CancellationToken, Task<MuseCameraCaptureResult?>>? framedCameraCapturer = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -138,6 +151,7 @@ internal sealed class MuseDeviceTools
         _imageFetcher = imageFetcher ?? DefaultFetchImageAsync;
         _cameraCapturer = cameraCapturer ?? DefaultCaptureCameraAsync;
         _head = headController ?? new MuseHeadController();
+        _framedCameraCapturer = framedCameraCapturer ?? ((facing, allowHeadMove, ct) => DefaultCaptureFramedCameraAsync(facing, _head, allowHeadMove, DiagnosticLog, ct));
         string stateDir = Path.GetDirectoryName(_appsDir) ?? MuseCredentialStore.DefaultStateDirectory;
         _routines = routineStore ?? new MuseRoutineStore(stateDir);
         _urlFilter = urlSafetyFilter ?? new MuseUrlSafetyFilter(stateDir);
@@ -2637,6 +2651,19 @@ internal sealed class MuseDeviceTools
         return pcm;
     }
 
+    private static async Task<MuseCameraCaptureResult?> DefaultCaptureFramedCameraAsync(
+        string facing,
+        MuseHeadController head,
+        bool allowHeadMove,
+        Action<string>? log,
+        CancellationToken ct)
+    {
+        CameraFacing camFacing = string.Equals(facing, "back", StringComparison.OrdinalIgnoreCase)
+            ? CameraFacing.Back
+            : CameraFacing.Front;
+        return await MuseFaceFramer.CaptureWithFaceFramingAsync(camFacing, head, allowHeadMove, ct, log).ConfigureAwait(false);
+    }
+
     private static async Task<MuseCameraCaptureResult> DefaultCaptureCameraAsync(string facing, CancellationToken ct)
     {
         CameraFacing camFacing = string.Equals(facing, "back", StringComparison.OrdinalIgnoreCase)
@@ -2903,10 +2930,29 @@ internal sealed class MuseDeviceTools
     public async Task<MuseCameraCaptureResult> CapturePhotoAsync(
         string facing = "front",
         bool showPreview = true,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool frameFace = false)
     {
         string normalizedFacing = NormalizeCameraFacing(facing);
-        MuseCameraCaptureResult captured = await _cameraCapturer(normalizedFacing, ct).ConfigureAwait(false);
+        MuseCameraCaptureResult? captured = null;
+        if (frameFace && string.Equals(normalizedFacing, "front", StringComparison.Ordinal))
+        {
+            bool allowHeadMove = !IsSettingsOpenNow() && !(await IsInteractiveWebAppOpenAsync(ct).ConfigureAwait(false));
+            try
+            {
+                captured = await _framedCameraCapturer(normalizedFacing, allowHeadMove, ct).ConfigureAwait(false);
+                if (captured is null)
+                {
+                    DiagnosticLog?.Invoke("FaceFrame returned null; falling back to plain camera capture");
+                }
+            }
+            catch (Exception ex)
+            {
+                DiagnosticLog?.Invoke($"FaceFrame threw {ex.GetType().Name}: {ex.Message}; falling back to plain camera capture");
+                captured = null;
+            }
+        }
+        captured ??= await _cameraCapturer(normalizedFacing, ct).ConfigureAwait(false);
         if (captured.JpegBytes is not { Length: > 0 })
         {
             throw new IOException("La caméra n'a retourné aucune image.");
@@ -2927,13 +2973,14 @@ internal sealed class MuseDeviceTools
     {
         string facing = NormalizeCameraFacing(ReadString(paramsEl, "facing") ?? ReadString(paramsEl, "camera"));
         bool showPreview = ReadBool(paramsEl, "show_preview") ?? true;
+        bool frameFace = ReadBool(paramsEl, "frame_face") ?? false;
 
-        MuseCameraCaptureResult captured = await CapturePhotoAsync(facing, showPreview, ct).ConfigureAwait(false);
+        MuseCameraCaptureResult captured = await CapturePhotoAsync(facing, showPreview, ct, frameFace).ConfigureAwait(false);
         byte[] fittedJpeg = FitJpegToControlBudget(captured.JpegBytes, MaxCameraJpegBytes);
         byte[] spillSafeJpeg = EnsureMinimumJpegBytesForMuseSpillover(fittedJpeg);
         string captureId = Guid.NewGuid().ToString("N")[..12];
         string capturedAtUtc = DateTime.UtcNow.ToString("O");
-        return Ok(new Dictionary<string, object?>
+        var payload = new Dictionary<string, object?>
         {
             ["format"] = "jpeg-base64",
             ["data_base64"] = Convert.ToBase64String(spillSafeJpeg),
@@ -2943,8 +2990,14 @@ internal sealed class MuseDeviceTools
             ["raw_bytes"] = captured.JpegBytes.Length,
             ["capture_id"] = captureId,
             ["captured_at_utc"] = capturedAtUtc,
+            ["face_framed"] = captured.FaceFramed,
+            ["faces_count"] = captured.FacesCount,
+            ["head_connected"] = captured.HeadConnected,
             ["hint"] = "Nouvelle photo capturée (vérifie capture_id/captured_at_utc, ne lis JAMAIS une ancienne photo). La caméra de la tablette est de qualité moyenne : utilise ton outil d'édition/amélioration d'image IA pour produire une version améliorée (plus nette, bien éclairée, fidèle au sujet réel sans inventer de détails). Si la photo montre un DESSIN tenu à la main ou sur feuille : extrais UNIQUEMENT le dessin recadré et redressé (retire complètement les mains, la personne et le décor en fond) et nettoie au mieux les ombres, plis et reflets sur un fond de feuille propre. Affiche ensuite le résultat avec ui.show_image(url=..., keep_open=true) (sauf si un coloriage N&B est demandé).",
-        });
+        };
+        if (captured.FinalYaw.HasValue) payload["final_yaw"] = Math.Round(captured.FinalYaw.Value, 1);
+        if (captured.FinalPitch.HasValue) payload["final_pitch"] = Math.Round(captured.FinalPitch.Value, 1);
+        return Ok(payload);
     }
 
     private async Task<Dictionary<string, object?>> HandleHeadGestureAsync(JsonElement paramsEl, CancellationToken ct)

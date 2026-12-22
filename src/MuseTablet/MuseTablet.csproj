@@ -57,6 +57,9 @@
     <EmbeddedResource Include="Models\wakeword\*.onnx">
       <LogicalName>MuseTablet.Models.WakeWord.%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Include="Models\vision\face_detection_yunet_2023mar.onnx">
+      <LogicalName>MuseTablet.Models.Vision.face_detection_yunet_2023mar.onnx</LogicalName>
+    </EmbeddedResource>
     <EmbeddedResource Include="Assets\games\*.jpg">
       <LogicalName>MuseTablet.Games.%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>

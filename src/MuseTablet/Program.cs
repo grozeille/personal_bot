@@ -85,6 +85,74 @@ internal static class Program
             return;
         }
 
+        if (args.Contains("--test-face-frame"))
+        {
+            string outPath = ReadOption(args, "--test-face-frame") ?? Path.Combine(store.StateDirectory, "face-frame-test.jpg");
+            string logPath = Path.Combine(store.StateDirectory, "face-frame-test.log");
+            Directory.CreateDirectory(store.StateDirectory);
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath)) ?? store.StateDirectory);
+            object logLock = new();
+            File.WriteAllText(logPath, "");
+            void WriteLog(string msg)
+            {
+                string line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {msg}";
+                Console.WriteLine(line);
+                lock (logLock)
+                {
+                    File.AppendAllText(logPath, line + Environment.NewLine);
+                }
+            }
+
+            bool resetHead = args.Contains("--reset-head");
+            var head = new MuseHeadController();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            try
+            {
+                if (resetHead)
+                {
+                    MuseHeadCommandResult resetRes = head.SendPoseAsync(0.0, MuseHeadController.ActiveRestPitchDeg, null, cts.Token).GetAwaiter().GetResult();
+                    WriteLog($"Reset head yaw=0 pitch={MuseHeadController.ActiveRestPitchDeg:F1}: connected={resetRes.Connected} ({resetRes.ReplyOrReason})");
+                    if (resetRes.Connected)
+                    {
+                        Task.Delay(1200, cts.Token).GetAwaiter().GetResult();
+                    }
+                }
+
+                MuseCameraCaptureResult? result = MuseFaceFramer.CaptureWithFaceFramingAsync(
+                    TabletApp.Vision.CameraFacing.Front,
+                    head,
+                    allowHeadMove: true,
+                    ct: cts.Token,
+                    log: WriteLog).GetAwaiter().GetResult();
+
+                if (result is not null && result.JpegBytes.Length > 0)
+                {
+                    File.WriteAllBytes(outPath, result.JpegBytes);
+                    WriteLog(string.Format(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        "RESULT ok=true face_framed={0} faces={1} head={2} yaw={3} pitch={4} bytes={5} path={6}",
+                        result.FaceFramed,
+                        result.FacesCount,
+                        result.HeadConnected,
+                        result.FinalYaw.HasValue ? result.FinalYaw.Value.ToString("F1", System.Globalization.CultureInfo.InvariantCulture) : "null",
+                        result.FinalPitch.HasValue ? result.FinalPitch.Value.ToString("F1", System.Globalization.CultureInfo.InvariantCulture) : "null",
+                        result.JpegBytes.Length,
+                        outPath));
+                }
+                else
+                {
+                    WriteLog("RESULT ok=false");
+                    Environment.ExitCode = 1;
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteLog($"RESULT ok=false error={ex.GetType().Name}: {ex.Message}");
+                Environment.ExitCode = 1;
+            }
+            return;
+        }
+
         if (ReadOption(args, "--test-wake") is { } pcmPath && File.Exists(pcmPath))
         {
             using var engine = OpenWakeWordEngine.CreateDefault(store.StateDirectory, threshold: wakeThreshold, patience: 3);
