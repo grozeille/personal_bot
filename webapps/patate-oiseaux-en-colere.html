@@ -1,0 +1,807 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Oiseaux en colère</title>
+<style>
+ html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#87ceeb;touch-action:none;-webkit-user-select:none;user-select:none;font-family:Verdana,sans-serif}
+ #c{display:block;width:100vw;height:100vh}
+ #hud{position:fixed;top:10px;left:14px;color:#fff;font-size:26px;font-weight:bold;text-shadow:2px 2px 0 rgba(0,0,0,.35);pointer-events:none}
+ #restart{position:fixed;top:10px;right:14px;font-size:24px;font-weight:bold;padding:10px 22px;border:none;border-radius:16px;background:#e63946;color:#fff;box-shadow:0 4px 0 #9d1c28;cursor:pointer}
+ #sound{position:fixed;top:10px;right:262px;font-size:24px;font-weight:bold;padding:10px 18px;border:none;border-radius:16px;background:#2a9d8f;color:#fff;box-shadow:0 4px 0 #1d6f65;cursor:pointer}
+ #msg{position:fixed;top:44%;width:100%;text-align:center;color:#fff;font-size:54px;font-weight:bold;text-shadow:3px 3px 0 rgba(0,0,0,.4);pointer-events:none}
+</style></head><body>
+<canvas id="c" width="1280" height="800"></canvas>
+<div id="hud"></div><button id="sound">🔊 Son</button><button id="restart">↻ Recommencer</button><div id="msg"></div>
+<script>
+"use strict";
+// ===== Oiseaux en colère — v5 : bruitages WebAudio (15 déc. 2026) =====
+// Bruitages synthétisés en code (aucun fichier) : whoosh de fronde, boums
+// d'impact, craquements de planches, couinement de cochon, fanfare de
+// victoire, son triste de défaite, clics de boutons. Bouton 🔊/🔇 en haut.
+// Les blocs sont de vrais corps rigides : vitesse, angle, rotation.
+// L'oiseau les pousse/renverse, ils tombent, glissent, s'empilent et
+// peuvent écraser les cochons. Ils ne disparaissent plus sur un impact :
+// ils se fissurent, et ne se brisent qu'après plusieurs chocs très violents.
+// Un cochon meurt : touché par l'oiseau, écrasé par un bloc qui tombe
+// (impact direct ou poids soutenu d'une planche basculée sur lui), ou
+// en chutant de très haut (sol ou débris). Glisser d'un étage ne tue pas.
+var GRAV=900;          // gravité px/s²
+var POWER=7.5;         // vitesse de lancement = distance de tirage × POWER
+var MAXPULL=170;       // tirage maximum en px
+
+var W=1280,H=800,GROUND=700;
+var ANCHOR={x:220,y:575};
+var cv=document.getElementById('c'),ctx=cv.getContext('2d');
+var hud=document.getElementById('hud'),msg=document.getElementById('msg');
+
+// ================= Bruitages synthétisés (WebAudio, aucun fichier) =================
+// Tous les sons sont générés en code : oscillateurs + bruit filtré.
+// Le contexte audio n'est créé qu'au premier toucher (règle des navigateurs).
+var AC=null,masterGain=null,soundOn=true,lastSnd={};
+function audioInit(){
+  if(AC){if(AC.resume)AC.resume();return;}
+  var Ctx=window.AudioContext||window.webkitAudioContext;
+  if(!Ctx)return;
+  try{
+    AC=new Ctx();
+    masterGain=AC.createGain();
+    masterGain.gain.value=0.5; // volume raisonnable
+    masterGain.connect(AC.destination);
+  }catch(e){AC=null;masterGain=null;}
+}
+// Anti-répétition : la physique tourne à 240 Hz, on limite chaque bruitage.
+function sndReady(name,minGap){
+  if(!soundOn||!AC)return false;
+  var now=AC.currentTime;
+  if(lastSnd[name]!==undefined&&now-lastSnd[name]<minGap)return false;
+  lastSnd[name]=now;
+  return true;
+}
+function tone(f0,f1,dur,type,vol,delay){
+  if(!AC)return;
+  var t=AC.currentTime+(delay||0);
+  var o=AC.createOscillator(),g=AC.createGain();
+  o.type=type||'sine';
+  o.frequency.setValueAtTime(f0,t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(30,f1),t+dur);
+  g.gain.setValueAtTime(vol,t);
+  g.gain.exponentialRampToValueAtTime(0.001,t+dur);
+  o.connect(g);g.connect(masterGain);
+  o.start(t);o.stop(t+dur+0.02);
+}
+function noiseBurst(dur,filterType,f0,f1,vol,delay,q){
+  if(!AC)return;
+  var t=AC.currentTime+(delay||0);
+  var len=Math.max(1,Math.floor(AC.sampleRate*dur));
+  var buf=AC.createBuffer(1,len,AC.sampleRate);
+  var data=buf.getChannelData(0);
+  for(var i=0;i<len;i++)data[i]=Math.random()*2-1;
+  var src=AC.createBufferSource();src.buffer=buf;
+  var flt=AC.createBiquadFilter();flt.type=filterType;flt.Q.value=q||0.8;
+  flt.frequency.setValueAtTime(f0,t);
+  flt.frequency.exponentialRampToValueAtTime(Math.max(40,f1),t+dur);
+  var g=AC.createGain();
+  g.gain.setValueAtTime(vol,t);
+  g.gain.exponentialRampToValueAtTime(0.001,t+dur);
+  src.connect(flt);flt.connect(g);g.connect(masterGain);
+  src.start(t);src.stop(t+dur+0.02);
+}
+function sndWhoosh(pull){ // lancement de la fronde, plus fort si on tire loin
+  if(!sndReady('whoosh',0.15))return;
+  noiseBurst(0.38,'bandpass',350,1600+900*pull,0.16+0.30*pull,0,1.4);
+  tone(500+500*pull,1100+700*pull,0.22,'sine',0.05+0.05*pull,0);
+}
+function sndThud(impact){ // boum sourd d'un impact
+  if(!sndReady('thud',0.09))return;
+  var v=Math.min(0.55,0.12+impact/1600);
+  tone(150,52,0.20,'sine',v,0);
+  noiseBurst(0.13,'lowpass',520,140,v*0.7,0,0.6);
+}
+function sndCrack(strength,big){ // craquement de planches
+  if(!sndReady(big?'break':'crack',big?0.05:0.13))return;
+  var n=big?6:3+Math.floor(Math.random()*3);
+  var v=Math.min(0.4,0.12+strength/2200)*(big?1.3:1);
+  for(var i=0;i<n;i++){
+    noiseBurst(0.045,'bandpass',1100+Math.random()*1500,700,v,i*0.035+Math.random()*0.02,2.2);
+  }
+  if(big)tone(120,48,0.26,'sine',0.35,0.02);
+}
+function sndPig(){ // petit couinement rigolo du cochon touché
+  if(!sndReady('pig',0.08))return;
+  tone(950,1500,0.09,'square',0.10,0);
+  tone(1400,760,0.14,'square',0.10,0.09);
+}
+function sndWin(){ // petite fanfare de victoire
+  if(!sndReady('win',0.5))return;
+  [523,659,784,1047].forEach(function(f,i){
+    tone(f,f,i===3?0.42:0.17,'triangle',0.22,i*0.14);
+  });
+}
+function sndLose(){ // son triste de défaite
+  if(!sndReady('lose',0.5))return;
+  [392,370,349,311].forEach(function(f,i){
+    tone(f,f*0.97,0.27,'triangle',0.20,i*0.24);
+  });
+}
+function sndClick(){
+  if(!sndReady('click',0.05))return;
+  tone(820,620,0.06,'square',0.10,0);
+}
+var soundBtn=document.getElementById('sound');
+soundBtn.addEventListener('click',function(){
+  audioInit();
+  soundOn=!soundOn;
+  soundBtn.textContent=soundOn?'🔊 Son':'🔇 Son';
+  soundBtn.style.background=soundOn?'#2a9d8f':'#8d99ae';
+  soundBtn.style.boxShadow=soundOn?'0 4px 0 #1d6f65':'0 4px 0 #5d6878';
+  if(soundOn)sndClick();
+});
+
+var COLORS=[{body:'#e63946',belly:'#ffe8d6',name:'Rouge'},
+            {body:'#3a86ff',belly:'#eaf4ff',name:'Bleu'},
+            {body:'#ffb703',belly:'#fff3d6',name:'Jaune'},
+            {body:'#e63946',belly:'#ffe8d6',name:'Rouge'}];
+
+var MAT={
+  wood:{density:0.8,friction:0.65,restitution:0.04,hp:360,color:'#c98a4b',edge:'#8a5a28'},
+  ice:{density:0.55,friction:0.3,restitution:0.08,hp:210,color:'#bfe8ff',edge:'#7fc4e8'},
+  stone:{density:1.5,friction:0.7,restitution:0.02,hp:650,color:'#9a9a9a',edge:'#6f6f6f'}
+};
+var nextId=1;
+
+// Dans LEVELS, (x,y) = coin haut-gauche du bloc ; en interne, (x,y) = centre.
+function B(x,y,w,h,type){
+  var m=MAT[type],mass=m.density*w*h/1000;
+  var inertia=mass*(w*w+h*h)/12;
+  return{id:nextId++,kind:'block',x:x+w/2,y:y+h/2,w:w,h:h,type:type,
+    vx:0,vy:0,angle:0,av:0,cos:1,sin:0,
+    mass:mass,invMass:1/mass,inertia:inertia,invI:1/inertia,
+    friction:m.friction,restitution:m.restitution,
+    hp:m.hp,maxHp:m.hp,dead:false,awake:true,sleepT:0,supported:false};
+}
+function P(x,y){
+  var mass=2.2;
+  return{id:nextId++,kind:'pig',x:x,y:y,r:27,vx:0,vy:0,angle:0,av:0,
+    mass:mass,invMass:1/mass,invI:0,friction:0.6,restitution:0.15,
+    dead:false,awake:true,sleepT:0,supported:false,crushT:0};
+}
+
+// Cochons perchés sur les structures (demande de Mayssam) :
+// centre d'un cochon posé sur un bloc = dessus du bloc - 27 (rayon).
+// Max 1 cochon au sol par niveau.
+var LEVELS=[
+ function(){
+  var b=[],p=[];
+  [820,1060].forEach(function(tx){
+    b.push(B(tx,GROUND-90,24,90,'wood'),B(tx+96,GROUND-90,24,90,'wood'));
+    b.push(B(tx-12,GROUND-114,144,24,'wood'));
+    b.push(B(tx+8,GROUND-204,24,90,'ice'),B(tx+88,GROUND-204,24,90,'ice'));
+    b.push(B(tx+6,GROUND-228,108,24,'wood'));
+    p.push(P(tx+60,GROUND-255));        // sur le toit de la tour
+  });
+  p.push(P(880,GROUND-141));            // sur la poutre, dans la 1re tour
+  p.push(P(1000,GROUND-27));            // au sol, entre les deux tours
+  return{blocks:b,pigs:p};
+ },
+ function(){
+  var b=[],p=[],tx=900;
+  b.push(B(tx,GROUND-110,26,110,'stone'),B(tx+150,GROUND-110,26,110,'stone'));
+  b.push(B(tx-16,GROUND-136,208,26,'wood'));
+  b.push(B(tx+16,GROUND-246,24,110,'wood'),B(tx+136,GROUND-246,24,110,'wood'));
+  b.push(B(tx+4,GROUND-270,168,24,'ice'));
+  b.push(B(tx+64,GROUND-360,24,90,'wood'),B(tx+88,GROUND-360,24,90,'wood'));
+  b.push(B(tx+40,GROUND-384,96,24,'wood'));
+  b.push(B(720,GROUND-70,20,70,'ice'),B(1110,GROUND-70,20,70,'ice'));
+  p.push(P(tx+88,GROUND-411));          // tout en haut, sur le toit
+  p.push(P(tx+88,GROUND-163));          // sur la poutre du 1er étage
+  p.push(P(730,GROUND-97));             // perché sur le poteau de glace de gauche
+  p.push(P(1120,GROUND-97));            // perché sur le poteau de glace de droite
+  p.push(P(810,GROUND-27));             // au sol, devant la tour
+  return{blocks:b,pigs:p};
+ },
+ function(){
+  var b=[],p=[];
+  [780,1010].forEach(function(tx){
+    b.push(B(tx,GROUND-100,26,100,'stone'),B(tx+120,GROUND-100,26,100,'stone'));
+    b.push(B(tx-12,GROUND-126,170,26,'wood'));
+    b.push(B(tx+20,GROUND-216,22,90,'wood'),B(tx+104,GROUND-216,22,90,'wood'));
+    b.push(B(tx+10,GROUND-240,126,24,'ice'));
+    p.push(P(tx+73,GROUND-267));        // sur le toit de glace
+    p.push(P(tx+73,GROUND-153));        // sur la poutre, dans la tour
+  });
+  b.push(B(920,GROUND-60,90,60,'wood'));
+  p.push(P(965,GROUND-87));             // sur le gros bloc entre les tours
+  return{blocks:b,pigs:p};
+ }
+];
+
+var level=0,score=0,blocks=[],pigs=[],birdsLeft=0,bird=null,state='aim',drag=null;
+var waitT=0,overT=0,won=false,settleT=0,flightT=0,simTime=0;
+var particles=[],events=[];
+
+function newBird(){
+  if(birdsLeft<=0){bird=null;return;}
+  var c=COLORS[(COLORS.length-birdsLeft)%COLORS.length];
+  var mass=8; // oiseau bien lourd : il défonce les planches au lieu de rebondir
+  bird={id:nextId++,kind:'bird',x:ANCHOR.x,y:ANCHOR.y,r:26,vx:0,vy:0,angle:0,av:0,
+    mass:mass,invMass:1/mass,invI:0,friction:0.45,restitution:0.22,
+    color:c,dead:false,awake:true,sleepT:0,supported:false,restT:0};
+  state='aim';
+}
+function loadLevel(n){
+  level=((n%LEVELS.length)+LEVELS.length)%LEVELS.length;
+  var L=LEVELS[level]();blocks=L.blocks;pigs=L.pigs;
+  birdsLeft=4;particles=[];events=[];msg.textContent='';
+  newBird();updateHud();
+}
+function updateHud(){
+  hud.textContent='Niveau '+(level+1)+'   ⭐ '+score+'   🐦 × '+birdsLeft+'   🐷 × '+pigs.filter(function(p){return !p.dead;}).length;
+}
+document.getElementById('restart').addEventListener('click',function(){audioInit();sndClick();score=0;loadLevel(0);});
+
+function toGame(e){
+  var r=cv.getBoundingClientRect();
+  return{x:(e.clientX-r.left)*W/r.width,y:(e.clientY-r.top)*H/r.height};
+}
+cv.addEventListener('pointerdown',function(e){
+  audioInit(); // premier toucher : débloque le son
+  if(state!=='aim'||!bird)return;
+  var p=toGame(e);
+  if(Math.hypot(p.x-bird.x,p.y-bird.y)<110){drag=p;cv.setPointerCapture(e.pointerId);}
+});
+cv.addEventListener('pointermove',function(e){
+  if(!drag||!bird)return;
+  var p=toGame(e),dx=p.x-ANCHOR.x,dy=p.y-ANCHOR.y,d=Math.hypot(dx,dy);
+  if(d>MAXPULL){dx*=MAXPULL/d;dy*=MAXPULL/d;}
+  bird.x=ANCHOR.x+dx;bird.y=ANCHOR.y+dy;
+});
+function release(){
+  if(!drag||!bird)return;
+  drag=null;
+  var dx=ANCHOR.x-bird.x,dy=ANCHOR.y-bird.y;
+  if(Math.hypot(dx,dy)<18){bird.x=ANCHOR.x;bird.y=ANCHOR.y;return;}
+  bird.vx=dx*POWER;bird.vy=dy*POWER;bird.awake=true;
+  audioInit();sndWhoosh(Math.min(1,Math.hypot(dx,dy)/MAXPULL));
+  birdsLeft--;state='fly';flightT=0;bird.restT=0;updateHud();
+}
+cv.addEventListener('pointerup',release);
+cv.addEventListener('pointercancel',release);
+
+// ================= Physique : corps rigides 2D =================
+function clamp(v,a,b){return v<a?a:(v>b?b:v);}
+function cross(rx,ry,fx,fy){return rx*fy-ry*fx;}
+function wake(b){if(b&&!b.dead){b.awake=true;b.sleepT=0;}}
+function wakeAround(x,y,r){
+  blocks.concat(pigs).forEach(function(b){
+    if(!b.dead&&Math.hypot(b.x-x,b.y-y)<r)wake(b);
+  });
+}
+function spawnParticles(x,y,color,n,speed,size){
+  for(var i=0;i<n;i++){
+    var a=Math.random()*Math.PI*2,s=speed*(0.3+Math.random()*0.7);
+    particles.push({x:x,y:y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-120,
+      life:0.7+Math.random()*0.5,t:0,color:color,
+      size:size*(0.6+Math.random()*0.8),angle:Math.random()*3,av:(Math.random()-0.5)*10});
+  }
+}
+function killPig(p,cause){
+  if(p.dead)return;
+  p.dead=true;score+=500;sndPig();
+  events.push({type:'pig',cause:cause,t:simTime,x:Math.round(p.x),y:Math.round(p.y)});
+  spawnParticles(p.x,p.y,'#7ac74f',16,260,7);
+  spawnParticles(p.x,p.y,'#ffffff',6,180,5);
+  updateHud();
+}
+function breakBlock(b,cause){
+  if(b.dead)return;
+  b.dead=true;score+=50;sndCrack(700,true);
+  events.push({type:'block',cause:cause,t:simTime,x:Math.round(b.x),y:Math.round(b.y)});
+  spawnParticles(b.x,b.y,MAT[b.type].color,14,300,8);
+  wakeAround(b.x,b.y,240);
+  updateHud();
+}
+function damageBlock(b,amount,cause){
+  if(b.dead||amount<=0)return;
+  b.hp-=amount;
+  if(b.hp<=0)breakBlock(b,cause);
+}
+
+function corners(b){
+  var hw=b.w/2,hh=b.h/2,out=[];
+  [[-hw,-hh],[hw,-hh],[hw,hh],[-hw,hh]].forEach(function(q){
+    out.push({x:b.x+q[0]*b.cos-q[1]*b.sin,y:b.y+q[0]*b.sin+q[1]*b.cos});
+  });
+  return out;
+}
+function pointInBlock(px,py,b,margin){
+  var dx=px-b.x,dy=py-b.y;
+  var lx=dx*b.cos+dy*b.sin,ly=-dx*b.sin+dy*b.cos;
+  return Math.abs(lx)<=b.w/2+margin&&Math.abs(ly)<=b.h/2+margin;
+}
+function supportPoint(b,nx,ny){
+  var cs=corners(b),best=cs[0],bd=-1e9;
+  cs.forEach(function(c){var d=c.x*nx+c.y*ny;if(d>bd){bd=d;best=c;}});
+  return best;
+}
+function makeContact(a,b,nx,ny,px,py,pen){
+  return{a:a,b:b,nx:nx,ny:ny,px:px,py:py,pen:pen,accN:0,accT:0};
+}
+var SLOP=2; // on génère les contacts dès 2 px de proximité (stabilité au repos)
+
+function blockBlockContacts(a,b,out){
+  var axes=[[a.cos,a.sin],[-a.sin,a.cos],[b.cos,b.sin],[-b.sin,b.cos]];
+  var dx=b.x-a.x,dy=b.y-a.y,minOverlap=1e9,best=null;
+  for(var i=0;i<4;i++){
+    var ax=axes[i][0],ay=axes[i][1];
+    var ra=(a.w/2)*Math.abs(ax*a.cos+ay*a.sin)+(a.h/2)*Math.abs(-ax*a.sin+ay*a.cos);
+    var rb=(b.w/2)*Math.abs(ax*b.cos+ay*b.sin)+(b.h/2)*Math.abs(-ax*b.sin+ay*b.cos);
+    var dist=dx*ax+dy*ay,overlap=ra+rb-Math.abs(dist);
+    if(overlap<-SLOP)return;
+    if(overlap<minOverlap){minOverlap=overlap;best=[ax,ay,dist];}
+  }
+  var nx=best[0],ny=best[1];
+  if(best[2]<0){nx=-nx;ny=-ny;} // normale de a vers b
+  var pts=[];
+  corners(a).forEach(function(c){if(pointInBlock(c.x,c.y,b,1.5))pts.push(c);});
+  corners(b).forEach(function(c){if(pointInBlock(c.x,c.y,a,1.5))pts.push(c);});
+  if(!pts.length){
+    var pa=supportPoint(a,nx,ny),pb=supportPoint(b,-nx,-ny);
+    pts.push({x:(pa.x+pb.x)/2,y:(pa.y+pb.y)/2});
+  }
+  var used=[];
+  pts.forEach(function(p){
+    for(var j=0;j<used.length;j++)
+      if(Math.hypot(p.x-used[j].x,p.y-used[j].y)<5)return;
+    used.push(p);
+    out.push(makeContact(a,b,nx,ny,p.x,p.y,minOverlap));
+  });
+}
+function circleBlockContact(block,circle,out){
+  var dx=circle.x-block.x,dy=circle.y-block.y;
+  var lx=dx*block.cos+dy*block.sin,ly=-dx*block.sin+dy*block.cos;
+  var hw=block.w/2,hh=block.h/2,nx,ny,px,py,pen;
+  if(Math.abs(lx)<hw&&Math.abs(ly)<hh){
+    // centre du cercle dans le bloc : sortir par la face la plus proche
+    var fx=hw-Math.abs(lx),fy=hh-Math.abs(ly),lnx=0,lny=0,qx=lx,qy=ly;
+    if(fx<fy){lnx=lx>=0?1:-1;qx=lnx*hw;pen=circle.r+fx;}
+    else{lny=ly>=0?1:-1;qy=lny*hh;pen=circle.r+fy;}
+    nx=lnx*block.cos-lny*block.sin;ny=lnx*block.sin+lny*block.cos;
+    px=block.x+qx*block.cos-qy*block.sin;
+    py=block.y+qx*block.sin+qy*block.cos;
+  }else{
+    var cx=clamp(lx,-hw,hw),cy=clamp(ly,-hh,hh);
+    px=block.x+cx*block.cos-cy*block.sin;
+    py=block.y+cx*block.sin+cy*block.cos;
+    var ddx=circle.x-px,ddy=circle.y-py,dist=Math.hypot(ddx,ddy);
+    if(dist>circle.r+SLOP)return;
+    if(dist<0.001){nx=block.cos;ny=block.sin;}
+    else{nx=ddx/dist;ny=ddy/dist;}
+    pen=circle.r-dist;
+  }
+  out.push(makeContact(block,circle,nx,ny,px,py,pen));
+}
+function circleCircleContact(a,b,out){
+  var dx=b.x-a.x,dy=b.y-a.y,dist=Math.hypot(dx,dy),sum=a.r+b.r;
+  if(dist>sum+SLOP)return;
+  var nx=dist<0.001?1:dx/dist,ny=dist<0.001?0:dy/dist;
+  out.push(makeContact(a,b,nx,ny,a.x+nx*a.r,a.y+ny*a.r,sum-dist));
+}
+function collectBodies(){
+  var bodies=blocks.filter(function(b){return !b.dead;})
+    .concat(pigs.filter(function(p){return !p.dead;}));
+  if(bird&&state!=='aim')bodies.push(bird);
+  return bodies;
+}
+function collectContacts(bodies){
+  var out=[];
+  bodies.forEach(function(b){
+    b.supported=false;
+    if(b.kind==='block'){
+      corners(b).forEach(function(c){
+        if(c.y>GROUND-SLOP)out.push(makeContact(null,b,0,-1,c.x,GROUND,c.y-GROUND));
+      });
+    }else if(b.y+b.r>GROUND-SLOP){
+      out.push(makeContact(null,b,0,-1,b.x,GROUND,b.y+b.r-GROUND));
+    }
+  });
+  for(var i=0;i<bodies.length;i++)for(var j=i+1;j<bodies.length;j++){
+    var a=bodies[i],b=bodies[j];
+    var ra=a.kind==='block'?Math.hypot(a.w,a.h)/2:a.r;
+    var rb=b.kind==='block'?Math.hypot(b.w,b.h)/2:b.r;
+    if(Math.hypot(b.x-a.x,b.y-a.y)>ra+rb+SLOP)continue;
+    if(a.kind==='block'&&b.kind==='block')blockBlockContacts(a,b,out);
+    else if(a.kind==='block')circleBlockContact(a,b,out);
+    else if(b.kind==='block')circleBlockContact(b,a,out);
+    else circleCircleContact(a,b,out);
+  }
+  // qui est supporté par en dessous ?
+  out.forEach(function(c){
+    if(c.b&&c.ny<-0.55)c.b.supported=true;
+    if(c.a&&c.ny>0.55)c.a.supported=true;
+  });
+  return out;
+}
+function effInvMass(b){return(!b||b.dead||!b.awake)?0:b.invMass;}
+function effInvI(b){return(!b||b.dead||!b.awake)?0:b.invI;}
+function relVelocity(c){
+  var vax=0,vay=0,vbx=c.b.vx,vby=c.b.vy;
+  if(c.a){vax=c.a.vx-c.a.av*c.ray;vay=c.a.vy+c.a.av*c.rax;}
+  vbx-=c.b.av*c.rby;vby+=c.b.av*c.rbx;
+  return{x:vbx-vax,y:vby-vay};
+}
+function handleImpacts(contacts){
+  var damaged={},knocked={};
+  contacts.forEach(function(c){
+    c.rax=c.a?c.px-c.a.x:0;c.ray=c.a?c.py-c.a.y:0;
+    c.rbx=c.px-c.b.x;c.rby=c.py-c.b.y;
+    var rv=relVelocity(c),vn=rv.x*c.nx+rv.y*c.ny;
+    c.vn0=vn;
+    if(vn>=-40)return;
+    var impact=-vn;
+    // bruitages d'impact (limités en fréquence par sndReady)
+    var involvesBird=(c.a&&c.a.kind==='bird')||c.b.kind==='bird';
+    if(involvesBird&&impact>170)sndThud(impact);
+    else if(impact>330)sndThud(impact*0.7); // bloc qui s'écrase au sol / sur un autre
+    // réveiller ce qui dort et qu'on vient de percuter (+ le voisinage)
+    if(c.a&&!c.a.awake&&c.b.awake&&impact>45){wake(c.a);wakeAround(c.a.x,c.a.y,200);}
+    if(c.b&&!c.b.awake&&(!c.a||c.a.awake)&&impact>45){wake(c.b);wakeAround(c.b.x,c.b.y,200);}
+    // cochons : heurté par l'oiseau, écrasé par un bloc, ou chute mortelle.
+    // Seuils (gravité 900) : chute mortelle vy>515 ≈ tombé de ~147 px —
+    // glisser d'un étage (90-136 px, vy 400-495) survit, plonger du toit
+    // (228 px et +, vy 640+) tue, au sol comme sur des débris.
+    // Bloc : il tue si son point de contact fonce sur le cochon à
+    // >150 px/s (≈ lâché de ~13 px et +, ou projeté de côté). Le poids
+    // soutenu d'une planche basculée lentement est géré par checkCrush().
+    [c.a,c.b].forEach(function(self){
+      if(!self||self.kind!=='pig'||self.dead)return;
+      var other=self===c.a?c.b:c.a;
+      if(!other){if(self.vy>515)killPig(self,'fall');}
+      else if(other.kind==='bird'){
+        if(Math.hypot(rv.x,rv.y)>170)killPig(self,'bird');
+      }else if(other.kind==='block'){
+        var sgn=self===c.b?1:-1;
+        var nBlockToPigX=sgn*c.nx,nBlockToPigY=sgn*c.ny;
+        // vitesse du point de contact du bloc vers le cochon : c'est le
+        // bloc qui doit foncer sur le cochon, pas l'inverse (un cochon
+        // qui tombe sur un bloc relève de la chute, seuil 515 ci-dessus)
+        var brx=c.px-other.x,bry=c.py-other.y;
+        var blockApproach=(other.vx-other.av*bry)*nBlockToPigX
+                         +(other.vy+other.av*brx)*nBlockToPigY;
+        if(self.vy>515&&nBlockToPigY<-0.4)killPig(self,'fall');
+        else if(blockApproach>150)killPig(self,'block');
+      }
+    });
+    // coup de boutoir de l'oiseau : la planche touchée part en arrière et
+    // bascule, au lieu d'absorber le choc comme un mur (ressenti arcade)
+    var birdBody=c.a&&c.a.kind==='bird'?c.a:(c.b.kind==='bird'?c.b:null);
+    var blockBody=c.a&&c.a.kind==='block'?c.a:(c.b.kind==='block'?c.b:null);
+    if(birdBody&&blockBody&&impact>260){
+      var kkey=blockBody.id+'-'+birdBody.id;
+      if(!knocked[kkey]){
+        knocked[kkey]=true;
+        wake(blockBody);
+        var dx=blockBody.x-birdBody.x,dy=blockBody.y-birdBody.y;
+        var dl=Math.hypot(dx,dy)||1;dx/=dl;dy/=dl;
+        var added=Math.min(360,impact*0.30);
+        blockBody.vx+=dx*added;blockBody.vy+=dy*added;
+        var rx=c.px-blockBody.x,ry=c.py-blockBody.y;
+        blockBody.av+=blockBody.invI*cross(rx,ry,dx*added*blockBody.mass*0.6,dy*added*blockBody.mass*0.6);
+      }
+    }
+    // dégâts aux blocs : seulement les très gros chocs, jamais un simple impact
+    if(impact>430){
+      var key=(c.a?c.a.id:0)+'-'+c.b.id;
+      if(!damaged[key]){
+        damaged[key]=true;
+        [c.a,c.b].forEach(function(self){
+          if(!self||self.kind!=='block')return;
+          var other=self===c.a?c.b:c.a;
+          var mult=self.type==='ice'?1.25:(self.type==='stone'?0.55:1);
+          var amount=Math.min(150,(impact-430)*0.16*mult*(other&&other.kind==='bird'?0.8:1));
+          damageBlock(self,amount,other?other.kind:'ground');
+        });
+        spawnParticles(c.px,c.py,'#e8dcc0',5,140,5);
+        sndCrack(impact,false); // les planches craquent sous le choc
+      }
+    }
+  });
+}
+// Écrasement soutenu : un cochon coincé sous un bloc assez lourd
+// (planche basculée lentement sur lui, débris empilés) meurt après
+// ~0,35 s de poids continu. Un simple frôlement ou un bloc à côté
+// (normale horizontale) ne compte pas, et un cochon perché SUR un
+// bloc n'est jamais « sous » lui (normale vers le haut).
+function checkCrush(contacts,h){
+  pigs.forEach(function(p){
+    if(p.dead)return;
+    var squeezed=p.supported&&contacts.some(function(c){
+      var block=c.a&&c.a.kind==='block'?c.a:(c.b.kind==='block'?c.b:null);
+      var pig=c.a&&c.a.kind==='pig'?c.a:(c.b.kind==='pig'?c.b:null);
+      // pen peut valoir ~-2 au repos (marge SLOP du solveur) : le contact
+      // existe déjà, c'est le poids du bloc posé sur le cochon
+      if(!block||pig!==p||block.dead||block.mass<0.9||c.pen<-2.5)return false;
+      var nBlockToPigY=p===c.b?c.ny:-c.ny;
+      return nBlockToPigY>0.35; // le bloc est au-dessus du cochon
+    });
+    if(squeezed){
+      p.crushT+=h;
+      if(p.crushT>0.35)killPig(p,'block');
+    }else p.crushT=Math.max(0,p.crushT-h*2);
+  });
+}
+function prepareContacts(contacts){
+  contacts.forEach(function(c){
+    var ima=effInvMass(c.a),imb=effInvMass(c.b);
+    var iia=effInvI(c.a),iib=effInvI(c.b);
+    var rnA=cross(c.rax,c.ray,c.nx,c.ny),rnB=cross(c.rbx,c.rby,c.nx,c.ny);
+    var kn=ima+imb+iia*rnA*rnA+iib*rnB*rnB;
+    c.massN=kn>0?1/kn:0;
+    c.tx=-c.ny;c.ty=c.nx;
+    var rtA=cross(c.rax,c.ray,c.tx,c.ty),rtB=cross(c.rbx,c.rby,c.tx,c.ty);
+    var kt=ima+imb+iia*rtA*rtA+iib*rtB*rtB;
+    c.massT=kt>0?1/kt:0;
+    var muA=c.a?c.a.friction:0.8;
+    c.mu=Math.sqrt(muA*c.b.friction);
+    var rest=Math.min(c.a?c.a.restitution:0.05,c.b.restitution);
+    c.target=c.vn0<-150?-rest*c.vn0:0;
+  });
+}
+function applyImpulse(c,ix,iy){
+  if(c.a&&c.a.awake){
+    c.a.vx-=ix*c.a.invMass;c.a.vy-=iy*c.a.invMass;
+    c.a.av-=c.a.invI*cross(c.rax,c.ray,ix,iy);
+  }
+  if(c.b.awake){
+    c.b.vx+=ix*c.b.invMass;c.b.vy+=iy*c.b.invMass;
+    c.b.av+=c.b.invI*cross(c.rbx,c.rby,ix,iy);
+  }
+}
+function solveContacts(contacts){
+  for(var iter=0;iter<10;iter++){
+    contacts.forEach(function(c){
+      if(c.massN===0||(c.a&&c.a.dead)||c.b.dead)return;
+      var rv=relVelocity(c),vn=rv.x*c.nx+rv.y*c.ny;
+      var lambda=-(vn-c.target)*c.massN;
+      var newAcc=Math.max(0,c.accN+lambda);
+      lambda=newAcc-c.accN;c.accN=newAcc;
+      applyImpulse(c,lambda*c.nx,lambda*c.ny);
+      rv=relVelocity(c);
+      var vt=rv.x*c.tx+rv.y*c.ty;
+      lambda=-vt*c.massT;
+      var maxF=c.mu*c.accN;
+      newAcc=clamp(c.accT+lambda,-maxF,maxF);
+      lambda=newAcc-c.accT;c.accT=newAcc;
+      applyImpulse(c,lambda*c.tx,lambda*c.ty);
+    });
+  }
+  // correction de position (sortir les corps qui se chevauchent)
+  contacts.forEach(function(c){
+    if(c.pen<=0.4||(c.a&&c.a.dead)||c.b.dead)return;
+    var ima=effInvMass(c.a),imb=effInvMass(c.b),sum=ima+imb;
+    if(sum===0)return;
+    var corr=Math.min(c.pen-0.4,7)*0.55/sum;
+    if(c.a&&c.a.awake){c.a.x-=c.nx*corr*ima;c.a.y-=c.ny*corr*ima;}
+    if(c.b.awake){c.b.x+=c.nx*corr*imb;c.b.y+=c.ny*corr*imb;}
+  });
+}
+function physicsSubstep(h){
+  var bodies=collectBodies();
+  bodies.forEach(function(b){
+    if(!b.awake)return;
+    b.vy+=GRAV*h;
+    b.vx*=Math.exp(-0.02*h);b.vy*=Math.exp(-0.01*h);
+    b.av*=Math.exp(-0.28*h);
+  });
+  var contacts=collectContacts(bodies);
+  // un corps endormi dont le support a disparu se réveille et tombe
+  bodies.forEach(function(b){
+    if(!b.awake&&b.kind!=='bird'&&!b.supported)wake(b);
+  });
+  handleImpacts(contacts);
+  contacts=contacts.filter(function(c){
+    return !(c.a&&c.a.dead)&&!c.b.dead;
+  });
+  checkCrush(contacts,h);
+  contacts=contacts.filter(function(c){
+    return !(c.a&&c.a.dead)&&!c.b.dead;
+  });
+  prepareContacts(contacts);
+  solveContacts(contacts);
+  bodies.forEach(function(b){
+    if(b.dead||!b.awake)return;
+    b.vx=clamp(b.vx,-1600,1600);b.vy=clamp(b.vy,-1600,1600);
+    b.av=clamp(b.av,-12,12);
+    b.x+=b.vx*h;b.y+=b.vy*h;
+    if(b.kind==='block'){
+      b.angle+=b.av*h;
+      b.cos=Math.cos(b.angle);b.sin=Math.sin(b.angle);
+    }else if(b.kind==='pig'&&b.supported){
+      b.angle+=b.vx/b.r*h*0.6; // le cochon roule un peu
+    }
+  });
+  // endormissement des corps au repos (stabilité des tours)
+  bodies.forEach(function(b){
+    if(b.dead||b.kind==='bird'||!b.awake)return;
+    var speed=Math.hypot(b.vx,b.vy);
+    if(b.supported&&speed<11&&Math.abs(b.av)<0.07){
+      b.sleepT+=h;
+      if(b.sleepT>0.45){b.awake=false;b.vx=0;b.vy=0;b.av=0;}
+    }else b.sleepT=0;
+  });
+}
+function motionHigh(){
+  return blocks.concat(pigs).some(function(b){
+    return !b.dead&&b.awake&&(Math.hypot(b.vx,b.vy)>35||Math.abs(b.av)>0.25);
+  });
+}
+function win(){
+  state='over';won=true;overT=1.8;sndWin();
+  msg.textContent='🎉 Bravo ! Niveau terminé !';
+}
+function lose(){
+  state='over';won=false;overT=1.8;sndLose();
+  msg.textContent='😢 Plus d\'oiseaux… on réessaie !';
+}
+function endTurn(){
+  if(pigs.every(function(p){return p.dead;})){win();return;}
+  state='wait';waitT=birdsLeft>0?0.65:1.2;settleT=0;
+}
+function step(dt){
+  simTime+=dt;
+  var n=Math.max(1,Math.min(10,Math.ceil(dt/(1/240)))),h=dt/n;
+  for(var i=0;i<n;i++)physicsSubstep(h);
+  particles=particles.filter(function(p){
+    p.t+=dt;p.vy+=GRAV*0.7*dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.angle+=p.av*dt;
+    return p.t<p.life&&p.y<GROUND+10;
+  });
+  if(state==='fly'&&bird){
+    flightT+=dt;
+    var speed=Math.hypot(bird.vx,bird.vy);
+    // oiseau quasi arrêté (au sol ou coincé sur une structure) : tour suivant
+    if(speed<65)bird.restT+=dt;else bird.restT=0;
+    if(bird.restT>0.8||bird.x>W+90||bird.x<-90||flightT>7)endTurn();
+  }
+  if((state==='fly'||state==='wait')&&pigs.every(function(p){return p.dead;}))win();
+  else if(state==='wait'){
+    waitT-=dt;
+    if(waitT<=0){
+      if(birdsLeft>0)newBird();
+      else if(motionHigh()&&settleT<3){waitT=0.5;settleT+=0.5;}
+      else lose();
+    }
+  }else if(state==='over'){
+    overT-=dt;
+    if(overT<=0)loadLevel(level+(won?1:0));
+  }
+}
+
+// ================= Dessin =================
+function drawBird(x,y,r,c,angry,rot){
+  ctx.save();ctx.translate(x,y);if(rot)ctx.rotate(rot);
+  ctx.fillStyle=c.body;ctx.beginPath();ctx.arc(0,0,r,0,7);ctx.fill();
+  ctx.fillStyle=c.belly;ctx.beginPath();ctx.ellipse(2,r*0.45,r*0.55,r*0.42,0,0,7);ctx.fill();
+  ctx.strokeStyle=c.body;ctx.lineWidth=7;ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(-4,-r+4);ctx.lineTo(-10,-r-14);
+  ctx.moveTo(4,-r+4);ctx.lineTo(8,-r-15);ctx.stroke();
+  ctx.fillStyle='#f4a259';ctx.beginPath();
+  ctx.moveTo(r*0.55,-4);ctx.lineTo(r+10,3);ctx.lineTo(r*0.55,11);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(r*0.35,-r*0.25,r*0.30,0,7);ctx.fill();
+  ctx.fillStyle='#222';ctx.beginPath();ctx.arc(r*0.45,-r*0.25,r*0.13,0,7);ctx.fill();
+  if(angry){ctx.strokeStyle='#222';ctx.lineWidth=6;
+    ctx.beginPath();ctx.moveTo(r*0.05,-r*0.62);ctx.lineTo(r*0.65,-r*0.38);ctx.stroke();}
+  ctx.restore();
+}
+function drawPig(p){
+  ctx.save();ctx.translate(p.x,p.y);ctx.rotate(p.angle||0);
+  // oreilles
+  ctx.fillStyle='#7ac74f';ctx.strokeStyle='#2e5d1e';ctx.lineWidth=4;
+  [-0.55,0.55].forEach(function(s){
+    ctx.beginPath();ctx.arc(s*p.r,-p.r*0.8,8,0,7);ctx.fill();ctx.stroke();
+  });
+  // corps avec contour sombre : les cochons ressortent bien du décor
+  ctx.beginPath();ctx.arc(0,0,p.r,0,7);ctx.fill();
+  ctx.lineWidth=5;ctx.stroke();
+  ctx.fillStyle='#a8dd8a';ctx.beginPath();ctx.ellipse(0,4,13,10,0,0,7);ctx.fill();
+  ctx.strokeStyle='#4e8c2f';ctx.lineWidth=3;ctx.stroke();
+  ctx.fillStyle='#4e8c2f';
+  ctx.beginPath();ctx.arc(-5,4,3,0,7);ctx.arc(5,4,3,0,7);ctx.fill();
+  ctx.fillStyle='#fff';
+  ctx.beginPath();ctx.arc(-11,-9,7,0,7);ctx.arc(11,-9,7,0,7);ctx.fill();
+  ctx.fillStyle='#222';
+  ctx.beginPath();ctx.arc(-11,-9,3,0,7);ctx.arc(11,-9,3,0,7);ctx.fill();
+  ctx.restore();
+}
+function drawBlock(b){
+  var m=MAT[b.type];
+  ctx.save();ctx.translate(b.x,b.y);ctx.rotate(b.angle);
+  ctx.fillStyle=m.color;ctx.fillRect(-b.w/2,-b.h/2,b.w,b.h);
+  ctx.strokeStyle=m.edge;ctx.lineWidth=3;
+  ctx.strokeRect(-b.w/2+1.5,-b.h/2+1.5,b.w-3,b.h-3);
+  // fissures progressives selon les dégâts (le bloc reste en place)
+  var ratio=b.hp/b.maxHp;
+  if(ratio<0.78){
+    ctx.strokeStyle='rgba(0,0,0,.45)';ctx.lineWidth=2;
+    ctx.beginPath();
+    ctx.moveTo(-b.w/2+5,-b.h/2+4);ctx.lineTo(-b.w/6,0);ctx.lineTo(b.w/4,b.h/2-5);
+    if(ratio<0.5){ctx.moveTo(b.w/2-5,-b.h/2+5);ctx.lineTo(b.w/6,-b.h/6);ctx.lineTo(-b.w/4,b.h/2-4);}
+    if(ratio<0.28){ctx.moveTo(-b.w/2+4,b.h/2-4);ctx.lineTo(0,b.h/5);ctx.lineTo(b.w/2-6,-b.h/2+6);}
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+function draw(){
+  var g=ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#6ec6ff');g.addColorStop(0.75,'#dff4ff');g.addColorStop(1,'#f3ecd9');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#ffd93b';ctx.beginPath();ctx.arc(115,105,48,0,7);ctx.fill();
+  ctx.fillStyle='rgba(255,255,255,.9)';
+  [[330,90],[700,70],[1030,110]].forEach(function(c){
+    ctx.beginPath();ctx.arc(c[0],c[1],34,0,7);ctx.arc(c[0]+38,c[1]+6,26,0,7);
+    ctx.arc(c[0]-38,c[1]+8,24,0,7);ctx.fill();});
+  // collines bleu-gris et beiges : bien différentes des cochons verts
+  ctx.fillStyle='#a9c2d4';ctx.beginPath();ctx.ellipse(300,GROUND+30,520,120,0,Math.PI,0);ctx.fill();
+  ctx.fillStyle='#d6c49c';ctx.beginPath();ctx.ellipse(1020,GROUND+40,560,130,0,Math.PI,0);ctx.fill();
+  ctx.fillStyle='#557f3d';ctx.fillRect(0,GROUND,W,H-GROUND);
+  ctx.fillStyle='#7a5230';ctx.fillRect(0,GROUND+26,W,H-GROUND-26);
+  ctx.strokeStyle='#6b4226';ctx.lineWidth=13;ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(ANCHOR.x,GROUND);ctx.lineTo(ANCHOR.x,ANCHOR.y+26);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(ANCHOR.x,ANCHOR.y+30);ctx.lineTo(ANCHOR.x-24,ANCHOR.y-16);
+  ctx.moveTo(ANCHOR.x,ANCHOR.y+30);ctx.lineTo(ANCHOR.x+24,ANCHOR.y-16);ctx.stroke();
+  if(bird&&state==='aim'){
+    ctx.strokeStyle='#3b2a1a';ctx.lineWidth=7;
+    ctx.beginPath();ctx.moveTo(ANCHOR.x-24,ANCHOR.y-16);ctx.lineTo(bird.x,bird.y);ctx.stroke();
+  }
+  blocks.forEach(function(b){if(!b.dead)drawBlock(b);});
+  pigs.forEach(function(p){if(!p.dead)drawPig(p);});
+  particles.forEach(function(p){
+    ctx.save();ctx.translate(p.x,p.y);ctx.rotate(p.angle);
+    ctx.globalAlpha=Math.max(0,1-p.t/p.life);
+    ctx.fillStyle=p.color;ctx.fillRect(-p.size/2,-p.size/2,p.size,p.size);
+    ctx.restore();
+  });
+  ctx.globalAlpha=1;
+  if(bird&&state==='aim'&&drag){
+    var vx=(ANCHOR.x-bird.x)*POWER,vy=(ANCHOR.y-bird.y)*POWER;
+    ctx.fillStyle='rgba(255,255,255,.85)';
+    for(var t=0.12;t<1.6;t+=0.12){
+      var x=bird.x+vx*t,y=bird.y+vy*t+0.5*GRAV*t*t;
+      if(y>GROUND)break;
+      ctx.beginPath();ctx.arc(x,y,6,0,7);ctx.fill();
+    }
+  }
+  if(bird){
+    var rot=state==='fly'?clamp(Math.atan2(bird.vy,Math.max(60,bird.vx)),-0.7,0.9)*0.6:0;
+    drawBird(bird.x,bird.y,bird.r,bird.color,true,rot);
+  }
+  if(bird&&state==='aim'){
+    ctx.strokeStyle='#3b2a1a';ctx.lineWidth=7;
+    ctx.beginPath();ctx.moveTo(ANCHOR.x+24,ANCHOR.y-16);ctx.lineTo(bird.x,bird.y);ctx.stroke();
+  }
+  for(var i=0;i<birdsLeft-(state==='aim'?1:0);i++)
+    drawBird(90+i*58,GROUND-24,22,COLORS[(COLORS.length-birdsLeft+1+i)%COLORS.length],false,0);
+}
+var last=performance.now();
+function loop(now){
+  var dt=Math.min(0.033,(now-last)/1000);last=now;
+  step(dt);draw();
+  requestAnimationFrame(loop);
+}
+loadLevel(0);
+requestAnimationFrame(loop);
+
+// Crochets de test (simulation node) — inactifs dans le navigateur
+if(typeof module!=='undefined'&&module.exports){
+  module.exports={
+    loadLevel:loadLevel,step:step,
+    launch:function(vx,vy){
+      if(!bird)return false;
+      bird.x=ANCHOR.x;bird.y=ANCHOR.y;bird.vx=vx;bird.vy=vy;bird.awake=true;
+      birdsLeft--;state='fly';flightT=0;bird.restT=0;return true;
+    },
+    state:function(){
+      return{level:level,score:score,birdsLeft:birdsLeft,gameState:state,
+        blocks:blocks,pigs:pigs,bird:bird,events:events};
+    }
+  };
+}
+</script></body></html>

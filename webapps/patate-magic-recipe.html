@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Recette Magique</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none;touch-action:none}
+html,body{height:100%}body{margin:0;font-family:"Segoe UI",system-ui,sans-serif;background:linear-gradient(160deg,#fff3d6,#ffe0ec);color:#5b3a1e;height:100%;overflow:hidden}
+#app{display:flex;height:100%;padding:10px;gap:12px}
+#left{flex:1;min-height:0;display:flex;flex-direction:column;gap:8px}
+h1{margin:0;font-size:28px}
+#recipe{background:#fff;border:3px solid #ffb347;border-radius:18px;padding:7px 14px;font-size:22px;font-weight:700;display:flex;align-items:center;gap:10px;white-space:nowrap;overflow:hidden}
+#stars{font-size:34px;letter-spacing:6px;line-height:1.2}
+#grid{flex:1;min-height:0;display:grid;grid-template-columns:repeat(6,1fr);grid-template-rows:repeat(5,minmax(0,1fr));gap:8px}
+.cell{background:rgba(255,255,255,.65);border:3px dashed #e8b07d;border-radius:16px;display:flex;align-items:center;justify-content:center;position:relative}
+.cell.over{border-color:#ff7b54;background:#fff0d9}
+.item{width:92%;height:92%;background:#fff;border-radius:14px;box-shadow:0 3px 8px rgba(0,0,0,.18);display:flex;flex-direction:column;align-items:center;justify-content:center;cursor:grab;position:relative}
+.item .e{font-size:min(52px,7vh);line-height:1.05} .item .e svg{width:min(56px,7.5vh);height:auto} #want svg{width:34px;height:auto}
+.item .n{font-size:15px;font-weight:700}
+.item .lv{position:absolute;top:4px;right:8px;font-size:15px;color:#ff8c00;font-weight:800}
+#right{width:280px;min-height:0;display:flex;flex-direction:column;gap:10px}
+.panel{background:#fff;border-radius:20px;padding:14px;text-align:center;box-shadow:0 4px 14px rgba(0,0,0,.12)}
+#gen{cursor:pointer;border:4px solid #7ec850}
+#gen:active{transform:scale(.97)}
+#gen .e{line-height:0} #gen svg{width:min(190px,24vh);height:auto}
+.big{font-size:22px;font-weight:800}
+.small{font-size:16px;color:#8a6a4a}
+#pot{flex:1;min-height:0;border:4px dashed #b08968;display:flex;flex-direction:column;align-items:center;justify-content:center}
+#pot.over{border-color:#ff7b54;background:#fff0d9}
+#pot .e{font-size:min(110px,15vh)}
+#msg svg{width:28px;height:auto;vertical-align:middle} #msg{min-height:28px;font-size:19px;font-weight:700;text-align:center}
+button{font-size:17px;font-weight:700;border:0;border-radius:14px;padding:10px 12px;background:#ffb347;color:#5b3a1e;cursor:pointer;white-space:normal;line-height:1.25;flex:none}
+#drag{position:fixed;pointer-events:none;z-index:50;width:110px;height:110px;transform:translate(-50%,-50%);display:none}
+#win{position:fixed;inset:0;background:rgba(255,243,214,.94);display:none;flex-direction:column;align-items:center;justify-content:center;gap:18px;z-index:60;text-align:center}
+#win .e{font-size:130px}
+#win h2{font-size:52px;margin:0}
+.pop{animation:pop .35s}
+@keyframes pop{0%{transform:scale(.4)}60%{transform:scale(1.18)}100%{transform:scale(1)}}
+.shake{animation:shake .4s}
+@keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-8px)}75%{transform:translateX(8px)}}
+
+/* thème cuisine féerique épurée, layout inchangé */
+body{background:radial-gradient(ellipse at 85% 0%,#5b3a9e 0%,transparent 45%),linear-gradient(165deg,#2a1458,#4b2a85 55%,#6d3fb8);color:#fff}
+body::before{content:'✦  ·  ✧     ·   ✦        ·  ✧   ·      ✦';position:fixed;top:6px;left:14px;right:14px;color:#ffd76a;font-size:15px;letter-spacing:26px;opacity:.85;pointer-events:none;white-space:nowrap;overflow:hidden}
+h1{color:#ffd76a;text-shadow:0 2px 10px rgba(255,190,60,.55)}
+#recipe{background:linear-gradient(#fff6dc,#ffe9bb);border:3px solid #d9a441;color:#5b3a1e;border-radius:999px;box-shadow:0 4px 14px rgba(0,0,0,.35)}
+.cell{background:rgba(255,255,255,.14);border:3px dashed rgba(255,215,106,.55)}
+.cell.over{border-color:#ffd76a;background:rgba(255,215,106,.25)}
+.item{background:linear-gradient(#ffffff,#f3eaff);box-shadow:0 3px 10px rgba(0,0,0,.4),0 0 14px rgba(190,140,255,.45);color:#5b3a1e}
+.panel{background:rgba(38,18,84,.55);border:3px solid rgba(255,215,106,.5);color:#fff;box-shadow:0 6px 18px rgba(0,0,0,.4)}
+#gen{border-color:#7ec850}
+.small{color:#e6d7ff}
+#pot{border:3px solid rgba(255,215,106,.5)}
+#pot.over{border-color:#ffd76a;background:rgba(255,215,106,.22)}
+#pot .e{line-height:0} #pot svg{width:min(190px,24vh);height:auto}
+#msg{color:#ffe9bb;text-shadow:0 1px 6px rgba(0,0,0,.6)}
+button{background:linear-gradient(#ffd76a,#ffb347);color:#5b3a1e;box-shadow:0 4px 0 #b57e3e}
+#win{background:radial-gradient(ellipse at 50% 30%,#6d3fb8,#2a1458 75%);color:#fff}
+#win h2{color:#ffd76a;text-shadow:0 3px 16px rgba(255,190,60,.7)}
+#win .e{font-size:90px;line-height:1.1}
+.bubble{animation:bub 2.2s ease-in infinite}
+@keyframes bub{0%{transform:translateY(0);opacity:.9}100%{transform:translateY(-26px);opacity:0}}
+.steam{animation:steam 3s ease-in-out infinite}
+@keyframes steam{0%,100%{opacity:.35}50%{opacity:.95}}
+
+.item{background:linear-gradient(#4b2a85,#3b1d6e);color:#fff}
+.item .e{width:100%;height:100%;display:flex;align-items:center;justify-content:center}
+.item .e img{width:96%;height:96%;object-fit:contain;display:block}
+#want img{width:38px;height:38px;object-fit:contain;vertical-align:middle}
+#msg{height:52px;display:flex;align-items:center;justify-content:center;overflow:hidden}
+#msg img{width:34px;height:34px;object-fit:contain;vertical-align:middle}
+#gen img,#pot img{width:auto;height:min(120px,16vh);max-width:100%;object-fit:contain;display:block;margin:0 auto}
+#drag .item .e img{width:88px;height:88px;object-fit:contain}
+</style></head><body>
+<div id="app">
+ <div id="left">
+  <h1>🍳 Recette Magique</h1>
+  <div id="recipe"><span>Recette :</span><span id="want"></span></div>
+  <div id="grid"></div>
+  <div id="msg">Touche le panier pour un ingrédient, glisse deux pareils ensemble pour les fusionner !</div>
+ </div>
+ <div id="right">
+  <div class="panel" id="gen"><div class="e"><img src="sandbox://workspace/your_files/patate-magic-recipe-assets/panier-v3.png" alt="Panier de pique-nique"></div><div class="big">Panier magique</div><div class="small">Touche-moi !<br>Parfois un ingrédient rare ✨</div></div>
+  <div class="panel" id="pot"><div class="e"><img src="sandbox://workspace/your_files/patate-magic-recipe-assets/marmite-v3.png" alt="Marmite magique"></div><div class="big">Marmite de Patate</div><div id="stars"></div><div class="small">Glisse l'ingrédient de la recette ici</div></div>
+  <button id="reset">Recommencer les recettes</button>
+ </div>
+</div>
+<div id="drag"></div>
+<div id="win"><div class="e">✨🏆✨</div><h2>Bravo Mayssam !</h2>
+<div class="big">Tu as fait les 3 recettes, Patate n'a plus faim !</div>
+<button id="again">Encore jouer</button></div>
+<script>
+var COLS=6,ROWS=5,MAXLV=6,KEY='magic-recipe-state-v1';
+var CHAINS={
+ fruit:{name:'Fruit',levels:[
+   {n:'Pomme',e:'<img src="sandbox://workspace/your_files/patate-magic-recipe-assets/pomme-v3.png" alt="Pomme">'},{n:'Poire',e:'<img src="sandbox://workspace/your_files/patate-magic-recipe-assets/poire-v3.png" alt="Poire">'},{n:'Orange',e:'<img src="sandbox://workspace/your_files/patate-magic-recipe-assets/orange-v3.png" alt="Orange">'},
+   {n:'Fraise',e:'<img src="sandbox://workspace/your_files/patate-magic-recipe-assets/fraise-v3.png" alt="Fraise">'},{n:'Raisin',e:'<img src="sandbox://workspace/your_files/patate-magic-recipe-assets/raisin-v3.png" alt="Raisin">'},{n:'Pastèque',e:'<img src="sandbox://workspace/your_files/patate-magic-recipe-assets/pasteque-v3.png" alt="Pastèque">'}]},
+ legume:{name:'Légume',levels:[
+   {n:'Carotte',e:'<img src="sandbox://workspace/your_files/patate-magic-recipe-assets/carotte-v3.png" alt="Carotte">'},{n:'Patate',e:'<img src="sandbox://workspace/your_files/patate-magic-recipe-assets/patate-v3.png" alt="Patate">'},{n:'Oignon',e:'<img src="sandbox://workspace/your_files/patate-magic-recipe-assets/oignon-v3.png" alt="Oignon">'},
+   {n:'Poivron',e:'<img src="sandbox://workspace/your_files/patate-magic-recipe-assets/poivron-v3.png" alt="Poivron">'},{n:'Aubergine',e:'<img src="sandbox://workspace/your_files/patate-magic-recipe-assets/aubergine-v3.png" alt="Aubergine">'},{n:'Citrouille',e:'<img src="sandbox://workspace/your_files/patate-magic-recipe-assets/citrouille-v3.png" alt="Citrouille">'}]}
+};
+var TYPES=Object.keys(CHAINS);
+var state=load()||{grid:new Array(COLS*ROWS).fill(null),done:0,want:null};
+state.grid=state.grid.map(function(it){
+  if(!it)return null;
+  if(it.t==='pomme')return {t:'fruit',lv:Math.min(it.lv,MAXLV)};
+  if(it.t==='carotte')return {t:'legume',lv:Math.min(it.lv,MAXLV)};
+  if(CHAINS[it.t])return it;
+  return null;
+});
+if(state.want&&!Array.isArray(state.want))state.want=CHAINS[state.want.t]?[{t:state.want.t,lv:state.want.lv,done:false}]:null;
+if(state.done>=3){state.done=0;state.want=null;}
+if(!state.wantV3){state.wantV3=true;state.want=newRecipe();}
+if(!state.want||!state.want.length)state.want=newRecipe();
+var gridEl=document.getElementById('grid'),msgEl=document.getElementById('msg');
+function load(){try{var s=JSON.parse(localStorage.getItem(KEY));if(s&&s.grid&&s.grid.length===COLS*ROWS)return s;}catch(e){}return null;}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(state));}catch(e){}}
+function label(it){return CHAINS[it.t].levels[it.lv-1].n;}
+function emoji(it){return CHAINS[it.t].levels[it.lv-1].e;}
+function newRecipe(){
+  // difficulté croissante : recette 1 = 1 ingrédient niv.3,
+  // recette 2 = 2 ingrédients niv.3-4, recette 3 = 3 ingrédients niv.4-5
+  var levels=[[3],[3,4],[4,4,5]][Math.min(state.done,2)];
+  var wants=[],seen={};
+  // anti-embouteillage : s'il y a plusieurs ingrédients de dernier niveau
+  // (niv.6, infusibles), la recette les demande pour libérer la grille
+  var maxCount={};
+  state.grid.forEach(function(it){if(it&&it.lv>=MAXLV)maxCount[it.t]=(maxCount[it.t]||0)+1;});
+  TYPES.forEach(function(t){
+    var n=maxCount[t]||0;
+    if(n>=2){
+      for(var i=0;i<Math.min(n,levels.length-wants.length);i++)
+        wants.push({t:t,lv:MAXLV,done:false});
+    }
+  });
+  levels=levels.slice(wants.length);
+  while(wants.length<levels.length){
+    var t=TYPES[Math.floor(Math.random()*TYPES.length)];
+    var lv=levels[wants.length];
+    var k=t+'-'+lv;
+    if(seen[k])continue;
+    seen[k]=1;wants.push({t:t,lv:lv,done:false});
+  }
+  return wants;
+}
+function say(t){msgEl.innerHTML=t;}
+function render(popIdx){
+  document.getElementById('want').innerHTML=state.want.map(function(w){
+    return (w.done?'✅ ':'')+emoji(w)+' '+label(w);
+  }).join('  +  ');
+  var st='';for(var i=0;i<3;i++)st+=i<state.done?'⭐':'☆';
+  document.getElementById('stars').textContent=st;
+  gridEl.innerHTML='';
+  state.grid.forEach(function(it,i){
+    var c=document.createElement('div');c.className='cell';c.dataset.i=i;
+    if(it){
+      var d=document.createElement('div');d.className='item'+(i===popIdx?' pop':'');d.dataset.i=i;
+      d.innerHTML='<div class="e">'+emoji(it)+'</div>';
+      d.addEventListener('pointerdown',startDrag);
+      c.appendChild(d);
+    }
+    gridEl.appendChild(c);
+  });
+  save();
+}
+document.getElementById('gen').addEventListener('click',function(){
+  var empty=[];state.grid.forEach(function(it,i){if(!it)empty.push(i);});
+  if(!empty.length){say('La grille est pleine ! Fusionne des ingrédients pareils.');return;}
+  var i=empty[Math.floor(Math.random()*empty.length)];
+  var pending=state.want.filter(function(w){return !w.done;});
+  var t=Math.random()<0.45&&pending.length?pending[Math.floor(Math.random()*pending.length)].t:TYPES[Math.floor(Math.random()*TYPES.length)];
+  var r=Math.random()*100,lv=1;
+  if(r<0.2)lv=6;else if(r<1)lv=5;else if(r<3)lv=4;else if(r<10)lv=3;else if(r<30)lv=2;
+  state.grid[i]={t:t,lv:lv};
+  sfx(lv>1?'rare':'pop');
+  say((lv>1?'✨ Ingrédient rare ! ':'Un ingrédient : ')+emoji(state.grid[i])+' '+label(state.grid[i])+' !');
+  render(i);
+});
+var drag=null;
+function startDrag(e){
+  var i=+e.currentTarget.dataset.i,it=state.grid[i];if(!it)return;
+  drag={from:i,it:it};
+  var g=document.getElementById('drag');
+  g.innerHTML='<div class="item"><div class="e">'+emoji(it)+'</div></div>';
+  g.style.display='block';moveDrag(e);
+  e.preventDefault();
+}
+function moveDrag(e){
+  var g=document.getElementById('drag');
+  g.style.left=e.clientX+'px';g.style.top=e.clientY+'px';
+  document.querySelectorAll('.cell.over,#pot.over').forEach(function(el){el.classList.remove('over');});
+  var el=document.elementFromPoint(e.clientX,e.clientY);
+  var cell=el&&el.closest?el.closest('.cell'):null;
+  var pot=el&&el.closest?el.closest('#pot'):null;
+  if(cell)cell.classList.add('over');
+  if(pot)pot.classList.add('over');
+}
+document.addEventListener('pointermove',function(e){if(drag)moveDrag(e);});
+document.addEventListener('pointerup',function(e){
+  if(!drag)return;
+  document.getElementById('drag').style.display='none';
+  document.querySelectorAll('.over').forEach(function(el){el.classList.remove('over');});
+  var el=document.elementFromPoint(e.clientX,e.clientY);
+  var pot=el&&el.closest?el.closest('#pot'):null;
+  var cell=el&&el.closest?el.closest('.cell'):null;
+  var from=drag.from,it=drag.it;drag=null;
+  if(pot){dropPot(from,it);return;}
+  if(!cell){render();return;}
+  var to=+cell.dataset.i;
+  if(to===from){render();return;}
+  var target=state.grid[to];
+  if(!target){state.grid[to]=it;state.grid[from]=null;render(to);return;}
+  if(target.t===it.t&&target.lv===it.lv){
+    if(it.lv>=MAXLV){say('Niveau maximum déjà !');render();return;}
+    state.grid[to]={t:it.t,lv:it.lv+1};state.grid[from]=null;
+    sfx('fusion');say('Fusion ! '+label(state.grid[to])+' '+emoji(state.grid[to]));
+    render(to);return;
+  }
+  state.grid[to]=it;state.grid[from]=target;render(to);
+});
+function dropPot(from,it){
+  var w=null;
+  for(var i=0;i<state.want.length;i++){
+    var c=state.want[i];
+    if(!c.done&&c.t===it.t&&it.lv>=c.lv){w=c;break;}
+  }
+  if(w){
+    w.done=true;state.grid[from]=null;
+    var left=state.want.filter(function(x){return !x.done;}).length;
+    if(left>0){
+      sfx('pot');say('Miam ! Plus que '+left+' ingrédient'+(left>1?'s':'')+' pour cette recette !');
+      render();return;
+    }
+    state.done++;
+    if(state.done>=3){render();win();return;}
+    state.want=newRecipe();
+    sfx('recipe');say('Recette réussie ! Plus que '+(3-state.done)+' recette'+(3-state.done>1?'s':'')+' !');
+    render();
+  }else{
+    sfx('wrong');say('Ce n\'est pas ce que demande la recette !');
+    var p=document.getElementById('pot');p.classList.add('shake');
+    setTimeout(function(){p.classList.remove('shake');},450);
+    render();
+  }
+}
+function win(){
+  document.getElementById('win').style.display='flex';sfx('win');
+  try{if(window.patate&&window.patate.action)window.patate.action('game_won',{game:'feed_patate',won:true});}catch(e){}
+  try{if(window.patate&&window.patate.send)window.patate.send("Merci, je n'ai plus faim!");}catch(e){}
+}
+document.getElementById('again').addEventListener('click',function(){
+  document.getElementById('win').style.display='none';
+  state.done=0;state.want=newRecipe();
+  say('Nouvelle partie ! Tes ingrédients sont toujours là.');
+  render();
+});
+document.getElementById('reset').addEventListener('click',function(){
+  state.done=0;state.want=newRecipe();
+  say('Recettes recommencées, tes ingrédients restent dans la grille.');
+  render();
+});
+
+var AC=null,soundOn=true;
+function ac(){if(!AC){try{AC=new (window.AudioContext||window.webkitAudioContext)();}catch(e){}}if(AC&&AC.state==='suspended')AC.resume();return AC;}
+function tone(f,t0,dur,type,vol){
+  var c=ac();if(!c||!soundOn)return;
+  var o=c.createOscillator(),g=c.createGain();
+  o.type=type||'sine';o.frequency.value=f;
+  g.gain.setValueAtTime(0.0001,c.currentTime+t0);
+  g.gain.exponentialRampToValueAtTime(vol||0.18,c.currentTime+t0+0.02);
+  g.gain.exponentialRampToValueAtTime(0.0001,c.currentTime+t0+dur);
+  o.connect(g);g.connect(c.destination);
+  try{var d=c.createDelay(1);d.delayTime.value=0.16;var fb=c.createGain();fb.gain.value=0.32;
+  var wet=c.createGain();wet.gain.value=0.35;g.connect(d);d.connect(fb);fb.connect(d);d.connect(wet);wet.connect(c.destination);}catch(e){}
+  o.start(c.currentTime+t0);o.stop(c.currentTime+t0+dur+0.05);
+}
+function sfx(name){
+  if(!soundOn)return;
+  if(name==='pop'){tone(520,0,0.12,'sine',0.2);tone(780,0.06,0.14,'sine',0.18);}
+  else if(name==='rare'){[880,1174,1568,2093].forEach(function(f,i){tone(f,i*0.09,0.35,'triangle',0.16);});}
+  else if(name==='fusion'){[784,1046,1318,1568,2093].forEach(function(f,i){tone(f,i*0.06,0.45,'sine',0.16);});tone(3136,0.3,0.5,'sine',0.07);}
+  else if(name==='pot'){[330,440,554,659,880].forEach(function(f,i){tone(f,i*0.09,0.5,'sine',0.17);});[1318,1568,2093].forEach(function(f,i){tone(f,0.35+i*0.08,0.5,'sine',0.1);});}
+  else if(name==='recipe'){[523,659,784,1046].forEach(function(f,i){tone(f,i*0.11,0.4,'triangle',0.18);});}
+  else if(name==='wrong'){tone(220,0,0.25,'sine',0.12);tone(196,0.15,0.3,'sine',0.12);}
+  else if(name==='win'){[784,988,1175,1568,1175,1568,1976,2349,3136].forEach(function(f,i){tone(f,i*0.13,0.7,'sine',0.18);});}
+  else if(name==='click'){tone(700,0,0.08,'sine',0.1);}
+}
+render();
+</script></body></html>
