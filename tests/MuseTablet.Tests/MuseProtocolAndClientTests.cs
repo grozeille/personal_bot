@@ -1356,6 +1356,7 @@ public sealed class MuseProtocolAndClientTests
         Assert.Contains("\"camera.capture\"", regJson);
         Assert.Contains("\"head.gesture\"", regJson);
         Assert.Contains("\"head.move\"", regJson);
+        Assert.Contains("\"head.look_at_face\"", regJson);
         Assert.Contains("camera.capture", MuseCredentialStore.DefaultGuideMarkdown);
         Assert.Contains("head.gesture", MuseCredentialStore.DefaultGuideMarkdown);
         Assert.Contains("uno.new_game", MuseCredentialStore.DefaultGuideMarkdown);
@@ -1459,25 +1460,39 @@ public sealed class MuseProtocolAndClientTests
         // head.move pitch=10 est un décalage depuis le repos actif +20 -> envoyé 30.
         Assert.Contains("\"pitch\":30", sentLines[1]);
 
-        // Gestes : pitch relatif au repos actif (+20°) converti en absolu à l'envoi.
-        // nod_yes (double, vers l'avant d'abord) : [20, 0, 20, 0, 20].
+        // Gestes : pitch et yaw relatifs à la dernière pose (ici yaw=-15, pitch=30 après head.move).
         static double[] SentPitches(string line)
         {
             using JsonDocument sent = JsonDocument.Parse(line);
             return sent.RootElement.GetProperty("moves").EnumerateArray()
                 .Select(k => k.GetProperty("pitch").GetDouble()).ToArray();
         }
+        static double[] SentYaws(string line)
+        {
+            using JsonDocument sent = JsonDocument.Parse(line);
+            return sent.RootElement.GetProperty("moves").EnumerateArray()
+                .Select(k => k.GetProperty("yaw").GetDouble()).ToArray();
+        }
 
         using JsonDocument nParams = JsonDocument.Parse("""{"gesture":"nod_yes"}""");
         var nRes = await tools.TryExecuteAsync("head.gesture", nParams.RootElement, CancellationToken.None);
         Assert.Equal(true, nRes!["ok"]);
-        Assert.Equal(new[] { 20.0, 0.0, 20.0, 0.0, 20.0 }, SentPitches(sentLines[^1]));
+        Assert.Equal(new[] { 30.0, 10.0, 30.0, 10.0, 30.0 }, SentPitches(sentLines[^1]));
+        Assert.Equal(new[] { -15.0, -15.0, -15.0, -15.0, -15.0 }, SentYaws(sentLines[^1]));
 
-        // sleep se termine au repos 0, wake_up au repos actif +20.
+        // head.move avec yaw seul ne doit pas inclure "pitch" (préserve le Tilt courant).
+        using JsonDocument yawOnlyParams = JsonDocument.Parse("""{"yaw":-25}""");
+        var yawOnlyRes = await tools.TryExecuteAsync("head.move", yawOnlyParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, yawOnlyRes!["ok"]);
+        Assert.Contains("\"yaw\":-25", sentLines[^1]);
+        Assert.DoesNotContain("\"pitch\"", sentLines[^1]);
+
+        // sleep réinitialise l'ancre et termine à (yaw 0, pitch 0), wake_up au repos actif +20.
         using JsonDocument sParams = JsonDocument.Parse("""{"gesture":"sleep"}""");
         var sRes = await tools.TryExecuteAsync("head.gesture", sParams.RootElement, CancellationToken.None);
         Assert.Equal(true, sRes!["ok"]);
         Assert.Equal(0.0, SentPitches(sentLines[^1])[^1]);
+        Assert.Equal(0.0, SentYaws(sentLines[^1])[^1]);
 
         using JsonDocument wParams = JsonDocument.Parse("""{"gesture":"wake_up"}""");
         var wRes = await tools.TryExecuteAsync("head.gesture", wParams.RootElement, CancellationToken.None);
@@ -1928,6 +1943,76 @@ public sealed class MuseProtocolAndClientTests
             Assert.False(MuseWakeWordListener.HasLiveAnalogSample(dither1Bit, dither1Bit.Length));
             byte[] quietRoomLive = CreateTonePcm16(1280, amplitude: 15);
             Assert.True(MuseWakeWordListener.HasLiveAnalogSample(quietRoomLive, quietRoomLive.Length));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void MuseWakeWordListener_MissHistoryRing_WrapsAt60s_CoalescesPeaks_AndPrunesMissWavs()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "musetablet-wakemiss-" + Guid.NewGuid().ToString("N"));
+        string stateDir = Path.Combine(dir, "state");
+        string debugDir = Path.Combine(stateDir, "wake-debug");
+        Directory.CreateDirectory(stateDir);
+        try
+        {
+            using var engine = OpenWakeWordEngine.CreateDefault(stateDir, threshold: 0.70f, patience: 2);
+            using var listener = new MuseWakeWordListener(engine, debugDir);
+            byte[] chunk = CreateTonePcm16(OpenWakeWordEngine.ChunkSamples, amplitude: 2200);
+
+            // Crée 1 wake_*.wav pour vérifier que le nettoyage des miss_*.wav ne le supprime jamais
+            listener.AppendDebugRing(chunk);
+            string? wakeWav = listener.TrySaveDebugWakeWav(0.901f);
+            Assert.NotNull(wakeWav);
+
+            long t0 = new DateTime(2026, 12, 22, 9, 0, 0, DateTimeKind.Utc).Ticks;
+            long stepTicks = TimeSpan.FromMilliseconds(80).Ticks;
+            for (int i = 0; i < 800; i++) // 64 s > capacité 60 s
+            {
+                listener.AppendHistoryPcm(chunk);
+                float score = i switch
+                {
+                    550 => 0.31f,
+                    675 => 0.44f,
+                    676 => 0.39f, // même cluster que 675 (+80 ms) -> doit être fusionné
+                    760 => 0.27f,
+                    _ => 0.01f,
+                };
+                listener.RecordHistoryScore(t0 + i * stepTicks, score, maxAbs: 2200, rms: 1550.0);
+            }
+
+            WakeMissDumpResult? miss = listener.TrySaveManualTapMissWav("tap");
+            Assert.NotNull(miss);
+            Assert.NotNull(miss!.WavPath);
+            Assert.True(File.Exists(miss.WavPath));
+            string name = Path.GetFileName(miss.WavPath!);
+            Assert.StartsWith("miss_", name, StringComparison.Ordinal);
+            Assert.EndsWith("_440.wav", name, StringComparison.Ordinal);
+            Assert.Equal(44 + MuseWakeWordListener.HistoryRingBytes, new FileInfo(miss.WavPath!).Length);
+            Assert.InRange(miss.DurationSeconds, 59.9, 60.1);
+            Assert.InRange(miss.MaxScore, 0.439f, 0.441f);
+            Assert.Contains("0.31", miss.TopPeaksSummary, StringComparison.Ordinal);
+            Assert.Contains("0.44", miss.TopPeaksSummary, StringComparison.Ordinal);
+            Assert.Contains("0.27", miss.TopPeaksSummary, StringComparison.Ordinal);
+            Assert.DoesNotContain("0.39", miss.TopPeaksSummary, StringComparison.Ordinal);
+
+            // 6 autres dumps courts (2 s) -> 5 miss_*.wav conservés max, 1 wake_*.wav intact
+            for (int k = 0; k < 6; k++)
+            {
+                Thread.Sleep(20);
+                for (int c = 0; c < 25; c++)
+                {
+                    listener.AppendHistoryPcm(chunk);
+                    listener.RecordHistoryScore(t0 + (1000 + k * 50 + c) * stepTicks, 0.12f, maxAbs: 1000, rms: 700.0);
+                }
+                Assert.NotNull(listener.TrySaveManualTapMissWav("tap"));
+            }
+
+            Assert.Equal(5, Directory.GetFiles(debugDir, "miss_*.wav").Length);
+            Assert.Single(Directory.GetFiles(debugDir, "wake_*.wav"));
         }
         finally
         {

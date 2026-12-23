@@ -17,10 +17,18 @@ internal sealed class MuseCanvasRenderer : IDisposable
     private readonly object _lock = new();
     private SKImage? _cachedAvatarDisc;
     private SKImage? _overlayImage;
+    private SKImage? _overlayScaledCache;
+    private int _overlayScaledW;
+    private int _overlayScaledH;
+    private int _overlayDrawX;
+    private int _overlayDrawY;
     private string? _overlayCaption;
     private TimeSpan _overlayShownAt = TimeSpan.Zero;
     private TimeSpan _overlayUntil = TimeSpan.Zero;
     private bool _overlayPinned;
+    private string _cachedCaptionText = "";
+    private int _cachedCaptionWidth;
+    private List<string>? _cachedCaptionLines;
     private double _smoothRms;
     private double _petPulse;
 
@@ -63,6 +71,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     private readonly SKPaint _chipBgPaint = new() { Color = new SKColor(22, 32, 52, 175), IsAntialias = true };
     private readonly SKPaint _captionBgPaint = new() { Color = new SKColor(10, 14, 24, 205), IsAntialias = true };
     private readonly SKPaint _imgPaint = new() { IsAntialias = true };
+    private readonly SKPaint _glowStrokePaint = new() { Style = SKPaintStyle.Stroke, IsAntialias = true };
     private readonly SKPaint _orangeStatusPaint = new() { Color = new SKColor(255, 176, 82), IsAntialias = true };
     private readonly SKColorFilter _orangeFaceFilter = SKColorFilter.CreateColorMatrix(new float[]
     {
@@ -87,6 +96,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     public string StatusText { get; set; } = "Connexion à Muse…";
     public string StateDirectory { get; set; } = "";
     public MuseCallState CallState { get; set; } = MuseCallState.Idle;
+    public bool IsListeningActive { get; set; }
     public double TargetRms { get; set; }
     public UnoTableState? UnoTable { get; set; }
 
@@ -127,6 +137,10 @@ internal sealed class MuseCanvasRenderer : IDisposable
             {
                 _overlayImage?.Dispose();
                 _overlayImage = snap;
+                _overlayScaledCache?.Dispose();
+                _overlayScaledCache = null;
+                _overlayScaledW = 0;
+                _overlayScaledH = 0;
                 _overlayCaption = string.IsNullOrWhiteSpace(caption) ? null : caption.Trim();
                 _overlayShownAt = now;
                 _overlayPinned = pinned;
@@ -149,6 +163,10 @@ internal sealed class MuseCanvasRenderer : IDisposable
         {
             _overlayImage?.Dispose();
             _overlayImage = null;
+            _overlayScaledCache?.Dispose();
+            _overlayScaledCache = null;
+            _overlayScaledW = 0;
+            _overlayScaledH = 0;
             _overlayCaption = null;
             _overlayPinned = false;
             _overlayShownAt = TimeSpan.Zero;
@@ -320,6 +338,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     public static SKRect PhotoButtonRect(int width) => new(width - 132f, 16f, width - 80f, 68f);
     public static SKRect SettingsButtonRect(int width) => new(width - 68f, 16f, width - 16f, 68f);
     public static SKRect GamesButtonRect(int width) => new(width - 260f, 16f, width - 208f, 68f);
+    public static SKRect SpotifyButtonRect(int width) => new(width - 324f, 16f, width - 272f, 68f);
     public static SKRect HungerNeedRect(int width) => new(width - 68f, 84f, width - 16f, 136f);
     public static SKRect BathroomNeedRect(int width) => new(width - 68f, 148f, width - 16f, 200f);
     public static SKRect CloseOverlayButtonRect(int width) => new(width - 244f, 16f, width - 144f, 68f);
@@ -378,15 +397,9 @@ internal sealed class MuseCanvasRenderer : IDisposable
         if (UnoTable is { } unoTable)
         {
             UnoTablePainter.DrawTable(canvas, width, height, unoTable);
-            VoiceGlow unoGlow = CallState switch
+            if (CallState == MuseCallState.Listening || IsListeningActive)
             {
-                MuseCallState.Listening => VoiceGlow.Listening,
-                MuseCallState.Working or MuseCallState.Connecting => VoiceGlow.Thinking,
-                _ => VoiceGlow.None,
-            };
-            if (unoGlow != VoiceGlow.None)
-            {
-                DrawFastBorderGlow(canvas, width, height, unoGlow, timeSec);
+                DrawFastBorderGlow(canvas, width, height, VoiceGlow.Listening, timeSec);
             }
         }
         else if (UseEveFace)
@@ -524,12 +537,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
             mouthOverride = new MouthOverride(RobotExpression.Laugh, mouthOpen);
         }
 
-        VoiceGlow glow = CallState switch
-        {
-            MuseCallState.Listening => VoiceGlow.Listening,
-            MuseCallState.Working or MuseCallState.Connecting => VoiceGlow.Thinking,
-            _ => VoiceGlow.None,
-        };
+        bool showListeningGlow = CallState == MuseCallState.Listening || IsListeningActive;
 
         // Légère secousse horizontale sur shake
         float shakeX = (float)(Math.Sin(timeSec * 36.0) * _shakePulse * 14.0);
@@ -563,9 +571,9 @@ internal sealed class MuseCanvasRenderer : IDisposable
             canvas.Restore();
         }
 
-        if (glow != VoiceGlow.None)
+        if (showListeningGlow)
         {
-            DrawFastBorderGlow(canvas, width, height, glow, timeSec);
+            DrawFastBorderGlow(canvas, width, height, VoiceGlow.Listening, timeSec);
         }
         else if (pendingOrange)
         {
@@ -578,7 +586,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
         }
     }
 
-    private static void DrawFastBorderGlow(SKCanvas canvas, int width, int height, VoiceGlow glow, double timeSeconds, SKColor? customColor = null)
+    private void DrawFastBorderGlow(SKCanvas canvas, int width, int height, VoiceGlow glow, double timeSeconds, SKColor? customColor = null)
     {
         // Halo néon multi-passes sans flou gaussien plein écran (< 0,5 ms CPU sur Atom Z3745D).
         double breathe = glow == VoiceGlow.Thinking
@@ -602,16 +610,11 @@ internal sealed class MuseCanvasRenderer : IDisposable
 
         float inset = Math.Max(10f, baseStroke * 1.6f);
         var rect = new SKRect(inset, inset, width - inset, height - inset);
-        using var paint = new SKPaint
-        {
-            Style = SKPaintStyle.Stroke,
-            IsAntialias = true,
-        };
         foreach (var (mul, alpha) in passes)
         {
-            paint.StrokeWidth = baseStroke * mul;
-            paint.Color = baseColor.WithAlpha((byte)(alpha * (0.65 + 0.35 * breathe)));
-            canvas.DrawRoundRect(rect, 22f, 22f, paint);
+            _glowStrokePaint.StrokeWidth = baseStroke * mul;
+            _glowStrokePaint.Color = baseColor.WithAlpha((byte)(alpha * (0.65 + 0.35 * breathe)));
+            canvas.DrawRoundRect(rect, 22f, 22f, _glowStrokePaint);
         }
     }
 
@@ -735,10 +738,22 @@ internal sealed class MuseCanvasRenderer : IDisposable
 
     private void DrawCaptions(SKCanvas canvas, int width, int height, string text)
     {
-        string cleaned = StripMarkdownForCaption(text);
-        if (cleaned.Length > 260) cleaned = "…" + cleaned[^259..];
-
-        var lines = WrapText(cleaned, _captionFont, width - 110f, maxLines: 3);
+        List<string> lines;
+        if (_cachedCaptionLines is not null
+            && string.Equals(text, _cachedCaptionText, StringComparison.Ordinal)
+            && width == _cachedCaptionWidth)
+        {
+            lines = _cachedCaptionLines;
+        }
+        else
+        {
+            string cleaned = StripMarkdownForCaption(text);
+            if (cleaned.Length > 260) cleaned = "…" + cleaned[^259..];
+            lines = WrapText(cleaned, _captionFont, width - 110f, maxLines: 3);
+            _cachedCaptionText = text;
+            _cachedCaptionWidth = width;
+            _cachedCaptionLines = lines;
+        }
         if (lines.Count == 0) return;
         float boxH = 22f + lines.Count * 26f;
         var rect = new SKRect(36f, height - boxH - 18f, width - 36f, height - 18f);
@@ -982,6 +997,30 @@ internal sealed class MuseCanvasRenderer : IDisposable
                     canvas.DrawLine(160f, 176f, 160f, 272f, controllerStroke);
                     canvas.DrawLine(208f, 224f, 112f, 224f, controllerStroke);
                 });
+
+                // Bouton Spotify (icône note de musique — ouvre directement le lecteur, ou Réglages > Spotify si non connecté)
+                SKRect spotify = SpotifyButtonRect(width);
+                canvas.DrawRoundRect(spotify, 14f, 14f, _chipBgPaint);
+                using var noteFill = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Fill, IsAntialias = true };
+                using var noteStem = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Stroke, StrokeWidth = 2.8f, StrokeCap = SKStrokeCap.Round, IsAntialias = true };
+                canvas.Save();
+                canvas.Translate(spotify.MidX, spotify.MidY);
+                // Double croche propre et lisible (têtes ovales légèrement inclinées + 2 tiges + barre oblique)
+                canvas.Save();
+                canvas.Translate(-7f, 8.5f);
+                canvas.RotateDegrees(-20f);
+                canvas.DrawOval(new SKRect(-5.2f, -3.7f, 5.2f, 3.7f), noteFill);
+                canvas.Restore();
+                canvas.Save();
+                canvas.Translate(7.5f, 5.5f);
+                canvas.RotateDegrees(-20f);
+                canvas.DrawOval(new SKRect(-5.2f, -3.7f, 5.2f, 3.7f), noteFill);
+                canvas.Restore();
+                using var noteBeam = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Stroke, StrokeWidth = 4.2f, StrokeCap = SKStrokeCap.Round, IsAntialias = true };
+                canvas.DrawLine(-2.6f, 7.2f, -2.6f, -9.2f, noteStem);
+                canvas.DrawLine(11.9f, 4.2f, 11.9f, -12.2f, noteStem);
+                canvas.DrawLine(-2.6f, -9.2f, 11.9f, -12.2f, noteBeam);
+                canvas.Restore();
             }
 
             // Besoins Patate : colonne verticale à droite de l'écran (header déjà chargé, footer = statut/STT).
@@ -1013,15 +1052,19 @@ internal sealed class MuseCanvasRenderer : IDisposable
 
     private bool TryDrawOverlayImage(SKCanvas canvas, int width, int height, TimeSpan now, double timeSec)
     {
-        SKImage? img;
+        SKImage? cached;
+        int drawX;
+        int drawY;
         string? caption;
         TimeSpan shownAt;
         TimeSpan until;
+        bool pinned;
         lock (_lock)
         {
-            img = _overlayImage;
+            SKImage? img = _overlayImage;
             if (img is null) return false;
-            if (!_overlayPinned)
+            pinned = _overlayPinned;
+            if (!pinned)
             {
                 if (CallState == MuseCallState.Speaking && now + TimeSpan.FromSeconds(4.0) > _overlayUntil)
                 {
@@ -1031,26 +1074,55 @@ internal sealed class MuseCanvasRenderer : IDisposable
                 {
                     _overlayImage.Dispose();
                     _overlayImage = null;
+                    _overlayScaledCache?.Dispose();
+                    _overlayScaledCache = null;
+                    _overlayScaledW = 0;
+                    _overlayScaledH = 0;
                     _overlayCaption = null;
                     return false;
                 }
             }
+            if (_overlayScaledCache is null || _overlayScaledW != width || _overlayScaledH != height)
+            {
+                float scale = Math.Min((float)height / img.Height, (float)width / img.Width);
+                int targetW = Math.Max(1, (int)Math.Round(img.Width * scale));
+                int targetH = Math.Max(1, (int)Math.Round(img.Height * scale));
+                int targetX = (width - targetW) / 2;
+                int targetY = (height - targetH) / 2;
+                var info = new SKImageInfo(targetW, targetH, SKColorType.Bgra8888, SKAlphaType.Premul);
+                using SKSurface surface = SKSurface.Create(info);
+                surface.Canvas.Clear(SKColors.Black);
+                surface.Canvas.DrawImage(img, new SKRect(0f, 0f, targetW, targetH), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear), _imgPaint);
+                SKImage snap = surface.Snapshot();
+                if (ReferenceEquals(_overlayImage, img))
+                {
+                    _overlayScaledCache?.Dispose();
+                    _overlayScaledCache = snap;
+                    _overlayScaledW = width;
+                    _overlayScaledH = height;
+                    _overlayDrawX = targetX;
+                    _overlayDrawY = targetY;
+                }
+                else
+                {
+                    snap.Dispose();
+                    return false;
+                }
+            }
+            cached = _overlayScaledCache;
+            drawX = _overlayDrawX;
+            drawY = _overlayDrawY;
             caption = _overlayCaption;
             shownAt = _overlayShownAt;
             until = _overlayUntil;
         }
 
-        // Fond noir pur, image ajustée exactement en hauteur (sans dépasser en largeur)
+        // Fond noir pur + blit 1:1 en pixels entiers (zéro rééchantillonnage CPU par frame)
         canvas.Clear(SKColors.Black);
-        float scale = Math.Min((float)height / img.Height, (float)width / img.Width);
-        float drawW = img.Width * scale;
-        float drawH = img.Height * scale;
-        var dst = new SKRect(
-            (width - drawW) * 0.5f,
-            (height - drawH) * 0.5f,
-            (width + drawW) * 0.5f,
-            (height + drawH) * 0.5f);
-        canvas.DrawImage(img, dst, new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.Linear), _imgPaint);
+        if (cached is not null)
+        {
+            canvas.DrawImage(cached, drawX, drawY);
+        }
 
         // Légende discrète si présente
         if (!string.IsNullOrWhiteSpace(caption))
@@ -1058,21 +1130,18 @@ internal sealed class MuseCanvasRenderer : IDisposable
             DrawCaptions(canvas, width, height, caption);
         }
 
-        // Barre de temps discret (3 px en bas) avant retour automatique au visage EVE
-        double total = Math.Max(0.5, (until - shownAt).TotalSeconds);
-        float remainingFrac = (float)Math.Clamp((until - now).TotalSeconds / total, 0.0, 1.0);
-        using var barPaint = new SKPaint { Color = new SKColor(142, 220, 233, 190), IsAntialias = false };
-        canvas.DrawRect(0f, height - 4f, width * remainingFrac, 4f, barPaint);
+        // Barre de temps discret (4 px en bas) avant retour automatique au visage EVE
+        if (!pinned)
+        {
+            double total = Math.Max(0.5, (until - shownAt).TotalSeconds);
+            float remainingFrac = (float)Math.Clamp((until - now).TotalSeconds / total, 0.0, 1.0);
+            using var barPaint = new SKPaint { Color = new SKColor(142, 220, 233, 190), IsAntialias = false };
+            canvas.DrawRect(0f, height - 4f, width * remainingFrac, 4f, barPaint);
+        }
 
-        VoiceGlow imgGlow = CallState switch
+        if (CallState == MuseCallState.Listening || IsListeningActive)
         {
-            MuseCallState.Listening => VoiceGlow.Listening,
-            MuseCallState.Working or MuseCallState.Connecting => VoiceGlow.Thinking,
-            _ => VoiceGlow.None,
-        };
-        if (imgGlow != VoiceGlow.None)
-        {
-            DrawFastBorderGlow(canvas, width, height, imgGlow, timeSec);
+            DrawFastBorderGlow(canvas, width, height, VoiceGlow.Listening, timeSec);
         }
 
         return true;
@@ -1175,6 +1244,10 @@ internal sealed class MuseCanvasRenderer : IDisposable
             _cachedAvatarDisc = null;
             _overlayImage?.Dispose();
             _overlayImage = null;
+            _overlayScaledCache?.Dispose();
+            _overlayScaledCache = null;
+            _overlayScaledW = 0;
+            _overlayScaledH = 0;
         }
         SettingsPanel.Dispose();
         _nameFont.Dispose();
@@ -1187,6 +1260,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
         _chipBgPaint.Dispose();
         _captionBgPaint.Dispose();
         _imgPaint.Dispose();
+        _glowStrokePaint.Dispose();
         _orangeStatusPaint.Dispose();
         _orangeFacePaint.Dispose();
         _orangeFaceFilter.Dispose();

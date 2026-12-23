@@ -10,6 +10,13 @@ using Windows.Media.MediaProperties;
 
 namespace MuseTablet.Muse;
 
+internal sealed record MuseSpeakerLookResult(
+    bool FoundFace,
+    bool HeadConnected,
+    double Yaw,
+    double Pitch,
+    byte[]? FaceJpegBytes = null);
+
 internal sealed record MuseFaceFramingStep(
     bool ShouldCapture,
     bool FaceFramed,
@@ -54,6 +61,14 @@ internal sealed class MuseFaceFramingController
     private readonly bool _headConnected;
     private readonly double _yawSign;
     private readonly double _pitchSign;
+    private readonly bool _adjustPitch;
+    private readonly double[] _sweepWaypoints;
+    private readonly double _centerToleranceX;
+    private readonly double _centerToleranceY;
+    private readonly int _minCenteredFrames;
+    private readonly double _stableHoldMs;
+    private readonly double _maxFramingMs;
+    private readonly bool _stopAfterSweepExhausted;
     private readonly DateTime _startedUtc;
     private DateTime _lastCmdUtc = DateTime.MinValue;
     private DateTime _nextTrackCmdUtc = DateTime.MinValue;
@@ -74,7 +89,15 @@ internal sealed class MuseFaceFramingController
         double initialPitch,
         DateTime startedUtc,
         double? yawSignOverride = null,
-        double? pitchSignOverride = null)
+        double? pitchSignOverride = null,
+        bool adjustPitch = true,
+        double[]? sweepWaypoints = null,
+        double? centerToleranceX = null,
+        double? centerToleranceY = null,
+        int? minCenteredFrames = null,
+        double? stableHoldMs = null,
+        double? maxFramingMs = null,
+        bool stopAfterSweepExhausted = false)
     {
         _headConnected = headConnected;
         CurrentYaw = Math.Clamp(initialYaw, MinYawDeg, MaxYawDeg);
@@ -82,6 +105,34 @@ internal sealed class MuseFaceFramingController
         _startedUtc = startedUtc;
         _yawSign = yawSignOverride ?? ReadSignEnv("MUSE_FACE_FRAME_YAW_SIGN", -1.0);
         _pitchSign = pitchSignOverride ?? ReadSignEnv("MUSE_FACE_FRAME_PITCH_SIGN", -1.0);
+        _adjustPitch = adjustPitch;
+        _sweepWaypoints = sweepWaypoints is { Length: > 0 } ? sweepWaypoints : SweepWaypoints;
+        _centerToleranceX = centerToleranceX ?? CenterToleranceX;
+        _centerToleranceY = centerToleranceY ?? CenterToleranceY;
+        _minCenteredFrames = minCenteredFrames ?? MinCenteredFrames;
+        _stableHoldMs = stableHoldMs ?? StableHoldMs;
+        _maxFramingMs = maxFramingMs ?? MaxFramingMs;
+        _stopAfterSweepExhausted = stopAfterSweepExhausted;
+    }
+
+    internal static double[] BuildReducedSweepWaypoints(double initialYaw)
+    {
+        double returnYaw = Math.Clamp(initialYaw, MinYawDeg, MaxYawDeg);
+        return initialYaw <= -15.0
+            ? new[] { 0.0, 40.0, returnYaw }
+            : initialYaw >= 15.0
+                ? new[] { 0.0, -40.0, returnYaw }
+                : new[] { -40.0, 40.0, returnYaw };
+    }
+
+    internal static double[] BuildWideSweepWaypoints(double initialYaw)
+    {
+        double returnYaw = Math.Clamp(initialYaw, MinYawDeg, MaxYawDeg);
+        return initialYaw <= -15.0
+            ? new[] { 0.0, 35.0, -65.0, 65.0, returnYaw }
+            : initialYaw >= 15.0
+                ? new[] { 0.0, -35.0, 65.0, -65.0, returnYaw }
+                : new[] { -35.0, 35.0, -65.0, 65.0, returnYaw };
     }
 
     internal static double ComputeTargetYNorm(DetectedFace face, int frameHeight)
@@ -111,7 +162,7 @@ internal sealed class MuseFaceFramingController
         IReadOnlyList<DetectedFace> faces)
     {
         double elapsedMs = (nowUtc - _startedUtc).TotalMilliseconds;
-        double maxMs = _headConnected ? MaxFramingMs : MaxNoHeadWaitMs;
+        double maxMs = _headConnected ? _maxFramingMs : MaxNoHeadWaitMs;
         bool hasFace = faces is { Count: > 0 } && frameWidth > 0 && frameHeight > 0;
         bool isCentered = false;
         double? moveYaw = null;
@@ -124,7 +175,9 @@ internal sealed class MuseFaceFramingController
             double targetYNorm = ComputeTargetYNorm(face, frameHeight);
             double errX = (face.TargetX / frameWidth) - TargetXNorm;
             double errY = (face.TargetY / frameHeight) - targetYNorm;
-            isCentered = Math.Abs(errX) <= CenterToleranceX && Math.Abs(errY) <= CenterToleranceY;
+            isCentered = _adjustPitch
+                ? Math.Abs(errX) <= _centerToleranceX && Math.Abs(errY) <= _centerToleranceY
+                : Math.Abs(errX) <= _centerToleranceX;
 
             if (!_headConnected)
             {
@@ -139,8 +192,8 @@ internal sealed class MuseFaceFramingController
             {
                 _centeredCount++;
                 _centeredSinceUtc ??= nowUtc;
-                if (_centeredCount >= MinCenteredFrames
-                    && (nowUtc - _centeredSinceUtc.Value).TotalMilliseconds >= StableHoldMs)
+                if (_centeredCount >= _minCenteredFrames
+                    && (nowUtc - _centeredSinceUtc.Value).TotalMilliseconds >= _stableHoldMs)
                 {
                     return new MuseFaceFramingStep(true, true, null, null, true);
                 }
@@ -154,18 +207,22 @@ internal sealed class MuseFaceFramingController
                     double prevYaw = CurrentYaw;
                     double prevPitch = CurrentPitch;
                     double dYaw = Math.Clamp(_yawSign * errX * HorizontalFovDeg * Gain, -MaxStepDeg, MaxStepDeg);
-                    double dPitch = Math.Clamp(_pitchSign * errY * VerticalFovDeg * Gain, -MaxStepDeg, MaxStepDeg);
-                    if (Math.Abs(dYaw) >= MoveDeadbandDeg || Math.Abs(dPitch) >= MoveDeadbandDeg)
+                    double dPitch = _adjustPitch
+                        ? Math.Clamp(_pitchSign * errY * VerticalFovDeg * Gain, -MaxStepDeg, MaxStepDeg)
+                        : 0.0;
+                    if (Math.Abs(dYaw) >= MoveDeadbandDeg || (_adjustPitch && Math.Abs(dPitch) >= MoveDeadbandDeg))
                     {
                         double nextYaw = Math.Clamp(CurrentYaw + dYaw, MinYawDeg, MaxYawDeg);
-                        double nextPitch = Math.Clamp(CurrentPitch + dPitch, MinPitchDeg, MaxPitchDeg);
-                        if (Math.Abs(nextYaw - CurrentYaw) >= 0.5 || Math.Abs(nextPitch - CurrentPitch) >= 0.5)
+                        double nextPitch = _adjustPitch
+                            ? Math.Clamp(CurrentPitch + dPitch, MinPitchDeg, MaxPitchDeg)
+                            : CurrentPitch;
+                        if (Math.Abs(nextYaw - CurrentYaw) >= 0.5 || (_adjustPitch && Math.Abs(nextPitch - CurrentPitch) >= 0.5))
                         {
-                            settleDelayMs = EstimateServoSettleMs(nextYaw - prevYaw, nextPitch - prevPitch);
+                            settleDelayMs = EstimateServoSettleMs(nextYaw - prevYaw, _adjustPitch ? nextPitch - prevPitch : 0.0);
                             CurrentYaw = nextYaw;
                             CurrentPitch = nextPitch;
                             moveYaw = nextYaw;
-                            movePitch = nextPitch;
+                            movePitch = _adjustPitch ? nextPitch : null;
                             _lastCmdUtc = nowUtc;
                             _nextTrackCmdUtc = nowUtc.AddMilliseconds(settleDelayMs);
                             _nextSweepCmdUtc = nowUtc.AddMilliseconds(Math.Max(SweepStopHoldMs, settleDelayMs + 250.0));
@@ -180,7 +237,7 @@ internal sealed class MuseFaceFramingController
             _centeredSinceUtc = null;
             if (_headConnected
                 && elapsedMs >= NoFaceSweepDelayMs
-                && _sweepIdx < SweepWaypoints.Length)
+                && _sweepIdx < _sweepWaypoints.Length)
             {
                 bool readyToSweep = _sweepIdx == 0
                     ? (_lastCmdUtc == DateTime.MinValue || nowUtc >= _lastCmdUtc.AddMilliseconds(CommandCooldownMs))
@@ -189,17 +246,23 @@ internal sealed class MuseFaceFramingController
                 {
                     double prevYaw = CurrentYaw;
                     double prevPitch = CurrentPitch;
-                    double nextYaw = Math.Clamp(SweepWaypoints[_sweepIdx++], MinYawDeg, MaxYawDeg);
-                    double nextPitch = Math.Clamp(MuseHeadController.ActiveRestPitchDeg, MinPitchDeg, MaxPitchDeg);
+                    double nextYaw = Math.Clamp(_sweepWaypoints[_sweepIdx++], MinYawDeg, MaxYawDeg);
+                    double nextPitch = _adjustPitch
+                        ? Math.Clamp(MuseHeadController.ActiveRestPitchDeg, MinPitchDeg, MaxPitchDeg)
+                        : CurrentPitch;
                     double deltaYaw = Math.Abs(nextYaw - prevYaw);
-                    settleDelayMs = EstimateServoSettleMs(deltaYaw, nextPitch - prevPitch);
+                    settleDelayMs = EstimateServoSettleMs(deltaYaw, _adjustPitch ? nextPitch - prevPitch : 0.0);
                     CurrentYaw = nextYaw;
                     CurrentPitch = nextPitch;
                     moveYaw = nextYaw;
-                    movePitch = nextPitch;
+                    movePitch = _adjustPitch ? nextPitch : null;
                     _lastCmdUtc = nowUtc;
                     _nextTrackCmdUtc = nowUtc.AddMilliseconds(CommandCooldownMs);
                     _nextSweepCmdUtc = nowUtc.AddMilliseconds(Math.Max(SweepStopHoldMs, settleDelayMs + 350.0));
+                    if (_stopAfterSweepExhausted && _sweepIdx >= _sweepWaypoints.Length)
+                    {
+                        return new MuseFaceFramingStep(true, false, moveYaw, movePitch, false, settleDelayMs);
+                    }
                 }
             }
         }
@@ -231,6 +294,412 @@ internal sealed class MuseFaceFramingController
 internal static class MuseFaceFramer
 {
     private sealed record FramedRaw(byte[] Pixels, int Width, int Height, double Luma, int FacesCount, bool FaceFramed);
+
+    private static readonly object ActiveLookLock = new();
+    private static CancellationTokenSource? _activeLookCts;
+
+    internal static bool IsCameraFramingActive => MuseDeviceTools.HighResCameraGate.CurrentCount == 0;
+
+    internal static byte[]? EncodeSpeakerFaceCropJpeg(
+        byte[] bgraPixels,
+        int width,
+        int height,
+        double avgLuma,
+        DetectedFace face,
+        int maxDim = 384,
+        int jpegQuality = 82)
+    {
+        if (bgraPixels is null || width <= 0 || height <= 0 || bgraPixels.Length < width * height * 4)
+        {
+            return null;
+        }
+        if (face.Width <= 0f || face.Height <= 0f || maxDim <= 0)
+        {
+            return null;
+        }
+
+        byte[] work = new byte[width * height * 4];
+        Buffer.BlockCopy(bgraPixels, 0, work, 0, work.Length);
+        CameraCapture.ApplyAutoGammaIfDark(work, avgLuma);
+
+        var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul);
+        using var src = new SKBitmap(info);
+        Marshal.Copy(work, 0, src.GetPixels(), work.Length);
+
+        double cx = face.X + face.Width * 0.5;
+        double halfW = Math.Max(face.Width * 1.4, 110.0);
+        int x0 = Math.Clamp((int)Math.Floor(cx - halfW), 0, width - 1);
+        int x1 = Math.Clamp((int)Math.Ceiling(cx + halfW), x0 + 1, width);
+        int y0 = Math.Clamp((int)Math.Floor(face.Y - face.Height * 0.75), 0, height - 1);
+        int y1 = Math.Clamp((int)Math.Ceiling(face.Y + face.Height * 1.85), y0 + 1, height);
+
+        int cropW = Math.Max(1, x1 - x0);
+        int cropH = Math.Max(1, y1 - y0);
+        double scale = Math.Min(1.0, (double)maxDim / Math.Max(cropW, cropH));
+        int outW = Math.Max(1, (int)Math.Round(cropW * scale));
+        int outH = Math.Max(1, (int)Math.Round(cropH * scale));
+
+        using var dst = new SKBitmap(new SKImageInfo(outW, outH, SKColorType.Bgra8888, SKAlphaType.Premul));
+        using (var canvas = new SKCanvas(dst))
+        {
+            var srcRect = new SKRect(x0, y0, x1, y1);
+            var dstRect = new SKRect(0, 0, outW, outH);
+            using var paint = new SKPaint { IsAntialias = true };
+            canvas.DrawBitmap(src, srcRect, dstRect, paint);
+        }
+        using SKData? data = dst.Encode(SKEncodedImageFormat.Jpeg, Math.Clamp(jpegQuality, 40, 95));
+        return data?.ToArray();
+    }
+
+    public static void CancelActiveSpeakerLook()
+    {
+        CancellationTokenSource? toCancel;
+        lock (ActiveLookLock)
+        {
+            toCancel = _activeLookCts;
+            _activeLookCts = null;
+        }
+        if (toCancel is not null)
+        {
+            try { toCancel.Cancel(); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Recherche rapide (1 fois en début de conversation, pendant que Muse réfléchit) :
+    /// utilise 640×480 Realtime, ajuste uniquement le pan (yaw) sur un balayage réduit ±40°,
+    /// verrouille l'ancre de gestes puis referme caméra et ONNX aussitôt (zéro JPEG encodé).
+    /// </summary>
+    public static async Task<MuseSpeakerLookResult?> LookAtSpeakerAsync(
+        MuseHeadController head,
+        CancellationToken ct = default,
+        Action<string>? log = null,
+        bool adjustPitch = false,
+        bool wideSweep = false)
+    {
+        CancellationTokenSource? prev;
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        lock (ActiveLookLock)
+        {
+            prev = _activeLookCts;
+            _activeLookCts = linkedCts;
+        }
+        if (prev is not null)
+        {
+            try { prev.Cancel(); } catch { }
+        }
+
+        CancellationToken linkedCt = linkedCts.Token;
+        bool gateAcquired = false;
+        DateTime callStartedUtc = DateTime.UtcNow;
+        try
+        {
+            await MuseDeviceTools.HighResCameraGate.WaitAsync(linkedCt).ConfigureAwait(false);
+            gateAcquired = true;
+
+            MuseHeadPoseState initialPose = await head.TryPingPoseAsync(linkedCt).ConfigureAwait(false);
+            if (!initialPose.Connected)
+            {
+                log?.Invoke("SpeakerLook skipped: tête non connectée");
+                return new MuseSpeakerLookResult(false, false, initialPose.Yaw, initialPose.Pitch);
+            }
+
+            IReadOnlyList<CameraDeviceInfo> devices = await CameraCapture.ListCamerasAsync(linkedCt).ConfigureAwait(false);
+            string? preferred = CameraCapture.ResolvePreferredName(CameraFacing.Front);
+            CameraDeviceInfo? selected = CameraCapture.SelectDevice(devices, CameraFacing.Front, preferred);
+            if (selected is null)
+            {
+                log?.Invoke("SpeakerLook: aucune caméra frontale trouvée");
+                return new MuseSpeakerLookResult(false, true, initialPose.Yaw, initialPose.Pitch);
+            }
+
+            using MuseYuNetFaceDetector detector = MuseYuNetFaceDetector.CreateDefault();
+            using var capture = new MediaCapture();
+            var settings = new MediaCaptureInitializationSettings
+            {
+                VideoDeviceId = selected.Id,
+                StreamingCaptureMode = StreamingCaptureMode.Video,
+                MemoryPreference = MediaCaptureMemoryPreference.Cpu,
+            };
+            await capture.InitializeAsync(settings).AsTask(linkedCt).ConfigureAwait(false);
+            try { capture.VideoDeviceController?.Exposure?.TrySetAuto(true); } catch { }
+            try { capture.VideoDeviceController?.WhiteBalance?.TrySetAuto(true); } catch { }
+
+            MediaFrameSource? source = capture.FrameSources.Values
+                .FirstOrDefault(s => s.Info.SourceKind == MediaFrameSourceKind.Color);
+            if (source is null)
+            {
+                log?.Invoke("SpeakerLook: aucune source couleur trouvée");
+                return new MuseSpeakerLookResult(false, true, initialPose.Yaw, initialPose.Pitch);
+            }
+
+            // Préfère <= 640×480 >= 10 fps (ultra-léger sur Atom Z3740D), sinon <= 1280×960 >= 10 fps / >= 5 fps
+            MediaFrameFormat? bestFormat = source.SupportedFormats
+                .Where(f => f.VideoFormat is not null && f.VideoFormat.Width > 0 && f.VideoFormat.Height > 0
+                    && f.VideoFormat.Width <= 1280 && f.VideoFormat.Height <= 960)
+                .OrderByDescending(f =>
+                {
+                    double fps = f.FrameRate is { Denominator: > 0 } ? (double)f.FrameRate.Numerator / f.FrameRate.Denominator : 0.0;
+                    if (fps >= 10.0 && f.VideoFormat.Width <= 640 && f.VideoFormat.Height <= 480) return 3;
+                    if (fps >= 10.0) return 2;
+                    return fps >= 5.0 ? 1 : 0;
+                })
+                .ThenByDescending(f => (long)f.VideoFormat.Width * f.VideoFormat.Height)
+                .ThenByDescending(f => f.FrameRate is { Denominator: > 0 } ? (double)f.FrameRate.Numerator / f.FrameRate.Denominator : 0.0)
+                .FirstOrDefault();
+
+            if (bestFormat is not null)
+            {
+                try { await source.SetFormatAsync(bestFormat).AsTask(linkedCt).ConfigureAwait(false); } catch { }
+            }
+
+            double[] sweep = wideSweep
+                ? MuseFaceFramingController.BuildWideSweepWaypoints(initialPose.Yaw)
+                : MuseFaceFramingController.BuildReducedSweepWaypoints(initialPose.Yaw);
+            MediaFrameFormat? activeFmt = source.CurrentFormat ?? bestFormat;
+            double activeFps = activeFmt?.FrameRate is { Denominator: > 0 }
+                ? (double)activeFmt.FrameRate.Numerator / activeFmt.FrameRate.Denominator
+                : 0.0;
+            log?.Invoke(string.Format(
+                CultureInfo.InvariantCulture,
+                "SpeakerLook start: cam='{0}' fmt={1}x{2}@{3:F1}fps initPose=(yaw={4:F1}, pitch={5:F1}) sweep=[{6}]",
+                selected.Name,
+                activeFmt?.VideoFormat?.Width ?? 0,
+                activeFmt?.VideoFormat?.Height ?? 0,
+                activeFps,
+                initialPose.Yaw,
+                initialPose.Pitch,
+                string.Join(",", sweep.Select(v => v.ToString("F0", CultureInfo.InvariantCulture)))));
+
+            using MediaFrameReader reader = await capture.CreateFrameReaderAsync(source, MediaEncodingSubtypes.Bgra8)
+                .AsTask(linkedCt).ConfigureAwait(false);
+            reader.AcquisitionMode = MediaFrameReaderAcquisitionMode.Realtime;
+
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            DateTime startedUtc = DateTime.UtcNow;
+            MuseFaceFramingController? controller = null;
+            int framesSeen = 0;
+            int processing = 0;
+            long ignoreFramesUntilTicks = 0;
+            bool sawAnyFace = false;
+            byte[]? bestFacePixels = null;
+            int bestFaceW = 0;
+            int bestFaceH = 0;
+            double bestFaceLuma = 0.0;
+            DetectedFace? bestFace = null;
+            bool bestFaceCentered = false;
+            float bestFaceScore = -1f;
+            Task lastMoveTask = Task.CompletedTask;
+
+            reader.FrameArrived += (sender, _) =>
+            {
+                if (tcs.Task.IsCompleted || linkedCt.IsCancellationRequested) return;
+                if (controller is not null && DateTime.UtcNow.Ticks < Volatile.Read(ref ignoreFramesUntilTicks)) return;
+                if (Interlocked.CompareExchange(ref processing, 1, 0) != 0) return;
+
+                try
+                {
+                    byte[] pixels;
+                    int w;
+                    int h;
+                    using (MediaFrameReference? frame = sender.TryAcquireLatestFrame())
+                    {
+                        using SoftwareBitmap? sb = frame?.VideoMediaFrame?.SoftwareBitmap;
+                        if (sb is null) return;
+
+                        bool needsConvert = sb.BitmapPixelFormat != BitmapPixelFormat.Bgra8;
+                        SoftwareBitmap? converted = needsConvert
+                            ? SoftwareBitmap.Convert(sb, BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied)
+                            : null;
+                        try
+                        {
+                            SoftwareBitmap bgra = converted ?? sb;
+                            w = bgra.PixelWidth;
+                            h = bgra.PixelHeight;
+                            pixels = new byte[w * h * 4];
+                            bgra.CopyToBuffer(System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.AsBuffer(pixels));
+                        }
+                        finally
+                        {
+                            converted?.Dispose();
+                        }
+                    }
+
+                    framesSeen++;
+                    DateTime nowUtc = DateTime.UtcNow;
+                    double elapsedMs = (nowUtc - startedUtc).TotalMilliseconds;
+                    double avgLuma = CameraCapture.MeasureAverageLuma(pixels);
+
+                    bool warmedUp = (framesSeen >= 4 && elapsedMs >= 350.0 && avgLuma >= 12.0) || elapsedMs >= 1100.0;
+                    if (!warmedUp) return;
+
+                    controller ??= new MuseFaceFramingController(
+                        headConnected: true,
+                        initialYaw: initialPose.Yaw,
+                        initialPitch: initialPose.Pitch,
+                        startedUtc: nowUtc,
+                        adjustPitch: adjustPitch,
+                        sweepWaypoints: sweep,
+                        centerToleranceX: adjustPitch ? 0.09 : 0.10,
+                        centerToleranceY: adjustPitch ? 0.10 : null,
+                        minCenteredFrames: 1,
+                        stableHoldMs: 0.0,
+                        maxFramingMs: wideSweep ? 9500.0 : 6500.0,
+                        stopAfterSweepExhausted: true);
+
+                    var sw = Stopwatch.StartNew();
+                    IReadOnlyList<DetectedFace> faces = detector.DetectFromBgra(pixels, w, h);
+                    sw.Stop();
+                    DateTime postInferUtc = DateTime.UtcNow;
+                    MuseFaceFramingStep step = controller.Update(postInferUtc, w, h, faces);
+                    if (faces.Count > 0)
+                    {
+                        sawAnyFace = true;
+                        DetectedFace f0 = faces[0];
+                        if (bestFace is null || step.FaceFramed || (!bestFaceCentered && f0.Score > bestFaceScore))
+                        {
+                            bestFacePixels = pixels;
+                            bestFaceW = w;
+                            bestFaceH = h;
+                            bestFaceLuma = avgLuma;
+                            bestFace = f0;
+                            bestFaceCentered = step.FaceFramed;
+                            bestFaceScore = f0.Score;
+                        }
+                    }
+
+                    bool hasMove = step.MoveYaw.HasValue || step.MovePitch.HasValue;
+                    string faceInfo = faces.Count > 0
+                        ? string.Format(
+                            CultureInfo.InvariantCulture,
+                            " x={0:F2} score={1:F2} errX={2:+0.00;-0.00;0.00}",
+                            faces[0].TargetX / w,
+                            faces[0].Score,
+                            faces[0].TargetX / w - MuseFaceFramingController.TargetXNorm)
+                        : "";
+                    string moveInfo = hasMove
+                        ? string.Format(
+                            CultureInfo.InvariantCulture,
+                            " -> move yaw={0:F1} settle={1:F0}ms",
+                            step.MoveYaw ?? controller.CurrentYaw,
+                            step.SettleDelayMs)
+                        : "";
+                    log?.Invoke(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "SpeakerLook t={0:F0}ms infer={1}ms faces={2}{3}{4} centered={5} done={6}",
+                        (postInferUtc - startedUtc).TotalMilliseconds, sw.ElapsedMilliseconds, faces.Count, faceInfo, moveInfo, step.FaceFramed, step.ShouldCapture));
+
+                    if (hasMove && !linkedCt.IsCancellationRequested)
+                    {
+                        double? my = step.MoveYaw;
+                        double? mp = step.MovePitch;
+                        double settleMs = step.SettleDelayMs > 0.0 ? step.SettleDelayMs : 350.0;
+                        Volatile.Write(ref ignoreFramesUntilTicks, DateTime.UtcNow.AddMilliseconds(settleMs).Ticks);
+                        lastMoveTask = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                await head.SendPoseAsync(my, mp, null, CancellationToken.None).ConfigureAwait(false);
+                                long newUntil = DateTime.UtcNow.AddMilliseconds(settleMs).Ticks;
+                                if (newUntil > Volatile.Read(ref ignoreFramesUntilTicks))
+                                {
+                                    Volatile.Write(ref ignoreFramesUntilTicks, newUntil);
+                                }
+                            }
+                            catch (Exception ex) { log?.Invoke($"SpeakerLook move error: {ex.GetType().Name}: {ex.Message}"); }
+                        }, CancellationToken.None);
+                    }
+
+                    if (step.ShouldCapture)
+                    {
+                        tcs.TrySetResult(step.HasFace || sawAnyFace);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    log?.Invoke($"SpeakerLook error: {ex.GetType().Name}: {ex.Message}");
+                }
+                finally
+                {
+                    Volatile.Write(ref processing, 0);
+                }
+            };
+
+            MediaFrameReaderStartStatus status = await reader.StartAsync().AsTask(linkedCt).ConfigureAwait(false);
+            if (status != MediaFrameReaderStartStatus.Success)
+            {
+                log?.Invoke($"SpeakerLook: reader.StartAsync status={status}");
+                return new MuseSpeakerLookResult(false, true, initialPose.Yaw, initialPose.Pitch);
+            }
+
+            bool foundFace;
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(linkedCt);
+                timeout.CancelAfter(TimeSpan.FromMilliseconds(wideSweep ? 12500.0 : 9500.0));
+                using var reg = timeout.Token.Register(() => tcs.TrySetCanceled(timeout.Token));
+                foundFace = await tcs.Task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!linkedCt.IsCancellationRequested)
+            {
+                foundFace = sawAnyFace;
+            }
+            finally
+            {
+                try { await reader.StopAsync().AsTask(CancellationToken.None).ConfigureAwait(false); } catch { }
+            }
+
+            try { await lastMoveTask.ConfigureAwait(false); } catch { }
+
+            double finalYaw = controller?.CurrentYaw ?? initialPose.Yaw;
+            double finalPitch = controller?.CurrentPitch ?? initialPose.Pitch;
+            head.GestureAnchorYawDeg = finalYaw;
+            head.GestureAnchorPitchDeg = finalPitch;
+
+            byte[]? faceJpeg = null;
+            if (bestFacePixels is not null && bestFace is not null)
+            {
+                try
+                {
+                    faceJpeg = EncodeSpeakerFaceCropJpeg(bestFacePixels, bestFaceW, bestFaceH, bestFaceLuma, bestFace);
+                }
+                catch (Exception ex)
+                {
+                    log?.Invoke($"SpeakerLook face crop error: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+
+            log?.Invoke(string.Format(
+                CultureInfo.InvariantCulture,
+                "SpeakerLook done: found={0} yaw={1:F1} pitch={2:F1} anchor=(yaw={3:F1}, pitch={4:F1}) faceJpegBytes={5} elapsedMs={6:F0}",
+                foundFace, finalYaw, finalPitch, head.GestureAnchorYawDeg, head.GestureAnchorPitchDeg, faceJpeg?.Length ?? 0, (DateTime.UtcNow - callStartedUtc).TotalMilliseconds));
+            return new MuseSpeakerLookResult(foundFace, true, finalYaw, finalPitch, faceJpeg);
+        }
+        catch (OperationCanceledException)
+        {
+            log?.Invoke("SpeakerLook cancelled");
+            return null;
+        }
+        catch (Exception ex)
+        {
+            log?.Invoke($"SpeakerLook error: {ex.GetType().Name}: {ex.Message}");
+            return null;
+        }
+        finally
+        {
+            lock (ActiveLookLock)
+            {
+                if (ReferenceEquals(_activeLookCts, linkedCts))
+                {
+                    _activeLookCts = null;
+                }
+            }
+            if (gateAcquired)
+            {
+                MuseDeviceTools.HighResCameraGate.Release();
+            }
+        }
+    }
 
     public static async Task<MuseCameraCaptureResult?> CaptureWithFaceFramingAsync(
         CameraFacing facing,

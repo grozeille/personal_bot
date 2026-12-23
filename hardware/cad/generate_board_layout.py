@@ -48,8 +48,8 @@ TROND_OUTLET_SPAN = 41.1
 #     - Droite  : TROND tournée 90° (48 × 100 mm), gros bloc noir sur la prise ARRIÈRE (-Y)
 #                 pour rester 100 % hors du débattement Yaw ±90° / Pitch ±45° de la tablette !
 
-BOARD_W = 460.0   # 18,1 po (46,0 cm)
-BOARD_D = 260.0   # 10,2 po (26,0 cm)
+BOARD_W = 380.0   # 15,0 po (38,0 cm) — Jeecoo 350 mm + 15 mm marge de chaque côté
+BOARD_D = 260.0   # 10,2 po (26,0 cm) — Option A : écran à 87 mm / 3,4 po, axe Pan à 140 mm / 5,5 po
 
 # Blocs secteur réels mesurés par l'utilisateur (mm)
 # Gros bloc d'alim 5 V / 4 A (33,3 × 48,6 × 80,3 mm)
@@ -62,11 +62,13 @@ USB_CHG_H = 54.7   # hauteur (dépasse vers le haut)
 USB_CHG_W = 26.7   # épaisseur le long de Y
 USB_CHG_L = 46.7   # largeur le long de X (aligné sur les 48 mm de la TROND !)
 
+BOX_ROT_Z_DEG = -90.0  # -90° horaire : USB + dongle/antenne Wi-Fi à gauche (-X, hors tablette), micro-USB/SD + tous câbles PCA vers +X (robot/TROND)
+
 # Coordonnées des centres sur la planche (Z=0 = dessus de la planche en bois)
-JEECOO_CX, JEECOO_CY = 0.0, 82.5          # Y ∈ [+50.0, +115.0]  (marge avant = 15 mm, centrée)
-ROBOT_CX, ROBOT_CY = 22.0, -34.0          # Base X ∈ [-44, +88], Y ∈ [-100, +32] (presque centré !)
-BOX_CX, BOX_CY = -134.0, -40.0            # Boîte X ∈ [-218, -50], Y ∈ [-93, +13] (6 mm du socle, 37 mm derrière Jeecoo)
-TROND_CX, TROND_CY = 186.0, -36.0         # TROND X ∈ [+162, +210], Y ∈ [-86, +14] (USB vers -X, décalée +20 mm vers l'avant pour loger le bloc 80,3 mm !)
+JEECOO_CX, JEECOO_CY = 0.0, 92.5          # X ∈ [-175, +175], Y ∈ [+60.0, +125.0] (marges G/D=15 mm, avant=5 mm)
+BOX_CX, BOX_CY = -120.0, -36.0            # Boîtier X ∈ [-173, -67], Y ∈ [-120, +48] (marge G=17, arrière=10, jeu 12 mm Jeecoo)
+ROBOT_CX, ROBOT_CY = 24.0, -10.0          # Base X ∈ [-42, +90], Y ∈ [-76, +56] (jeu 4 mm semelle↔Jeecoo, +3,6 mm piece2 à Yaw ±45°)
+TROND_CX, TROND_CY = 144.3, -14.0         # TROND X ∈ [+120.3, +168.3], Y ∈ [-64.1, +36.1] (jeu 24 mm Jeecoo, Bloc 5V Ar=33,2 mm)
 
 
 def build_wood_board() -> bd.Part:
@@ -74,7 +76,7 @@ def build_wood_board() -> bd.Part:
         with bd.BuildSketch(bd.Plane.XY.offset(-BOARD_T)):
             bd.RectangleRounded(BOARD_W, BOARD_D, radius=10.0)
         bd.extrude(amount=BOARD_T)
-    p.part.label = "ref_planche_bois_460x260x18"
+    p.part.label = f"ref_planche_bois_{int(BOARD_W)}x{int(BOARD_D)}x{int(BOARD_T)}"
     return p.part
 
 
@@ -128,7 +130,7 @@ def build_trond_with_plugs() -> tuple[bd.Part, bd.Part, bd.Part]:
     return trond, big_brick, usb_charger
 
 
-def check_tablet_sweep_clearance(big_brick: bd.Part, white_cube: bd.Part, trond: bd.Part, jeecoo: bd.Part) -> None:
+def check_tablet_sweep_clearance(big_brick: bd.Part, white_cube: bd.Part, trond: bd.Part, jeecoo: bd.Part, wifi_dongle: bd.Part | None = None) -> None:
     """Vérifie le débattement complet de la Dell Venue 8 Pro (Yaw ±90°, Pitch ±45°)."""
     # Pivot Tilt dans le repère de assemblage_complet.step : (0, 0, 183 mm)
     # Face avant de la tablette : y_local ∈ [44, 53], z_local ∈ [-65, +65] autour de z=183, x_local ∈ [-108, +108]
@@ -142,9 +144,11 @@ def check_tablet_sweep_clearance(big_brick: bd.Part, white_cube: bd.Part, trond:
 
     min_z_over_jeecoo = 9999.0
     min_xy_to_brick = 9999.0
+    min_xy_to_wifi = 9999.0
     brick_bb = big_brick.bounding_box()
     trond_bb = trond.bounding_box()
     jeecoo_bb = jeecoo.bounding_box()
+    wifi_bb = wifi_dongle.bounding_box() if wifi_dongle is not None else None
 
     # Aussi calcul exact de la boîte englobante en Z de la tablette en rotation
     min_tablet_z = 9999.0
@@ -172,6 +176,10 @@ def check_tablet_sweep_clearance(big_brick: bd.Part, white_cube: bd.Part, trond:
                 min_xy_to_brick = min(min_xy_to_brick, dist_xy)
                 if dist_xy <= 0.1:
                     min_tablet_z_over_brick_xy = min(min_tablet_z_over_brick_xy, wz - brick_bb.max.Z)
+                if wifi_bb is not None:
+                    wdx = max(wifi_bb.min.X - wx, 0.0, wx - wifi_bb.max.X)
+                    wdy = max(wifi_bb.min.Y - wy, 0.0, wy - wifi_bb.max.Y)
+                    min_xy_to_wifi = min(min_xy_to_wifi, math.hypot(wdx, wdy))
 
     print(f"Planche en bois : {BOARD_W:.0f} × {BOARD_D:.0f} × {BOARD_T:.0f} mm  ({BOARD_W/25.4:.1f} × {BOARD_D/25.4:.1f} po)")
     print(f"Tablet min Z (pire cas Pitch ±45°) : {min_tablet_z:.1f} mm")
@@ -182,6 +190,8 @@ def check_tablet_sweep_clearance(big_brick: bd.Part, white_cube: bd.Part, trond:
     uc_bb = white_cube.bounding_box()
     print(f"Chargeur USB Z_max={uc_bb.max.Z:.1f} mm | Marge verticale tablette<->chargeur : {min_tablet_z - uc_bb.max.Z:+.1f} mm")
     print(f"Écart entre les 2 blocs sur la TROND (Y) : {uc_bb.min.Y - brick_bb.max.Y:.1f} mm")
+    if wifi_bb is not None:
+        print(f"Dongle/antenne Wi-Fi Z_max={wifi_bb.max.Z:.1f} mm | Marge XY tablette<->antenne (hors balayage) : {min_xy_to_wifi:+.1f} mm")
 
 
 def main() -> None:
@@ -189,13 +199,38 @@ def main() -> None:
     jeecoo = build_jeecoo_a30()
     trond, big_brick, white_cube = build_trond_with_plugs()
 
-    robot = bd.import_step(str(OUT_DIR / "assemblage_complet.step")).translate((ROBOT_CX, ROBOT_CY, 0.0))
+    robot_raw = bd.import_step(str(OUT_DIR / "assemblage_complet.step"))
+    raw_p2 = next((ch for ch in robot_raw.children if getattr(ch, "label", "") == "piece2_plateau_bras"), None)
+    robot = robot_raw.translate((ROBOT_CX, ROBOT_CY, 0.0))
     robot.label = "robot_pan_tilt_assemblage"
 
-    elec_box = bd.import_step(str(OUT_DIR / "boite_elec_assemblage.step")).translate((BOX_CX, BOX_CY, 0.0))
+    elec_raw = bd.import_step(str(OUT_DIR / "boite_elec_assemblage.step"))
+    elec_box = elec_raw.rotate(bd.Axis.Z, BOX_ROT_Z_DEG).translate((BOX_CX, BOX_CY, 0.0))
     elec_box.label = "boitier_electronique_assemblage"
 
-    check_tablet_sweep_clearance(big_brick, white_cube, trond, jeecoo)
+    raw_base = next((ch for ch in elec_raw.children if getattr(ch, "label", "") == "boite_elec_base"), elec_raw)
+    elec_base_only = raw_base.rotate(bd.Axis.Z, BOX_ROT_Z_DEG).translate((BOX_CX, BOX_CY, 0.0))
+    raw_wifi = next((ch for ch in elec_raw.children if getattr(ch, "label", "") == "ref_dongle_wifi"), None)
+    wifi_dongle = raw_wifi.rotate(bd.Axis.Z, BOX_ROT_Z_DEG).translate((BOX_CX, BOX_CY, 0.0)) if raw_wifi is not None else None
+
+    check_tablet_sweep_clearance(big_brick, white_cube, trond, jeecoo, wifi_dongle)
+    y_front = BOARD_D / 2.0
+    pan_dist = y_front - ROBOT_CY
+    screen_dist = y_front - (ROBOT_CY + 53.0)
+    print(f"Bord avant (Y={y_front:.1f}) -> Axe Pan : {pan_dist:.1f} mm ({pan_dist/25.4:.1f} po) | Écran : {screen_dist:.1f} mm ({screen_dist/25.4:.1f} po)")
+    if raw_p2 is not None:
+        p2_world = raw_p2.translate((ROBOT_CX, ROBOT_CY, 0.0))
+        pivot = bd.Axis((ROBOT_CX, ROBOT_CY, 0.0), (0.0, 0.0, 1.0))
+        j_bb = jeecoo.bounding_box()
+        min_gap_y = 9999.0
+        max_ov_45 = 0.0
+        for yaw in (-45.0, 45.0):
+            p2_rot = p2_world.rotate(pivot, yaw)
+            min_gap_y = min(min_gap_y, j_bb.min.Y - p2_rot.bounding_box().max.Y)
+            inter45 = p2_rot & jeecoo
+            vol45 = sum(s.volume for s in inter45.solids()) if inter45 else 0.0
+            max_ov_45 = max(max_ov_45, vol45)
+        print(f"YAW ±45° piece2 vs Jeecoo : gap Y={min_gap_y:+.1f} mm | overlap={max_ov_45:.2f} mm^3")
 
     # Contrôle booléen des empreintes posées sur la planche
     items = [
@@ -215,15 +250,30 @@ def main() -> None:
             if vol > 0.01 or (n1, n2) in {("Jeecoo", "Robot"), ("Robot", "BoiteElec"), ("Robot", "TROND"), ("TROND", "Bloc5V")}:
                 print(f"OVERLAP {n1} vs {n2}: {vol:.2f} mm^3")
 
-    # Vérifier que tout tient sur la planche avec marge >= 0
+    # Vérifier que tout tient sur la planche (corps BoiteElec séparé du débordement antenne Wi-Fi)
     bbb = board.bounding_box()
-    for name, part in items:
+    margin_items = [
+        ("Jeecoo", jeecoo),
+        ("Robot", robot),
+        ("BoiteElec", elec_base_only),
+        ("TROND", trond),
+        ("Bloc5V", big_brick),
+        ("ChargeurUSB", white_cube),
+    ]
+    for name, part in margin_items:
         pb = part.bounding_box()
         ml = pb.min.X - bbb.min.X
         mr = bbb.max.X - pb.max.X
         mb = pb.min.Y - bbb.min.Y
         mf = bbb.max.Y - pb.max.Y
-        print(f"MARGES {name:10s}: gauche={ml:5.1f}  droite={mr:5.1f}  arrière={mb:5.1f}  avant={mf:5.1f} mm")
+        print(f"MARGES {name:11s}: gauche={ml:5.1f}  droite={mr:5.1f}  arrière={mb:5.1f}  avant={mf:5.1f} mm")
+    if wifi_dongle is not None:
+        wb = wifi_dongle.bounding_box()
+        print(
+            f"WIFI_ANTENNE: X=[{wb.min.X:.1f}, {wb.max.X:.1f}] "
+            f"débord gauche={max(0.0, bbb.min.X - wb.min.X):.1f} mm  "
+            f"Z=[{wb.min.Z:.1f}, {wb.max.Z:.1f}] mm"
+        )
 
     asm = bd.Compound(children=[board, jeecoo, robot, elec_box, trond, big_brick, white_cube])
     out_step = OUT_DIR / "planche_complete_assemblage.step"

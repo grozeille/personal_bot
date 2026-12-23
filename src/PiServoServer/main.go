@@ -90,12 +90,12 @@ const (
 	trackSpringOmega = 20.0  // rad/s (ζ = 1 : amortissement critique, 0 dépassement)
 	frameUs         = 20000.0               // 20 ms par frame à 50 Hz (standard des servos analogiques)
 	pcaAddr         = 0x40
-	idleRestTimeout = 3 * time.Minute // sans commande tête pendant ce délai -> retour au repos
+	idleRestTimeout = 3 * time.Minute // en sommeil uniquement : sans commande pendant ce délai -> retour à 0°/0°
 )
 
-// restPose est la posture de repos actif : Pan 0° (face devant), Tilt +20°
-// (tête relevée, Patate regarde vers le haut). Le sommeil, c'est pitch 0
-// via une commande explicite (head.move / geste sleep côté tablette).
+// restPose est la posture de repos actif au démarrage / réveil : Pan 0° (face devant),
+// Tilt +20° (tête relevée, Patate regarde vers le haut). Une fois éveillée, Patate
+// conserve ensuite sa dernière pose Pan+Tilt jusqu'au sommeil ({"sleep":true} -> 0°/0°).
 var restPose = pose{Yaw: 0, Pitch: 20, Roll: 0}
 
 func stateJSON(yaw, pitch, roll float64) string {
@@ -187,22 +187,35 @@ func (m *motionState) restPoseLocked() pose {
 	return restPose
 }
 
-// setSleepMode bascule le mode sommeil et vise immédiatement le repos associé.
+// setSleepMode bascule le mode sommeil :
+//   - sleep=true  : retour immédiat à (Pan 0°, Tilt 0°, Roll 0°).
+//   - sleep=false : seulement au réveil depuis le sommeil, relève le Pitch à +20°
+//                   tout en préservant le Yaw courant (évite d'écraser LookAtSpeaker).
 func (m *motionState) setSleepMode(sleep bool, now time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	wasSleeping := m.sleepMode
 	m.sleepMode = sleep
-	m.track = nil
-	m.target = m.restPoseLocked()
-	m.lastCmd = now
+	if sleep {
+		m.track = nil
+		m.target = pose{Yaw: 0, Pitch: 0, Roll: 0}
+		m.lastCmd = now
+	} else if wasSleeping {
+		m.track = nil
+		m.target.Pitch = restPose.Pitch
+		m.lastCmd = now
+	}
 }
 
-// checkIdle déclenche le retour au repos (actif ou sommeil selon le mode)
-// après idleRestTimeout sans commande de tête.
+// checkIdle ramène la tête à (0°, 0°) après idleRestTimeout uniquement en mode sommeil.
+// Éveillée, Patate conserve indéfiniment sa dernière pose Pan+Tilt.
 // Retourne true si le retour vient d'être déclenché.
 func (m *motionState) checkIdle(now time.Time) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.sleepMode {
+		return false
+	}
 	if m.lastCmd.IsZero() || now.Sub(m.lastCmd) < idleRestTimeout {
 		return false
 	}

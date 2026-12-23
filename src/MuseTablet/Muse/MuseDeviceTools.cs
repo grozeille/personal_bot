@@ -61,6 +61,7 @@ internal sealed class MuseDeviceTools
     private readonly Func<string, CancellationToken, Task<byte[]?>> _imageFetcher;
     private readonly Func<string, CancellationToken, Task<MuseCameraCaptureResult>> _cameraCapturer;
     private readonly Func<string, bool, CancellationToken, Task<MuseCameraCaptureResult?>> _framedCameraCapturer;
+    private readonly Func<CancellationToken, Task<MuseSpeakerLookResult?>> _speakerLookRunner;
     private readonly MuseHeadController _head;
     private readonly MuseRoutineStore _routines;
     private readonly MuseUrlSafetyFilter _urlFilter;
@@ -119,6 +120,7 @@ internal sealed class MuseDeviceTools
     public event Action<string>? SpotifyPlayerRequested;
     public event Action<bool>? SpotifyStoryTimerChanged; // true = démarrer/relancer 30 min, false = annuler
     public event Action<string>? SpotifyPlaybackControlled; // play, play_story, pause, resume, next, previous, volume
+    public event Action<byte[]>? SpeakerFaceCaptured; // miniature JPEG silencieuse après head.look_at_face
     private bool _spotifyStoryModeActive;
 
     public MuseDeviceTools(
@@ -139,7 +141,8 @@ internal sealed class MuseDeviceTools
         MuseImacClient? imacClient = null,
         MuseInboxStore? inboxStore = null,
         MuseSpotifyClient? spotifyClient = null,
-        Func<string, bool, CancellationToken, Task<MuseCameraCaptureResult?>>? framedCameraCapturer = null)
+        Func<string, bool, CancellationToken, Task<MuseCameraCaptureResult?>>? framedCameraCapturer = null,
+        Func<CancellationToken, Task<MuseSpeakerLookResult?>>? speakerLookRunner = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -152,6 +155,7 @@ internal sealed class MuseDeviceTools
         _cameraCapturer = cameraCapturer ?? DefaultCaptureCameraAsync;
         _head = headController ?? new MuseHeadController();
         _framedCameraCapturer = framedCameraCapturer ?? ((facing, allowHeadMove, ct) => DefaultCaptureFramedCameraAsync(facing, _head, allowHeadMove, DiagnosticLog, ct));
+        _speakerLookRunner = speakerLookRunner ?? (ct => MuseFaceFramer.LookAtSpeakerAsync(_head, ct, DiagnosticLog, adjustPitch: true, wideSweep: true));
         string stateDir = Path.GetDirectoryName(_appsDir) ?? MuseCredentialStore.DefaultStateDirectory;
         _routines = routineStore ?? new MuseRoutineStore(stateDir);
         _urlFilter = urlSafetyFilter ?? new MuseUrlSafetyFilter(stateDir);
@@ -366,6 +370,9 @@ internal sealed class MuseDeviceTools
 
             case "head.move":
                 return await HandleHeadMoveAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "head.look_at_face":
+                return await HandleHeadLookAtFaceAsync(ct).ConfigureAwait(false);
 
             case "conversation.stop":
             {
@@ -711,7 +718,7 @@ internal sealed class MuseDeviceTools
         {
             keepOpen = true;
         }
-        double duration = keepOpen ? 0.0 : Math.Clamp(rawDuration ?? 12.0, 3.0, 120.0);
+        double duration = keepOpen ? 0.0 : Math.Clamp(rawDuration ?? 15.0, 3.0, 120.0);
 
         byte[]? bytes = null;
         if (!string.IsNullOrWhiteSpace(b64))
@@ -749,7 +756,7 @@ internal sealed class MuseDeviceTools
             ["bytes"] = bytes.Length,
             ["duration_seconds"] = duration,
             ["keep_open"] = keepOpen,
-            ["hint"] = "Actions possibles sur cette image affichée : printer.print_image(color=true|false) (version coloriage = génère N&B contours noirs nets sur fond blanc pur, affiche keep_open=true puis imprime color=false) ou cast.show_image(device='Télé du haut'|'Télé du bas').",
+            ["hint"] = "Actions possibles sur cette image affichée : printer.print_image(color=true|false) (version coloriage = génère N&B contours noirs nets sur fond blanc pur, affiche via ui.show_image puis imprime color=false) ou cast.show_image(device='Télé du haut'|'Télé du bas').",
         });
     }
 
@@ -2933,6 +2940,7 @@ internal sealed class MuseDeviceTools
         CancellationToken ct = default,
         bool frameFace = false)
     {
+        MuseFaceFramer.CancelActiveSpeakerLook();
         string normalizedFacing = NormalizeCameraFacing(facing);
         MuseCameraCaptureResult? captured = null;
         if (frameFace && string.Equals(normalizedFacing, "front", StringComparison.Ordinal))
@@ -2957,13 +2965,23 @@ internal sealed class MuseDeviceTools
         {
             throw new IOException("La caméra n'a retourné aucune image.");
         }
+        if (captured.FinalYaw.HasValue)
+        {
+            _head.GestureAnchorYawDeg = captured.FinalYaw.Value;
+        }
+        if (captured.FinalPitch.HasValue)
+        {
+            _head.GestureAnchorPitchDeg = captured.FinalPitch.Value;
+        }
 
         SoundRequested?.Invoke(new MuseSoundEffectRequest("shutter", BuildShutterClickPcm24k()));
         EmotionSuggested?.Invoke("wink");
         if (showPreview)
         {
-            string caption = captured.Facing == "back" ? "Photo (caméra arrière)" : "Photo (caméra avant)";
-            ImageRequested?.Invoke(new MuseImageDisplayRequest(captured.JpegBytes, caption, 3.5));
+            string caption = captured.Facing == "back"
+                ? "Photo prise (arrière) — amélioration IA en cours…"
+                : "Photo prise — amélioration IA en cours…";
+            ImageRequested?.Invoke(new MuseImageDisplayRequest(captured.JpegBytes, caption, 4.0));
         }
         CameraPhotoCaptured?.Invoke(captured);
         return captured;
@@ -2993,7 +3011,7 @@ internal sealed class MuseDeviceTools
             ["face_framed"] = captured.FaceFramed,
             ["faces_count"] = captured.FacesCount,
             ["head_connected"] = captured.HeadConnected,
-            ["hint"] = "Nouvelle photo capturée (vérifie capture_id/captured_at_utc, ne lis JAMAIS une ancienne photo). La caméra de la tablette est de qualité moyenne : utilise ton outil d'édition/amélioration d'image IA pour produire une version améliorée (plus nette, bien éclairée, fidèle au sujet réel sans inventer de détails). Si la photo montre un DESSIN tenu à la main ou sur feuille : extrais UNIQUEMENT le dessin recadré et redressé (retire complètement les mains, la personne et le décor en fond) et nettoie au mieux les ombres, plis et reflets sur un fond de feuille propre. Affiche ensuite le résultat avec ui.show_image(url=..., keep_open=true) (sauf si un coloriage N&B est demandé).",
+            ["hint"] = "Nouvelle photo capturée (vérifie capture_id/captured_at_utc, ne lis JAMAIS une ancienne photo). La caméra de la tablette est de qualité moyenne : si tu peux envoyer un court message d'attente avant l'édition (ex. « Attends, je te prépare la photo améliorée ! »), fais-le, sinon enchaîne directement avec ton outil d'édition/amélioration d'image IA pour produire une version améliorée (plus nette, bien éclairée, fidèle au sujet réel sans inventer de détails). Si la photo montre un DESSIN tenu à la main ou sur feuille : extrais UNIQUEMENT le dessin recadré et redressé (retire complètement les mains, la personne et le décor en fond) et nettoie au mieux les ombres, plis et reflets sur un fond de feuille propre. Affiche ensuite le résultat avec ui.show_image(url=...) (sans keep_open : ne mets keep_open=true QUE si l'utilisateur demande explicitement de garder l'image affichée ; sauf si un coloriage N&B est demandé).",
         };
         if (captured.FinalYaw.HasValue) payload["final_yaw"] = Math.Round(captured.FinalYaw.Value, 1);
         if (captured.FinalPitch.HasValue) payload["final_pitch"] = Math.Round(captured.FinalPitch.Value, 1);
@@ -3010,6 +3028,7 @@ internal sealed class MuseDeviceTools
         {
             return HeadBlockedByWebApp();
         }
+        MuseFaceFramer.CancelActiveSpeakerLook();
         string? rawName = ReadString(paramsEl, "gesture") ?? ReadString(paramsEl, "name");
         if (!MuseHeadController.TryGetGesture(rawName, out MuseHeadGesture gesture))
         {
@@ -3039,7 +3058,13 @@ internal sealed class MuseDeviceTools
             }
         }
 
-        MuseHeadCommandResult headRes = await _head.SendMovesAsync(gesture.MovesJson, ct).ConfigureAwait(false);
+        bool resetsAnchor = string.Equals(gesture.Name, "sleep", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(gesture.Name, "reset_neutral", StringComparison.OrdinalIgnoreCase);
+        if (resetsAnchor)
+        {
+            _head.ResetGestureAnchor();
+        }
+        MuseHeadCommandResult headRes = await _head.SendMovesAsync(gesture.MovesJson, ct, applyAnchorYaw: !resetsAnchor).ConfigureAwait(false);
         return Ok(new Dictionary<string, object?>
         {
             ["gesture"] = gesture.Name,
@@ -3060,6 +3085,7 @@ internal sealed class MuseDeviceTools
         {
             return HeadBlockedByWebApp();
         }
+        MuseFaceFramer.CancelActiveSpeakerLook();
         double? yaw = ReadDouble(paramsEl, "yaw");
         double? pitch = ReadDouble(paramsEl, "pitch");
         double? roll = ReadDouble(paramsEl, "roll");
@@ -3072,12 +3098,16 @@ internal sealed class MuseDeviceTools
             };
         }
 
-        // Pitch de head.move = décalage vertical DEPUIS le repos actif (+20°) :
-        // omis ou 0 -> reste au repos actif (tête relevée), négatif -> penche vers
-        // l'avant depuis le repos, positif -> encore plus vers le haut.
-        // (Le repos sommeil pitch 0 absolu se commande via le geste sleep.)
-        double sentPitch = MuseHeadController.ActiveRestPitchDeg + (pitch ?? 0);
+        // Pitch de head.move = décalage vertical DEPUIS le repos actif (+20°).
+        // Si pitch est omis, on envoie null pour conserver le Tilt courant sur le Pi.
+        // (Le retour sommeil 0°/0° se commande via le geste sleep.)
+        double? sentPitch = pitch.HasValue ? MuseHeadController.ActiveRestPitchDeg + pitch.Value : null;
         MuseHeadCommandResult headRes = await _head.SendPoseAsync(yaw, sentPitch, roll, ct).ConfigureAwait(false);
+        if (headRes.Connected)
+        {
+            if (yaw.HasValue) _head.GestureAnchorYawDeg = yaw.Value;
+            if (sentPitch.HasValue) _head.GestureAnchorPitchDeg = sentPitch.Value;
+        }
         return Ok(new Dictionary<string, object?>
         {
             ["yaw"] = yaw,
@@ -3086,6 +3116,37 @@ internal sealed class MuseDeviceTools
             ["head_connected"] = headRes.Connected,
             ["target"] = headRes.Target,
             ["detail"] = headRes.ReplyOrReason,
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleHeadLookAtFaceAsync(CancellationToken ct)
+    {
+        if (IsSettingsOpenNow())
+        {
+            return HeadBlockedBySettings();
+        }
+        if (await IsInteractiveWebAppOpenAsync(ct).ConfigureAwait(false))
+        {
+            return HeadBlockedByWebApp();
+        }
+
+        MuseSpeakerLookResult? res = await _speakerLookRunner(ct).ConfigureAwait(false);
+        if (res is { FoundFace: true, FaceJpegBytes.Length: > 0 })
+        {
+            SpeakerFaceCaptured?.Invoke(res.FaceJpegBytes);
+        }
+
+        bool found = res?.FoundFace ?? false;
+        bool connected = res?.HeadConnected ?? false;
+        double yaw = res?.Yaw ?? _head.GestureAnchorYawDeg;
+        double pitch = res?.Pitch ?? _head.GestureAnchorPitchDeg;
+        return Ok(new Dictionary<string, object?>
+        {
+            ["found_face"] = found,
+            ["head_connected"] = connected,
+            ["yaw"] = Math.Round(yaw, 1),
+            ["pitch"] = Math.Round(pitch, 1),
+            ["note"] = "Tête orientée vers le visage sans prendre, sauvegarder ni afficher de photo (n'appelle PAS camera.capture ni ui.show_image).",
         });
     }
 

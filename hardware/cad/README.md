@@ -18,14 +18,14 @@ Conception paramétrique générée avec **`build123d` (OpenCASCADE)** — inspi
 
 ### Boîtier électronique séparé — Option A (Pi 1 B Rev 2 + PCA9685)
 
-Conçu pour être vissé à plat sur la planche en bois lourde à côté de la Pièce 1 (`generate_electronics_box.py`). Le Raspberry Pi 1 Model B Rev 2 et le PCA9685 sont posés côte à côte avec le header **GPIO 26 broches** directement face au PCA9685, les ports **Ethernet + 2× USB-A** (dongle Wi-Fi) et l'entrée **5 V / 4 A** à l'arrière (`-Y`), la **micro-USB + carte SD pleine taille** à l'avant (`+Y`), et la sortie des **câbles servos en arche 45°** côté robot (`+X`).
+Conçu pour être vissé à plat sur la planche en bois lourde à côté de la Pièce 1 (`generate_electronics_box.py`). Le Raspberry Pi 1 Model B Rev 2 et le PCA9685 sont posés côte à côte avec le header **GPIO 26 broches** directement face au PCA9685. Une fois le boîtier posé à **`-90°`** sur la planche, les ports **Ethernet + 2× USB-A** (dongle/antenne Wi-Fi) sortent côté extérieur gauche (`-X`, hors tablette), tandis que la **micro-USB + carte SD pleine taille** et l'**arche unifiée `32 mm`** (câbles servos + alim `5 V / 4 A`) sortent côté droit (`+X`, vers le robot et la TROND).
 
 | Fichier | Rôle | Dimensions | Volume (100 % plein) | Supports |
 | :--- | :--- | :---: | :---: | :---: |
 | `boite_elec_base.stl` / `.step` | Cuve ventilée + 4 pattes vis bois + plots M2,5 exacts (Pi & PCA9685) + 4 colonnettes M3 | `168 × 106 × 39,0 mm` | `100,8 cm³` | **Aucun** |
 | `boite_elec_couvercle.stl` / `.step` | Couvercle ventilé à jupe d'alignement (exporté retourné à plat sur `Z=0`) | `138 × 106 × 7,0 mm` | `42,0 cm³` | **Aucun** |
 | `boite_elec_assemblage.step` | Assemblage avec gabarits `ref_raspberry_pi_1B_rev2` et `ref_pca9685_16ch` (0 collision) | — | — | — |
-| `planche_complete_assemblage.step` | Simulation complète sur planche bois **`460 × 260 × 18 mm`** (robot + boîtier + Jeecoo A30 + TROND + 2 blocs secteur, 0 collision) | `460 × 260 × 18 mm` | — | *(Référence FreeCAD)* |
+| `planche_complete_assemblage.step` | Simulation complète sur planche bois **`380 × 260 × 18 mm`** (`15,0 × 10,2 po`, Option A : écran à `87 mm`, axe Pan à `140 mm`, 0 collision y compris `Yaw ±45°`) | `380 × 260 × 18 mm` | — | *(Référence FreeCAD)* |
 
 ## Dégagements vérifiés
 - **Course Pitch ±45°** : marge minimale **+17,7 mm** entre le dos de la tablette et la colonne, **+22,6 mm** au-dessus du plateau tournant.

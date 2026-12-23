@@ -47,6 +47,44 @@ internal sealed class MuseHeadController
 
     private readonly Func<string, int, string, CancellationToken, Task<string>> _tcpSender;
     private readonly Func<(string Host, int Port)> _endpointResolver;
+    private readonly object _anchorLock = new();
+    private double _gestureAnchorYawDeg;
+    private double _gestureAnchorPitchDeg = ActiveRestPitchDeg;
+
+    public double GestureAnchorYawDeg
+    {
+        get { lock (_anchorLock) return _gestureAnchorYawDeg; }
+        set
+        {
+            lock (_anchorLock)
+            {
+                _gestureAnchorYawDeg = double.IsFinite(value) ? Math.Clamp(value, -90.0, 90.0) : 0.0;
+            }
+        }
+    }
+
+    public double GestureAnchorPitchDeg
+    {
+        get { lock (_anchorLock) return _gestureAnchorPitchDeg; }
+        set
+        {
+            lock (_anchorLock)
+            {
+                _gestureAnchorPitchDeg = double.IsFinite(value) ? Math.Clamp(value, -45.0, 45.0) : ActiveRestPitchDeg;
+            }
+        }
+    }
+
+    public void ResetGestureAnchorYaw() => GestureAnchorYawDeg = 0.0;
+
+    public void ResetGestureAnchor()
+    {
+        lock (_anchorLock)
+        {
+            _gestureAnchorYawDeg = 0.0;
+            _gestureAnchorPitchDeg = ActiveRestPitchDeg;
+        }
+    }
 
     public MuseHeadController(
         Func<string, int, string, CancellationToken, Task<string>>? tcpSender = null,
@@ -95,10 +133,15 @@ internal sealed class MuseHeadController
         return false;
     }
 
-    public async Task<MuseHeadCommandResult> SendMovesAsync(string movesJson, CancellationToken ct = default)
+    public async Task<MuseHeadCommandResult> SendMovesAsync(
+        string movesJson,
+        CancellationToken ct = default,
+        bool applyAnchorYaw = true)
     {
         using JsonDocument doc = JsonDocument.Parse(movesJson);
-        string compact = ApplyActiveRestPose(doc.RootElement);
+        double anchorYaw = applyAnchorYaw ? GestureAnchorYawDeg : 0.0;
+        double anchorPitch = applyAnchorYaw ? GestureAnchorPitchDeg : ActiveRestPitchDeg;
+        string compact = ApplyActiveRestPose(doc.RootElement, anchorYaw, anchorPitch);
         string line = "{\"moves\":" + compact + "}\n";
         return await SendLineGracefullyAsync(line, ct).ConfigureAwait(false);
     }
@@ -106,15 +149,21 @@ internal sealed class MuseHeadController
     /// <summary>
     /// Convertit une piste de la bibliothèque (pitch relatif au repos actif,
     /// positif = vers l'avant) en pitch absolus du protocole
-    /// (positif = vers le haut) : envoyé = ActiveRestPitchDeg − geste.
-    /// Les keyframes sans pitch sont transmises telles quelles.
+    /// (positif = vers le haut) : envoyé = anchorPitchDeg − geste.
+    /// Si <paramref name="anchorYawDeg"/> est non nul, décale également les
+    /// keyframes yaw vers l'angle courant de l'interlocuteur (clampé à ±90°).
     /// </summary>
-    internal static string ApplyActiveRestPose(JsonElement movesRoot)
+    internal static string ApplyActiveRestPose(
+        JsonElement movesRoot,
+        double anchorYawDeg = 0.0,
+        double anchorPitchDeg = ActiveRestPitchDeg)
     {
         if (movesRoot.ValueKind != JsonValueKind.Array)
         {
             return JsonSerializer.Serialize(movesRoot);
         }
+        bool applyYawOffset = double.IsFinite(anchorYawDeg) && Math.Abs(anchorYawDeg) >= 0.1;
+        double basePitch = double.IsFinite(anchorPitchDeg) ? Math.Clamp(anchorPitchDeg, -45.0, 45.0) : ActiveRestPitchDeg;
         using var ms = new MemoryStream();
         using (var writer = new Utf8JsonWriter(ms))
         {
@@ -132,7 +181,12 @@ internal sealed class MuseHeadController
                     if (prop.Name == "pitch" && prop.Value.ValueKind == JsonValueKind.Number
                         && prop.Value.TryGetDouble(out double gesturePitch))
                     {
-                        writer.WriteNumber("pitch", ActiveRestPitchDeg - gesturePitch);
+                        writer.WriteNumber("pitch", Math.Round(Math.Clamp(basePitch - gesturePitch, -45.0, 45.0), 1));
+                    }
+                    else if (applyYawOffset && prop.Name == "yaw" && prop.Value.ValueKind == JsonValueKind.Number
+                        && prop.Value.TryGetDouble(out double gestureYaw))
+                    {
+                        writer.WriteNumber("yaw", Math.Round(Math.Clamp(anchorYawDeg + gestureYaw, -90.0, 90.0), 1));
                     }
                     else
                     {
@@ -161,10 +215,11 @@ internal sealed class MuseHeadController
         return await SendLineGracefullyAsync(line, ct).ConfigureAwait(false);
     }
 
-    /// <summary>Signale au serveur Go le mode sommeil du visage : true = tête au repos
-    /// pitch 0° (sans forcer le Tilt), false = retour au repos actif pitch +20°.</summary>
+    /// <summary>Signale au serveur Go le mode sommeil du visage : true = retour à
+    /// (Pan 0°, Tilt 0°), false = réveil depuis le sommeil (pitch +20°, yaw préservé).</summary>
     public async Task<MuseHeadCommandResult> SendSleepModeAsync(bool sleeping, CancellationToken ct = default)
     {
+        if (sleeping) ResetGestureAnchor();
         string line = sleeping ? "{\"sleep\":true}\n" : "{\"sleep\":false}\n";
         return await SendLineGracefullyAsync(line, ct).ConfigureAwait(false);
     }

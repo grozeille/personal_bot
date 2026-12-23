@@ -138,7 +138,9 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
     internal static readonly string[] DefaultLanguageBias = { "French" };
     internal static readonly string[] DefaultKeywords = { "Hey Patate", "Patate", "Demon Slayer", "Apothecary Diaries", "Uno" };
 
-    private readonly ClientWebSocket _ws;
+    private readonly string _apiKey;
+    private readonly SemaphoreSlim _wsSendGate = new(1, 1);
+    private ClientWebSocket _ws;
     private readonly Channel<byte[]> _sendQueue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(64)
     {
         SingleReader = true,
@@ -149,7 +151,8 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _cts = new();
     private readonly Stopwatch _sessionSw = Stopwatch.StartNew();
-    private readonly bool _verifyWake;
+    private bool _verifyWake;
+    private bool _reconnectAfterWakeOnly;
     private readonly int _wakeCheckAudioMs;
     private readonly Action<string>? _log;
     private readonly Task _sendTask;
@@ -172,9 +175,10 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
     public bool WasWakeRejected { get; private set; }
     public string WakeVerificationText { get; private set; } = "";
 
-    private MuseMetaAsrSession(ClientWebSocket ws, bool verifyWake, int wakePrefixBytes, Action<string>? log)
+    private MuseMetaAsrSession(ClientWebSocket ws, string apiKey, bool verifyWake, int wakePrefixBytes, Action<string>? log)
     {
         _ws = ws;
+        _apiKey = apiKey;
         _verifyWake = verifyWake;
         // 32000 B/s = 32 B/ms -> +320 ms de marge pour la fin de "-tate"
         _wakeCheckAudioMs = verifyWake ? Math.Max(800, (wakePrefixBytes / 32) + 320) : 0;
@@ -223,7 +227,7 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
                 }
             }
 
-            return new MuseMetaAsrSession(ws, verifyWake, verifyWake ? wakePrefixPcm16k!.Length : 0, log);
+            return new MuseMetaAsrSession(ws, apiKey.Trim(), verifyWake, verifyWake ? wakePrefixPcm16k!.Length : 0, log);
         }
         catch (Exception ex)
         {
@@ -263,24 +267,32 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
             {
             }
 
-            if (_ws.State == WebSocketState.Open && !_finalTcs.Task.IsCompleted)
+            await _wsSendGate.WaitAsync(ct).ConfigureAwait(false);
+            try
             {
-                try
+                if (_ws.State == WebSocketState.Open && !_finalTcs.Task.IsCompleted)
                 {
-                    // Envoie 480 ms de silence puis ferme proprement la sortie pour déclencher le dernier speechComplete
-                    byte[] silence = new byte[2560];
-                    for (int i = 0; i < 6 && _ws.State == WebSocketState.Open && !_finalTcs.Task.IsCompleted; i++)
+                    try
                     {
-                        await _ws.SendAsync(silence, WebSocketMessageType.Binary, endOfMessage: true, ct).ConfigureAwait(false);
+                        // Envoie 480 ms de silence puis ferme proprement la sortie pour déclencher le dernier speechComplete
+                        byte[] silence = new byte[2560];
+                        for (int i = 0; i < 6 && _ws.State == WebSocketState.Open && !_finalTcs.Task.IsCompleted; i++)
+                        {
+                            await _ws.SendAsync(silence, WebSocketMessageType.Binary, endOfMessage: true, ct).ConfigureAwait(false);
+                        }
+                        if (_ws.State == WebSocketState.Open && !_finalTcs.Task.IsCompleted)
+                        {
+                            await _ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "done", ct).ConfigureAwait(false);
+                        }
                     }
-                    if (_ws.State == WebSocketState.Open && !_finalTcs.Task.IsCompleted)
+                    catch
                     {
-                        await _ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "done", ct).ConfigureAwait(false);
                     }
                 }
-                catch
-                {
-                }
+            }
+            finally
+            {
+                _wsSendGate.Release();
             }
         }
 
@@ -308,12 +320,54 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
         {
             await foreach (byte[] frame in _sendQueue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                if (_ws.State != WebSocketState.Open || _finalTcs.Task.IsCompleted) break;
-                await _ws.SendAsync(frame, WebSocketMessageType.Binary, endOfMessage: true, ct).ConfigureAwait(false);
+                await _wsSendGate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (_ws.State != WebSocketState.Open || _finalTcs.Task.IsCompleted) break;
+                    await _ws.SendAsync(frame, WebSocketMessageType.Binary, endOfMessage: true, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _wsSendGate.Release();
+                }
             }
         }
         catch
         {
+        }
+    }
+
+    private async Task<bool> ReconnectFreshPostWakeSocketAsync(CancellationToken ct)
+    {
+        await _wsSendGate.WaitAsync(ct).ConfigureAwait(false);
+        ClientWebSocket? fresh = null;
+        try
+        {
+            fresh = new ClientWebSocket();
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            connectCts.CancelAfter(1500);
+            await fresh.ConnectAsync(new Uri(RealtimeEndpoint), connectCts.Token).ConfigureAwait(false);
+            byte[] handshake = BuildHandshakeBytes(_apiKey);
+            await fresh.SendAsync(handshake, WebSocketMessageType.Text, endOfMessage: true, connectCts.Token).ConfigureAwait(false);
+
+            ClientWebSocket old = _ws;
+            _ws = fresh;
+            fresh = null;
+            _verifyWake = false;
+            _reconnectAfterWakeOnly = false;
+            try { old.Dispose(); } catch { }
+            _log?.Invoke("MetaAsr reconnected cleanly for post-wake question.");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"MetaAsr post-wake reconnect failed: {ex.GetType().Name}: {ex.Message}");
+            try { fresh?.Dispose(); } catch { }
+            return false;
+        }
+        finally
+        {
+            _wsSendGate.Release();
         }
     }
 
@@ -332,7 +386,7 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
                     res = await _ws.ReceiveAsync(buf, ct).ConfigureAwait(false);
                     if (res.MessageType == WebSocketMessageType.Close)
                     {
-                        FinalizeFromLatest("server_close");
+                        FinalizeFromLatest(Volatile.Read(ref _endSent) != 0 && _lastAudioProcessedMs >= 500 ? "clean_empty" : "server_close");
                         return;
                     }
                     if (res.Count > 0) ms.Write(buf, 0, res.Count);
@@ -342,6 +396,15 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
                 if (res.MessageType != WebSocketMessageType.Text || ms.Length == 0) continue;
                 HandleServerJson(Encoding.UTF8.GetString(ms.ToArray()));
                 if (_finalTcs.Task.IsCompleted) return;
+                if (_reconnectAfterWakeOnly && Volatile.Read(ref _endSent) == 0 && !ct.IsCancellationRequested)
+                {
+                    bool reconnected = await ReconnectFreshPostWakeSocketAsync(ct).ConfigureAwait(false);
+                    if (!reconnected)
+                    {
+                        _finalTcs.TrySetResult(null);
+                        return;
+                    }
+                }
             }
         }
         catch
@@ -349,7 +412,7 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
         }
         finally
         {
-            FinalizeFromLatest("eof");
+            FinalizeFromLatest(Volatile.Read(ref _endSent) != 0 && _lastAudioProcessedMs >= 500 ? "clean_empty" : "eof");
         }
     }
 
@@ -378,11 +441,11 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
 
             if (string.Equals(type, "audioProgress", StringComparison.OrdinalIgnoreCase))
             {
-                // Laisse le temps au décodeur Meta de traiter le pré-buffer envoyé en rafale (+900 ms)
-                // et encore davantage (+1500 ms) si un début de wake word (« hey ») est déjà apparu.
+                // Laisse le temps au décodeur Meta de traiter le pré-buffer envoyé en rafale (+1600 ms)
+                // et encore davantage (+2200 ms) si un début de wake word (« hey ») est déjà apparu.
                 long marginMs = !string.IsNullOrWhiteSpace(_latestTranscript) && MuseWakePhraseMatcher.IsPotentialWakePrefix(_latestTranscript)
-                    ? 1500
-                    : 900;
+                    ? 2200
+                    : 1600;
                 if (_verifyWake && !_wakeEvaluated && _lastAudioProcessedMs >= _wakeCheckAudioMs + marginMs)
                 {
                     EvaluateWakePrefix(_latestTranscript);
@@ -431,10 +494,11 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
 
                 string cleaned = _verifyWake ? MuseWakePhraseMatcher.StripWakePrefix(text) : text;
                 // Si l'utilisateur a dit "Hey Patate" puis fait une pause, le 1er speechComplete ne contient
-                // que "Hey Patate" (cleaned == "") -> on laisse la session ouverte pour la vraie question !
+                // que "Hey Patate" (cleaned == "") -> Meta ENDPOINTING ferme le socket : on en ouvre un neuf pour la question !
                 if (_verifyWake && WasWakeConfirmed && string.IsNullOrWhiteSpace(cleaned))
                 {
                     _latestTranscript = "";
+                    _reconnectAfterWakeOnly = true;
                     return;
                 }
 
@@ -509,6 +573,7 @@ internal sealed class MuseMetaAsrSession : IMuseSttSession
         try { await _recvTask.WaitAsync(TimeSpan.FromMilliseconds(250)).ConfigureAwait(false); } catch { }
         _ws.Dispose();
         _cts.Dispose();
+        _wsSendGate.Dispose();
     }
 }
 

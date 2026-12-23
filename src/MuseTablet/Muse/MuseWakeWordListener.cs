@@ -1,7 +1,16 @@
+using System.Globalization;
 using System.Threading.Channels;
 using NAudio.Wave;
 
 namespace MuseTablet.Muse;
+
+internal sealed record WakeMissDumpResult(
+    string? WavPath,
+    double DurationSeconds,
+    float MaxScore,
+    int PeakAbs,
+    double PeakRms,
+    string TopPeaksSummary);
 
 /// <summary>
 /// Capture micro unique et continue à 16 kHz mono (Intel SST friendly : zéro fermeture/réouverture
@@ -22,12 +31,25 @@ internal sealed class MuseWakeWordListener : IDisposable
     private const int AdaptiveMinSpeechPeak = 150;
     private const int DebugRingChunkCapacity = 32; // 32 * 80 ms = 2,56 s d'audio pré-déclenchement en RAM
     private const int MaxDebugWavFiles = 10;
+    internal const int HistoryRingSeconds = 60;
+    internal const int HistoryRingBytes = OpenWakeWordEngine.SampleRate * 2 * HistoryRingSeconds;
+    internal const int HistoryScoreCapacity = 750;
+    private const int MaxMissWavFiles = 5;
     private static readonly TimeSpan Cooldown = TimeSpan.FromSeconds(3);
+
+    private readonly record struct WakeScoreSample(long UtcTicks, float Score, int MaxAbs, double Rms);
 
     private readonly OpenWakeWordEngine _engine;
     private readonly string? _debugWavDir;
     private readonly Queue<byte[]> _debugRing = new(DebugRingChunkCapacity + 1);
     private readonly Queue<byte[]> _rawWakeRing = new(DebugRingChunkCapacity + 1);
+    private readonly object _historyLock = new();
+    private readonly byte[]? _historyPcm;
+    private int _historyWritePos;
+    private int _historyFilledBytes;
+    private readonly WakeScoreSample[]? _scoreRing;
+    private int _scoreWriteIdx;
+    private int _scoreCount;
     private readonly object _micLock = new();
     private readonly ManualResetEventSlim _stoppedEvent = new(true);
     private readonly Channel<byte[]> _chunks = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(24)
@@ -66,6 +88,7 @@ internal sealed class MuseWakeWordListener : IDisposable
     private bool _disposed;
 
     public string ModelName => _engine.ModelName;
+    public float InstantTriggerThreshold { get; set; } = HighConfidenceInstantThreshold;
     public bool IsMicOpen => _waveIn is not null;
     public bool IsListening => _mode == ModeWakeWord && _waveIn is not null;
     public bool HasLiveSignal => HasRecentFrames(2.0) && Volatile.Read(ref _consecutiveZeroFrames) < 18;
@@ -78,6 +101,11 @@ internal sealed class MuseWakeWordListener : IDisposable
     {
         _engine = engine;
         _debugWavDir = string.IsNullOrWhiteSpace(debugWavDirectory) ? null : debugWavDirectory;
+        if (_debugWavDir is not null)
+        {
+            _historyPcm = new byte[HistoryRingBytes];
+            _scoreRing = new WakeScoreSample[HistoryScoreCapacity];
+        }
     }
 
     public void Start()
@@ -341,11 +369,14 @@ internal sealed class MuseWakeWordListener : IDisposable
                     AccumulateRawHealth(chunk);
                 }
                 UpdateAmbientPresence(chunk);
+                var (rawRms, rawMaxAbs) = ComputePcm16Stats(chunk);
+                AppendHistoryPcm(chunk);
                 AppendRawWakeRing(chunk);
                 ApplyAdaptiveWakeGainInPlace(chunk);
                 AppendDebugRing(chunk);
                 long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 var (detected, score) = _engine.FeedPcm16Bytes(chunk);
+                RecordHistoryScore(DateTime.UtcNow.Ticks, score, rawMaxAbs, rawRms);
                 if (!_healthLoggedSinceOpen)
                 {
                     _healthInferMsSum += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
@@ -358,9 +389,9 @@ internal sealed class MuseWakeWordListener : IDisposable
                         LogMessage?.Invoke($"WakeWord health (5s): frames={_healthFrames} maxAbs={_healthMaxAbs} rms={rms:F2} avgInferMs={avgMs:F1}");
                     }
                 }
-                // Déclenche dès 1 frame si score >= 0,85 (pic net comme 0,971 sur voix d'enfant),
-                // tout en gardant patience=2 pour les scores moyens (0,52..0,85).
-                bool triggered = detected || score >= HighConfidenceInstantThreshold;
+                // Déclenche dès 1 frame si score >= InstantTriggerThreshold (0,85 seul / 0,60 avec validation STT),
+                // tout en gardant patience=2 pour les scores moyens sous ce seuil.
+                bool triggered = detected || score >= InstantTriggerThreshold;
                 if (!triggered)
                 {
                     if (score >= 0.25f && (DateTime.UtcNow - _lastNearMissLogUtc).TotalSeconds >= 2.0)
@@ -389,6 +420,10 @@ internal sealed class MuseWakeWordListener : IDisposable
                 _engine.Reset();
                 _debugRing.Clear();
                 _rawWakeRing.Clear();
+                lock (_historyLock)
+                {
+                    ClearHistoryLocked();
+                }
                 WakeDetected?.Invoke(score, wakePcmSnapshot);
             }
         }
@@ -573,6 +608,167 @@ internal sealed class MuseWakeWordListener : IDisposable
         while (_debugRing.Count > DebugRingChunkCapacity)
         {
             _debugRing.Dequeue();
+        }
+    }
+
+    internal void AppendHistoryPcm(byte[] rawChunk)
+    {
+        if (_historyPcm is null || rawChunk is not { Length: > 0 }) return;
+        lock (_historyLock)
+        {
+            int cap = _historyPcm.Length;
+            int srcOffset = 0;
+            int remaining = rawChunk.Length;
+            if (remaining >= cap)
+            {
+                srcOffset = remaining - cap;
+                remaining = cap;
+                _historyWritePos = 0;
+                _historyFilledBytes = 0;
+            }
+            int first = Math.Min(remaining, cap - _historyWritePos);
+            Buffer.BlockCopy(rawChunk, srcOffset, _historyPcm, _historyWritePos, first);
+            int second = remaining - first;
+            if (second > 0)
+            {
+                Buffer.BlockCopy(rawChunk, srcOffset + first, _historyPcm, 0, second);
+            }
+            _historyWritePos = (_historyWritePos + remaining) % cap;
+            _historyFilledBytes = Math.Min(cap, _historyFilledBytes + remaining);
+        }
+    }
+
+    internal void RecordHistoryScore(long utcTicks, float score, int maxAbs, double rms)
+    {
+        if (_scoreRing is null) return;
+        lock (_historyLock)
+        {
+            _scoreRing[_scoreWriteIdx] = new WakeScoreSample(utcTicks, score, maxAbs, rms);
+            _scoreWriteIdx = (_scoreWriteIdx + 1) % _scoreRing.Length;
+            _scoreCount = Math.Min(_scoreRing.Length, _scoreCount + 1);
+        }
+    }
+
+    private void ClearHistoryLocked()
+    {
+        _historyWritePos = 0;
+        _historyFilledBytes = 0;
+        _scoreWriteIdx = 0;
+        _scoreCount = 0;
+    }
+
+    public WakeMissDumpResult? TrySaveManualTapMissWav(string? reason = null)
+    {
+        if (_debugWavDir is null || _historyPcm is null || _scoreRing is null) return null;
+
+        byte[] pcm;
+        WakeScoreSample[] samples;
+        long nowTicks;
+        lock (_historyLock)
+        {
+            if (_historyFilledBytes < OpenWakeWordEngine.SampleRate * 2) return null;
+
+            pcm = new byte[_historyFilledBytes];
+            if (_historyFilledBytes < _historyPcm.Length)
+            {
+                Buffer.BlockCopy(_historyPcm, 0, pcm, 0, _historyFilledBytes);
+            }
+            else
+            {
+                int tail = _historyPcm.Length - _historyWritePos;
+                Buffer.BlockCopy(_historyPcm, _historyWritePos, pcm, 0, tail);
+                if (_historyWritePos > 0)
+                {
+                    Buffer.BlockCopy(_historyPcm, 0, pcm, tail, _historyWritePos);
+                }
+            }
+
+            samples = new WakeScoreSample[_scoreCount];
+            int startIdx = _scoreCount < _scoreRing.Length ? 0 : _scoreWriteIdx;
+            for (int i = 0; i < _scoreCount; i++)
+            {
+                samples[i] = _scoreRing[(startIdx + i) % _scoreRing.Length];
+            }
+            nowTicks = samples.Length > 0 ? samples[^1].UtcTicks : DateTime.UtcNow.Ticks;
+            ClearHistoryLocked();
+        }
+
+        try
+        {
+            float maxScore = 0f;
+            int peakAbs = 0;
+            double peakRms = 0.0;
+            if (samples.Length > 0)
+            {
+                foreach (WakeScoreSample s in samples)
+                {
+                    if (s.Score > maxScore) maxScore = s.Score;
+                    if (s.MaxAbs > peakAbs) peakAbs = s.MaxAbs;
+                    if (s.Rms > peakRms) peakRms = s.Rms;
+                }
+            }
+            else
+            {
+                (peakRms, peakAbs) = ComputePcm16Stats(pcm);
+            }
+
+            // Regroupe les pics >= 0.08 séparés d'au moins 1.2 s pour résumer les tentatives sur la minute
+            var clusters = new List<WakeScoreSample>();
+            const float peakFloor = 0.08f;
+            long clusterGapTicks = TimeSpan.FromSeconds(1.2).Ticks;
+            foreach (WakeScoreSample s in samples)
+            {
+                if (s.Score < peakFloor) continue;
+                if (clusters.Count == 0 || s.UtcTicks - clusters[^1].UtcTicks >= clusterGapTicks)
+                {
+                    clusters.Add(s);
+                }
+                else if (s.Score > clusters[^1].Score)
+                {
+                    clusters[^1] = s;
+                }
+            }
+
+            string peaksSummary;
+            if (clusters.Count == 0)
+            {
+                peaksSummary = "aucun pic >=0.08";
+            }
+            else
+            {
+                var top5 = clusters
+                    .OrderByDescending(c => c.Score)
+                    .Take(5)
+                    .OrderBy(c => c.UtcTicks)
+                    .Select(c =>
+                    {
+                        double ageSec = Math.Max(0.0, (nowTicks - c.UtcTicks) / (double)TimeSpan.TicksPerSecond);
+                        return string.Format(CultureInfo.InvariantCulture, "t-{0:F1}s={1:F2}", ageSec, c.Score);
+                    });
+                peaksSummary = string.Join(", ", top5);
+            }
+
+            Directory.CreateDirectory(_debugWavDir);
+            byte[] wav = MuseVoiceNoteClient.BuildWavPcm16Mono(pcm, OpenWakeWordEngine.SampleRate);
+            string scoreTag = ((int)Math.Round(maxScore * 1000)).ToString("D3");
+            string file = Path.Combine(_debugWavDir, $"miss_{DateTime.Now:yyyyMMdd_HHmmss_fff}_{scoreTag}.wav");
+            File.WriteAllBytes(file, wav);
+
+            // Garde au maximum les 5 derniers ratés sans toucher aux wake_*.wav
+            string[] existing = Directory.GetFiles(_debugWavDir, "miss_*.wav")
+                .OrderByDescending(f => f, StringComparer.Ordinal)
+                .ToArray();
+            for (int i = MaxMissWavFiles; i < existing.Length; i++)
+            {
+                try { File.Delete(existing[i]); } catch { }
+            }
+
+            double durationSec = pcm.Length / (OpenWakeWordEngine.SampleRate * 2.0);
+            return new WakeMissDumpResult(file, durationSec, maxScore, peakAbs, peakRms, peaksSummary);
+        }
+        catch
+        {
+            return null;
         }
     }
 

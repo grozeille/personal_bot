@@ -41,7 +41,7 @@ try {
     if (-not (Test-Path $exePath)) { throw "Binaire introuvable : $exePath" }
 
     Write-Host "==> 3/4 Copie de MuseTablet.exe vers ${TabletUser}@${TabletHost}..." -ForegroundColor Cyan
-    scp -i $SshKey -o StrictHostKeyChecking=no -o ConnectTimeout=6 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 $exePath "${TabletUser}@${TabletHost}:C:/Users/${TabletUser}/MuseTablet/MuseTablet.new.exe"
+    scp -l 12000 -i $SshKey -o StrictHostKeyChecking=no -o ConnectTimeout=6 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 $exePath "${TabletUser}@${TabletHost}:C:/Users/${TabletUser}/MuseTablet/MuseTablet.new.exe"
     if ($LASTEXITCODE -ne 0) { throw "Echec du transfert SCP (tablette en veille ?)." }
 
     Write-Host "==> 4/4 Remplacement, regeneration guide.md et redemarrage sur la tablette..." -ForegroundColor Cyan
@@ -60,7 +60,8 @@ if (`$procs) {
 Move-Item -Force 'C:\Users\${TabletUser}\MuseTablet\MuseTablet.new.exe' `$exe
 `$dataDir = Join-Path `$env:LOCALAPPDATA 'MuseTablet'
 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path `$dataDir 'guide.md')
-Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path `$dataDir 'muse.log')
+`$logFile = Join-Path `$dataDir 'muse.log'
+if (Test-Path `$logFile) { Move-Item -Force `$logFile (Join-Path `$dataDir 'muse.prev.log') }
 
 if ($autoFlag) {
     `$wsh = New-Object -ComObject WScript.Shell

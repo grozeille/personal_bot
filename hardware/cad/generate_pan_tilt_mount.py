@@ -159,8 +159,9 @@ def build_piece1_socle_base() -> bd.Part:
             bd.Circle(drum_inner_r)
         bd.extrude(amount=z_top - base_flange_h + 1.0, mode=bd.Mode.SUBTRACT)
 
-        # 5) Berceau interne du servo Pan MG996R (axe Z à X=0, Y=0, corps vers -Y)
-        servo_cy = -(SERVO_LEN / 2.0 - SERVO_SHAFT_OFFSET)  # -10.7 mm
+        # 5) Berceau interne du servo Pan MG996R (axe Z à X=0, Y=0, corps vers +Y)
+        #    -> la face arbre / sortie câble (Y = -10,2 mm) fait face directement au tunnel arrière -Y !
+        servo_cy = +(SERVO_LEN / 2.0 - SERVO_SHAFT_OFFSET)  # +10.7 mm
         cradle_w = SERVO_WID + 15.0                         # 35.8 mm
         cradle_l = SERVO_LEN + 2.0 * 11.5                   # 64.8 mm
 
@@ -176,28 +177,28 @@ def build_piece1_socle_base() -> bd.Part:
                 bd.Rectangle(SERVO_WID, SERVO_LEN)
         bd.extrude(amount=z_top, mode=bd.Mode.SUBTRACT)
 
-        # Dégagement câble sous le servo + tunnel toit pointu 45° sortant à l'ARRIÈRE (-Y)
+        # Dégagement câble face arbre (-Y, sortie à 10 mm du bas du moteur -> Z ≈ 21,8 mm)
+        # + tunnel toit pointu 45° sortant à l'ARRIÈRE (-Y) : murs Z=6,5..21,0, faîtage Z=29,0 mm
         with bd.BuildSketch(bd.Plane.XY.offset(base_flange_h)):
-            with bd.Locations((0, -34.0)):
-                bd.Rectangle(18.0, 26.0)
-        bd.extrude(amount=10.5, mode=bd.Mode.SUBTRACT)
+            with bd.Locations((0, -25.5)):
+                bd.Rectangle(18.0, 33.0)
+        bd.extrude(amount=14.5, mode=bd.Mode.SUBTRACT)
 
         with bd.BuildSketch(bd.Plane.XZ):
-            with bd.Locations((0, 11.5)):
-                bd.Polygon((-9.0, -5.0), (9.0, -5.0), (9.0, 2.0), (0.0, 9.0), (-9.0, 2.0))
+            bd.Polygon((-8.0, base_flange_h), (8.0, base_flange_h), (8.0, 21.0), (0.0, 29.0), (-8.0, 21.0))
         bd.extrude(amount=75.0, dir=(0, -1, 0), mode=bd.Mode.SUBTRACT)
 
         # 6) 4 trous oblongs radiaux du Lazy Susan
         ls_cut = make_ls_corner_slots(slot_depth=top_flange_h + 15.0, cbore_depth=0.0)
         bd.insert(ls_cut.move(bd.Location((0, 0, z_top - top_flange_h - 12.0))), mode=bd.Mode.SUBTRACT)
 
-        # 7) 4 trous pilotes M3 (Ø2.9 mm) pour visser les oreilles du MG996R
+        # 7) 4 trous pilotes M3 (Ø2.9 mm, prof. 12 mm -> pont plein 6 mm au-dessus du tunnel à X=±5)
         for sx in (-1, 1):
             for sy in (-1, 1):
                 hx = sx * (SERVO_EAR_HOLE_WID / 2.0)
                 hy = servo_cy + sy * (SERVO_EAR_HOLE_LEN / 2.0)
-                with bd.Locations((hx, hy, z_ear_bottom - 14.0)):
-                    bd.Cylinder(radius=1.45, height=15.0,
+                with bd.Locations((hx, hy, z_ear_bottom - 12.0)):
+                    bd.Cylinder(radius=1.45, height=13.0,
                                 align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
                                 mode=bd.Mode.SUBTRACT)
 
@@ -240,8 +241,8 @@ def build_piece2_plateau_bras() -> bd.Part:
     cradle_x_min = TILT_BACK_WALL_X       # -30.2 mm
     cradle_x_max = TILT_EAR_X             # +6.0 mm
     cradle_depth = cradle_x_max - cradle_x_min  # 36.2 mm
-    cradle_z_bot = tilt_cz - (SERVO_WID / 2.0 + 7.0)  # 104.6 mm
-    cradle_z_top = tilt_cz + (SERVO_WID / 2.0 + 7.0)  # 139.4 mm
+    cradle_z_bot = tilt_cz - (SERVO_WID / 2.0 + 10.0)  # 101.6 mm (marge épaisse sous canal câble bas)
+    cradle_z_top = tilt_cz + (SERVO_WID / 2.0 + 7.0)   # 139.4 mm
 
     with bd.BuildPart() as p2:
         # 1) Plateau carré 98x98 (coins arrondis R=7)
@@ -249,33 +250,25 @@ def build_piece2_plateau_bras() -> bd.Part:
             bd.RectangleRounded(top_sq, top_sq, radius=7.0)
         bd.extrude(amount=plate_t)
 
-        # 2) Colonne arrière profilée : s'arrête proprement SOUS le berceau (Z = cradle_z_bot + 1)
-        #    -> la face droite (+X) du berceau Tilt reste 100 % DÉGAGÉE pour glisser le MG996R !
-        #    Overhang arrière ≤ 18° -> impression sans support.
-        with bd.BuildSketch(bd.Plane.YZ):
+        # 2) Colonne arrière profilée : EXACTEMENT alignée en X sur toute la largeur du berceau Tilt
+        #    (X ∈ [cradle_x_min, cradle_x_max] = [-30.2, +6.0], largeur 36.2 mm — 0 décrochage !)
+        #    + gousset d'épaule PLEINE LARGEUR (36.2 mm) intégré en pente ~45° (0 porte-à-faux, 0 support !)
+        #    Les 4 trous Lazy Susan (±37..±43) restent 100 % libres !
+        with bd.BuildSketch(bd.Plane.YZ.offset(cradle_x_min)):
             bd.Polygon(
                 (-48.5, plate_t - 0.5),   # Base arrière
                 (-31.0, plate_t - 0.5),   # Base avant (dégage largement le coupleur central Y=0 !)
-                (-41.0, 34.0),            # Retrait rapide sous le débattement de la tablette à -45°
-                (-41.0, cradle_z_bot + 1.0),
+                (-41.0, 34.0),            # Retrait sous le débattement de la tablette à -45°
+                (-41.0, 68.0),            # Début du gousset d'épaule pleine largeur (pente ~45°)
+                (-7.0, cradle_z_bot + 1.0),   # Sous le berceau Tilt (100 % porté sans cisaillement)
                 (-56.0, cradle_z_bot + 1.0),
                 (-58.0, 48.0),            # Dos profilé
             )
-        bd.extrude(amount=spine_half_w, both=True)
+        bd.extrude(amount=cradle_depth)
 
-        # 2b) Gousset d'épaule renforçant le dessous avant du berceau Tilt
-        #     (déporté côté gauche X ∈ [-30.2, -16.2] et strictement ≤ cradle_z_bot !)
-        with bd.BuildSketch(bd.Plane.YZ.offset(cradle_x_min)):
-            bd.Polygon(
-                (-41.5, 84.0),
-                (-10.0, cradle_z_bot + 0.5),
-                (-41.5, cradle_z_bot + 0.5),
-            )
-        bd.extrude(amount=14.0)
-
-        # 3) Renforts latéraux triangulaires bas (restent sous Z=26 mm pour libérer le bas à -45° !)
-        for sx in (-1, 1):
-            with bd.BuildSketch(bd.Plane.YZ.offset(sx * (spine_half_w - 3.0))):
+        # 3) Renforts latéraux triangulaires bas (alignés sur les 2 flancs de la colonne, sous Z=26 mm)
+        for rx in (cradle_x_min + 3.0, cradle_x_max - 3.0):
+            with bd.BuildSketch(bd.Plane.YZ.offset(rx)):
                 bd.Polygon(
                     (-48.5, plate_t - 0.5),
                     (-18.0, plate_t - 0.5),
@@ -287,7 +280,7 @@ def build_piece2_plateau_bras() -> bd.Part:
         # 4) Berceau horizontal du servo Tilt (X ∈ [TILT_BACK_WALL_X, TILT_EAR_X])
         #    Face d'appui oreilles DEAD FLUSH et 100 % OUVERTE à X = +6.0 mm !
         cradle_y_min = tilt_cy - (SERVO_LEN / 2.0 + 11.5)  # -55.1 mm (ancré sur la colonne -56)
-        cradle_y_max = tilt_cy + (SERVO_LEN / 2.0 + 11.5)  # +9.7 mm (couvre oreille avant +2.05)
+        cradle_y_max = tilt_cy + (SERVO_LEN / 2.0 + 13.5)  # +11.7 mm (laisse 5,5 mm plein devant poche câble 8 mm)
         cradle_l = cradle_y_max - cradle_y_min
         cradle_cy = 0.5 * (cradle_y_min + cradle_y_max)
         cradle_h = cradle_z_top - cradle_z_bot
@@ -303,11 +296,25 @@ def build_piece2_plateau_bras() -> bd.Part:
                 bd.Rectangle(SERVO_LEN, SERVO_WID)
         bd.extrude(amount=-(SERVO_H_BELOW_EAR + 1.0), mode=bd.Mode.SUBTRACT)
 
-        # Passage câble arrière du MG996R (sort de la poche vers -Y dans la goulotte de la colonne !)
+        # Poche avant sortie câble + pliure 8,0 mm devant la face arbre du MG996R (Y_front = -1,8 mm)
+        # X ∈ [-22, -10] (couvre sortie câble à X = -14,2 mm), Y ∈ [-2,5 ; +6,2], Z ∈ [106,5 ; 126,5]
+        with bd.Locations((-16.0, 1.85, 116.5)):
+            bd.Box(12.0, 8.7, 20.0, mode=bd.Mode.SUBTRACT)
+
+        # Canal inférieur le long du bas du moteur (-Z) jusqu'à la sortie arrière
+        # X ∈ [-22, -10], Y ∈ [-67,7 ; +6,2], Z ∈ [106,5 ; 112,5] (jeu 5,1 mm sous le moteur)
+        with bd.Locations((-16.0, -30.75, 109.5)):
+            bd.Box(12.0, 73.9, 6.0, mode=bd.Mode.SUBTRACT)
+
+        # Passage câble arrière du MG996R aligné avec le canal bas (Z ∈ [106,5 ; 116,5], X ∈ [-22, -10])
         with bd.BuildSketch(bd.Plane.XZ.offset(-tilt_cy)):
-            with bd.Locations((-16.0, tilt_cz)):
-                bd.RectangleRounded(12.0, 12.0, radius=3.0)
+            with bd.Locations((-16.0, 111.5)):
+                bd.RectangleRounded(12.0, 10.0, radius=2.5)
         bd.extrude(amount=45.0, dir=(0, -1, 0), mode=bd.Mode.SUBTRACT)
+
+        # Rainure horizontale arrière de renvoi vers la goulotte verticale centrale (X ∈ [-22, +5,5])
+        with bd.Locations((-8.25, -54.0, 111.5)):
+            bd.Box(27.5, 6.0, 10.0, mode=bd.Mode.SUBTRACT)
 
         # Trou pivot coaxial M4 dans la paroi gauche (double appui avec la pièce 3 !)
         with bd.Locations((TILT_BACK_WALL_X - 1.0, TILT_Y, tilt_cz)):
@@ -316,27 +323,36 @@ def build_piece2_plateau_bras() -> bd.Part:
                             align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
                             mode=bd.Mode.SUBTRACT)
 
-        # 4 trous pilotes M3 sur la bride +X du berceau Tilt (MG996R, 100 % dégagés !)
+        # 4 trous pilotes M3 sur la bride +X du berceau Tilt (prof. 12 mm -> 4 mm plein avant le canal câble)
         for sy in (-1, 1):
             for sz in (-1, 1):
                 hy = tilt_cy + sy * (SERVO_EAR_HOLE_LEN / 2.0)
                 hz = tilt_cz + sz * (SERVO_EAR_HOLE_WID / 2.0)
                 with bd.Locations((cradle_x_max + 0.5, hy, hz)):
                     with bd.Locations(bd.Rotation(0, 90, 0)):
-                        bd.Cylinder(radius=1.45, height=16.0,
+                        bd.Cylinder(radius=1.45, height=12.5,
                                     align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MAX),
                                     mode=bd.Mode.SUBTRACT)
 
-        # 5) Goulotte passe-câble verticale à l'ARRIÈRE de la colonne (pour cacher le fil du Tilt)
+        # 5) Goulotte passe-câble verticale à l'ARRIÈRE de la colonne (centrée sur la colonne X = -12,1 mm)
+        #    puis tunnel en bas de colonne + rigole sur le plateau -> trou central côté -X DANS le Ø 54 mm
+        #    du Lazy Susan (zéro câble qui traîne dehors et zéro traction lors des rotations Pan !)
+        spine_cx = 0.5 * (cradle_x_min + cradle_x_max)  # -12.1 mm
         with bd.BuildSketch(bd.Plane.XZ.offset(56.0)):
-            with bd.Locations((0, 62.0)):
+            with bd.Locations((spine_cx, 62.0)):
                 bd.RectangleRounded(11.0, 98.0, radius=3.0)
         bd.extrude(amount=10.0, dir=(0, -1, 0), mode=bd.Mode.SUBTRACT)
-        # Fenêtre basse de sortie câble derrière le plateau
-        with bd.BuildSketch(bd.Plane.XY.offset(plate_t - 2.0)):
-            with bd.Locations((0, -47.0)):
-                bd.Rectangle(11.0, 14.0)
-        bd.extrude(amount=18.0, mode=bd.Mode.SUBTRACT)
+        # Tunnel traversant le bas de la colonne (Y = -56 -> -30, Z = 5..15) vers le centre du plateau
+        with bd.Locations((-16.5, -43.0, 10.0)):
+            bd.Box(12.0, 28.0, 10.0, mode=bd.Mode.SUBTRACT)
+        # Rigole sur la face haute du plateau (Z = 5..9, reste 5 mm plein dessous) jusqu'au trou central -X
+        with bd.Locations((-19.5, -18.0, 7.5)):
+            bd.Box(7.5, 36.0, 5.0, mode=bd.Mode.SUBTRACT)
+        # Trou de descente dans le Ø 54 mm du Lazy Susan (aligné avec le passage câbles -X du couvercle !)
+        with bd.BuildSketch(bd.Plane.XY.offset(-1.0)):
+            with bd.Locations((-19.5, 0.0)):
+                bd.SlotOverall(16.0, 7.5, rotation=90)
+        bd.extrude(amount=plate_t + 2.0, mode=bd.Mode.SUBTRACT)
 
         # 6) 4 trous oblongs de fixation Lazy Susan (lamés dessus pour têtes de vis)
         ls_cut = make_ls_corner_slots(slot_depth=plate_t + 2.0, cbore_depth=3.5, cbore_w=9.2)
@@ -517,6 +533,10 @@ def build_mg996r_dummy() -> bd.Part:
                                 align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
                                 mode=bd.Mode.SUBTRACT)
 
+        # Sortie câble 3 fils côté arbre (+Y_local = +10,2 mm) à Z = 10,0 mm du bas du moteur (longueur pliure 7 mm)
+        with bd.Locations((0.0, body_cy + body_l / 2.0 + 3.5, 10.0)):
+            bd.Box(5.0, 7.0, 2.4)
+
     return srv.part
 
 
@@ -532,10 +552,12 @@ def check_pitch_clearance() -> None:
         if z <= 34.0:
             t = (z - P2_PLATE_T) / (34.0 - P2_PLATE_T)
             return -31.0 + t * (-41.0 - (-31.0))
-        if z <= 96.0:
+        if z <= 68.0:
             return -41.0
-        t = (z - 96.0) / (TILT_Z_LOCAL + 17.0 - 96.0)
-        return -41.0 + t * (-16.0 - (-41.0))
+        if z <= 102.6:
+            t = (z - 68.0) / (102.6 - 68.0)
+            return -41.0 + t * (-7.0 - (-41.0))
+        return -7.0
 
     min_z = 999.0
     min_spine_gap = 999.0
@@ -594,19 +616,26 @@ def main() -> None:
     export_part(p3_print, "piece3_support_ulanzi")
 
     # Assemblage complet (pour contrôle visuel & export STEP dans FreeCAD)
-    ls_dummy = (
-        bd.Cylinder(radius=47.5, height=LS_HEIGHT, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
-        - bd.Cylinder(radius=LS_INNER_HOLE / 2.0, height=LS_HEIGHT + 2, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).translate((0, 0, -1))
-    ).translate((0, 0, Z_BASE_TOP))
+    with bd.BuildPart() as ls_bp:
+        with bd.BuildSketch(bd.Plane.XY.offset(Z_BASE_TOP)):
+            bd.RectangleRounded(LS_OUTER, LS_OUTER, radius=3.0)
+            bd.Circle(LS_INNER_HOLE / 2.0, mode=bd.Mode.SUBTRACT)
+            for sx in (-1, 1):
+                for sy in (-1, 1):
+                    with bd.Locations((sx * 40.0, sy * 40.0)):
+                        bd.Circle(2.3, mode=bd.Mode.SUBTRACT)
+        bd.extrude(amount=LS_HEIGHT)
+    ls_dummy = ls_bp.part
     ls_dummy.label = "ref_lazy_susan_4po"
 
     # Gabarits MG996R placés aux positions EXACTES de montage
+    # Pan tourné 180° : arbre toujours à (0,0), sortie câble côté -Y dans le tunnel arrière !
     mg_pan_z = 42.0 - SERVO_H_BELOW_EAR  # = 11.8 mm (oreilles posées à Z=42.0, disque à 60.1 mm)
-    mg_pan = build_mg996r_dummy().translate((0, 0, mg_pan_z))
+    mg_pan = build_mg996r_dummy().rotate(bd.Axis.Z, 180).translate((0, 0, mg_pan_z))
     mg_pan.label = "ref_MG996R_pan"
 
     # Tilt MG996R couché : local +Z -> global +X (arbre vers la droite +X),
-    # local Y -> global Y (corps vers -Y arrière), fond à X = TILT_POCKET_BACK_X (-24.2 mm),
+    # local Y -> global Y (face arbre / câble vers +Y), fond à X = TILT_POCKET_BACK_X (-24.2 mm),
     # oreilles à X = TILT_EAR_X (+6.0 mm), disque à X = TILT_HORN_FACE_X (+24.1 mm).
     mg_tilt = (
         build_mg996r_dummy()
@@ -624,6 +653,15 @@ def main() -> None:
         (0, TILT_Y + TILT_BACK_CLEAR + ULANZI_BACK_THICK + TABLET_T / 2.0, Z_LS_TOP + TILT_Z_LOCAL)
     )
     tablet_ref.label = "ref_dell_venue_8_pro"
+
+    for name, a, b in [
+        ("Piece1 vs MG_Pan", p1, mg_pan),
+        ("Piece2 vs MG_Tilt", p2_asm, mg_tilt),
+        ("Piece3 vs Piece2", p3_asm, p2_asm),
+    ]:
+        inter = a & b
+        vol = sum(s.volume for s in inter.solids()) if inter else 0.0
+        print(f"OVERLAP {name}: {vol:.2f} mm^3")
 
     asm = bd.Compound(children=[p1, mg_pan, ls_dummy, p2_asm, mg_tilt, p3_asm, tablet_ref])
     bd.export_step(asm, str(OUT_DIR / "assemblage_complet.step"))

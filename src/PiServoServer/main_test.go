@@ -108,53 +108,83 @@ func TestPulseConversionCentreEtLimites(t *testing.T) {
 	_ = time.Millisecond // tickInterval déjà couvert indirectement
 }
 
-// Après 3 minutes sans commande, la cible doit revenir au repos actif
-// (Pan 0°, Tilt +20°) une seule fois, et une commande récente l'empêche.
-func TestIdleReturnsToRestAfter3Minutes(t *testing.T) {
+// Éveillée, la tête conserve sa pose Pan+Tilt indéfiniment (aucun retour auto).
+// En sommeil uniquement, après 3 min sans commande, retour à (Pan 0°, Tilt 0°).
+func TestIdleKeepsPoseWhileAwake_AndReturnsToZeroOnlyWhenSleeping(t *testing.T) {
 	now := time.Now()
-	m := &motionState{
+	awake := &motionState{
 		current: pose{Yaw: 30, Pitch: -10},
 		target:  pose{Yaw: 30, Pitch: -10},
-		track:   []keyframe{{t: 0, pose: pose{Yaw: 30, Pitch: -10}}},
-		lastCmd: now.Add(-4 * time.Minute),
+		lastCmd: now.Add(-2 * time.Hour),
 	}
-	if !m.checkIdle(now) {
-		t.Fatalf("checkIdle après 4 min: retour au repos non déclenché")
+	if awake.checkIdle(now) {
+		t.Fatalf("checkIdle éveillée après 2 h: ne doit pas ramener la tête au repos")
 	}
-	if m.target != restPose || len(m.track) != 0 {
-		t.Fatalf("après idle: target=%+v track=%d, want repos sans piste", m.target, len(m.track))
+	if awake.target != (pose{Yaw: 30, Pitch: -10}) {
+		t.Fatalf("pose éveillée modifiée: %+v, want {Yaw:30 Pitch:-10}", awake.target)
 	}
-	if m.checkIdle(now) {
+
+	awake.lastCmd = now.Add(-10 * time.Minute)
+	if awake.checkIdle(now) {
+		t.Fatalf("checkIdle éveillée après 10 min: ne doit pas déclencher")
+	}
+
+	// Déjà éveillée : setSleepMode(false) ne doit pas toucher la pose courante.
+	awake.target = pose{Yaw: -35, Pitch: 12}
+	awake.setSleepMode(false, now)
+	if awake.sleepMode || awake.target != (pose{Yaw: -35, Pitch: 12}) {
+		t.Fatalf("setSleepMode(false) alors que déjà éveillée: target=%+v, want {Yaw:-35 Pitch:12}", awake.target)
+	}
+
+	// Passage en sommeil : retour immédiat à (0, 0, 0), et checkIdle y ramène après 4 min.
+	awake.setSleepMode(true, now)
+	if !awake.sleepMode || awake.target != (pose{Yaw: 0, Pitch: 0, Roll: 0}) {
+		t.Fatalf("sleep=true: target=%+v, want {0 0 0}", awake.target)
+	}
+	awake.target = pose{Yaw: 40, Pitch: 25}
+	awake.track = []keyframe{{t: 0, pose: pose{Yaw: 40, Pitch: 25}}}
+	awake.lastCmd = now.Add(-4 * time.Minute)
+	if !awake.checkIdle(now) {
+		t.Fatalf("checkIdle en sommeil après 4 min: retour à 0°/0° non déclenché")
+	}
+	if awake.target != (pose{Yaw: 0, Pitch: 0, Roll: 0}) || len(awake.track) != 0 {
+		t.Fatalf("après idle sommeil: target=%+v track=%d, want 0/0 sans piste", awake.target, len(awake.track))
+	}
+	if awake.checkIdle(now) {
 		t.Fatalf("second checkIdle immédiat: ne doit pas redéclencher")
 	}
 
-	recent := &motionState{target: pose{Yaw: 20}, lastCmd: now.Add(-time.Minute)}
-	if recent.checkIdle(now) {
-		t.Fatalf("checkIdle après 1 min: déclenchement prématuré")
+	// Réveil depuis le sommeil : relève le Pitch à +20° en préservant le Yaw.
+	awake.setSleepMode(false, now)
+	if awake.sleepMode || awake.target != (pose{Yaw: 0, Pitch: restPose.Pitch, Roll: 0}) {
+		t.Fatalf("sleep=false (yaw=0): target=%+v, want {0 20 0}", awake.target)
 	}
-	if recent.target != (pose{Yaw: 20}) {
-		t.Fatalf("cible modifiée prématurément: %+v", recent.target)
+	awake.setSleepMode(true, now)
+	awake.target = pose{Yaw: -25, Pitch: 0}
+	awake.setSleepMode(false, now)
+	if awake.sleepMode || awake.target != (pose{Yaw: -25, Pitch: restPose.Pitch, Roll: 0}) {
+		t.Fatalf("sleep=false (yaw=-25): target=%+v, want {-25 20 0}", awake.target)
 	}
 }
 
-// Mode sommeil : le repos devient pitch 0° (et le retour auto d'inactivité
-// y ramène), le réveil restaure le repos actif pitch +20°.
+// Mode sommeil : le repos devient (0°, 0°) et le réveil relève le pitch à +20°
+// tout en préservant le yaw courant.
 func TestSleepModeRestPose(t *testing.T) {
 	now := time.Now()
-	m := &motionState{current: restPose, target: restPose, lastCmd: now}
+	m := &motionState{current: restPose, target: pose{Yaw: 18, Pitch: 28}, lastCmd: now}
 
 	m.setSleepMode(true, now)
 	if !m.sleepMode || m.target != (pose{Yaw: 0, Pitch: 0, Roll: 0}) {
-		t.Fatalf("sleep=true: target=%+v, want pitch 0", m.target)
+		t.Fatalf("sleep=true: target=%+v, want 0/0/0", m.target)
 	}
-	// En sommeil, une pose manuelle puis 3 min d'inactivité ramènent à pitch 0, pas +20.
+	// En sommeil, une pose manuelle puis 3 min d'inactivité ramènent à (0°, 0°).
 	m.target = pose{Yaw: 40, Pitch: 25}
 	m.lastCmd = now.Add(-4 * time.Minute)
 	if !m.checkIdle(now) {
 		t.Fatalf("checkIdle en sommeil: retour non déclenché")
 	}
 	if m.target != (pose{Yaw: 0, Pitch: 0, Roll: 0}) {
-		t.Fatalf("repos sommeil=%+v, want pitch 0", m.target)
+		t.Fatalf("repos sommeil=%+v, want 0/0/0", m.target)
 	}
 
 	m.setSleepMode(false, now)

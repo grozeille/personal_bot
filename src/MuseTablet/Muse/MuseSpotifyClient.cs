@@ -1855,8 +1855,9 @@ internal sealed class MuseSpotifyClient : IDisposable
               .title { font-size: 20px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
               .sub { font-size: 14px; color: #9ecbb0; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
               .status { font-size: 12.5px; color: #7be8a2; margin-top: 4px; }
-              .controls { display: flex; gap: 10px; align-items: center; margin-top: 8px; flex-wrap: nowrap; }
-              .vol-controls { display: flex; gap: 10px; align-items: center; margin-top: 8px; flex-wrap: nowrap; }
+              .controls-wrap { display: flex; flex-direction: row; align-items: center; gap: 14px; margin-top: 8px; flex-wrap: wrap; }
+              .controls { display: flex; gap: 10px; align-items: center; flex-wrap: nowrap; }
+              .vol-controls { display: flex; gap: 8px; align-items: center; flex-wrap: nowrap; }
               .vol-controls button { padding: 8px 13px; font-size: 15px; }
               .btn-exit-fs {
                 display: none; margin-top: 18px; align-self: flex-start;
@@ -1900,8 +1901,11 @@ internal sealed class MuseSpotifyClient : IDisposable
               body.fullscreen .status {
                 font-size: 15px; margin-top: 12px;
               }
+              body.fullscreen .controls-wrap {
+                flex-direction: column; align-items: flex-start; gap: 14px; margin-top: 22px;
+              }
               body.fullscreen .controls {
-                margin-top: 22px; gap: 14px;
+                gap: 14px;
               }
               body.fullscreen .controls button {
                 padding: 16px 22px; font-size: 22px; border-radius: 18px;
@@ -1910,7 +1914,7 @@ internal sealed class MuseSpotifyClient : IDisposable
                 min-width: 96px; font-size: 26px;
               }
               body.fullscreen .vol-controls {
-                margin-top: 14px; gap: 14px;
+                gap: 14px;
               }
               body.fullscreen .vol-controls button {
                 padding: 14px 20px; font-size: 22px; border-radius: 18px;
@@ -1994,15 +1998,17 @@ internal sealed class MuseSpotifyClient : IDisposable
                 <div class="title" id="title">{{initialTitleHtml}}</div>
                 <div class="sub" id="sub">{{initialSubHtml}}</div>
                 <div class="status" id="status">{{initialStatusHtml}}</div>
-                <div class="controls">
-                  <button onclick="prevTrack()">⏮</button>
-                  <button class="btn-play" id="btnPlay" onclick="togglePlay()">▶</button>
-                  <button onclick="nextTrack()">⏭</button>
-                </div>
-                <div class="vol-controls">
-                  <button onclick="changeVol(-0.08)">🔉</button>
-                  <span class="vol-pill" id="volLabel">{{clampedInitVol}} %</span>
-                  <button onclick="changeVol(0.08)">🔊</button>
+                <div class="controls-wrap">
+                  <div class="controls">
+                    <button onclick="prevTrack()">⏮</button>
+                    <button class="btn-play" id="btnPlay" onclick="togglePlay()">▶</button>
+                    <button onclick="nextTrack()">⏭</button>
+                  </div>
+                  <div class="vol-controls">
+                    <button onclick="changeVol(-0.08)">🔉</button>
+                    <span class="vol-pill" id="volLabel">{{clampedInitVol}} %</span>
+                    <button onclick="changeVol(0.08)">🔊</button>
+                  </div>
                 </div>
                 <button class="btn-exit-fs" id="btnExitFs" onclick="setFullscreen(false)">← Voir les playlists &amp; histoires</button>
               </div>

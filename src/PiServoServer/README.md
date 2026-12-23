@@ -20,18 +20,16 @@ l'instant **libre, débranché du PCA9685** (anciennement canal 0). Quand il
 sera remonté en Tilt, affecter `tiltCfg` au canal choisi avec
 `usPerDeg = 2000/270` et le canal correspondant dans `main.go`.
 
-**Repos automatique** : après **3 minutes sans commande de tête**
-(pose ou piste ; le ping ne compte pas), le serveur ramène doucement la
-tête au repos actif **Pan 0°, Tilt +20°** et y reste. Le serveur démarre
-aussi directement sur ce repos. Le repos « sommeil » (pitch 0°) se
-commande explicitement (`head.move` pitch=0 ou le geste `sleep` côté
-tablette) — il sera alors remplacé par le repos actif au bout de
-3 minutes sans commande, **sauf** si la tablette a signalé le sommeil
-avec `{"sleep":true}` : la tête tient alors le repos sommeil
-**(Pan 0°, Tilt 0°**, moteur sans couple de maintien relevé) tant que
-l'inactivité dure, et `{"sleep":false}` au réveil ramène au repos
-actif (Pan 0°, Tilt +20°). La tablette envoie ces commandes
-automatiquement quand son visage passe en mode sommeil / se réveille.
+**Maintien de pose & sommeil** : le serveur démarre sur **Pan 0°, Tilt +20°**.
+Tant que Patate est **éveillée** (`sleepMode = false`), elle **conserve sa
+dernière pose Pan + Tilt indéfiniment** (aucun retour automatique après
+inactivité). Le retour à zéro **(Pan 0°, Tilt 0°**, moteur sans couple de
+maintien relevé) se déclenche uniquement en mode **sommeil** (`{"sleep":true}`
+envoyé par la tablette quand elle s'endort, ou geste `sleep`). En mode sommeil,
+toute pose manuelle finit par revenir à `(0°, 0°)` après 3 minutes sans
+commande. Au réveil (`{"sleep":false}` depuis le sommeil), le Tilt remonte à
+`+20°` tout en préservant le Yaw courant ; un `{"sleep":false}` reçu alors que
+Patate est déjà éveillée ne modifie pas sa pose.
 
 ## Mouvement doux
 

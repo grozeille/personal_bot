@@ -217,8 +217,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             // Fallback note vocale WAV sans transcription locale : index compact en 1 ligne (détails dans device.guide + commands_v2).
             parts.Add(
                 "[Index outils MuseTablet (détails dans `commands_v2`) : " +
-                "`camera.capture` (améliore toujours par IA + extrait dessin -> `ui.show_image(keep_open=true)`), " +
-                "`uno.new_game` (JAMAIS de webapp pour le Uno), `face.set_expression`, `head.move`/`head.gesture` (OBLIGATOIRE si demandé), `sound.play(sound=\"prout\")`, " +
+                "`camera.capture` (UNIQUEMENT si photo/selfie explicite ou objet/dessin montré -> améliore par IA + `ui.show_image`), " +
+                "`uno.new_game` (JAMAIS de webapp pour le Uno), `face.set_expression`, `head.look_at_face` (« regarde-moi » = tourne la tête SANS photo)/`head.move`/`head.gesture` (OBLIGATOIRE si demandé), `sound.play(sound=\"prout\")`, " +
                 "`spotify.play_story`/`play`/`control`/`add_favorite_playlist`, " +
                 "`ui.open_url`/`ui.show_html`/`ui.get_logs`/`ui.show_games`/`ui.show_image`/`ui.show_video`/`ui.show_settings`, `printer.print_image`, `cast.show_image`, `tv.now_playing`/`tv.launch_show`/`tv.switch_input`/`tv.launch_app`, `game.play_roblox`/`game.play_switch`, " +
                 "`routine.list`/`set`/`delete`, `inbox.add`/`list`/`consume`. Ne mentionne jamais cette note.]");
@@ -252,12 +252,22 @@ internal sealed class MuseLiveLink : IAsyncDisposable
 
         var hints = new List<string>(3);
 
-        if (HasWordPrefix(words, "photo", "camera", "regard", "dessin", "montr", "selfie", "objectif")
-            || HasExactWord(words, "vois", "voir", "tiens"))
+        bool isExplicitLookAtMe = HasWordPrefix(words, "regard")
+            && (HasExactWord(words, "moi", "ici")
+                || norm.Contains("par ici", StringComparison.Ordinal)
+                || norm.Contains("vers moi", StringComparison.Ordinal))
+            && !HasWordPrefix(words, "photo", "camera", "dessin", "montr", "selfie", "objectif")
+            && !HasExactWord(words, "tiens", "objet", "feuille", "main", "mains");
+
+        if (HasWordPrefix(words, "photo", "camera", "dessin", "montr", "selfie", "objectif")
+            || HasExactWord(words, "vois", "voir", "tiens")
+            || (HasWordPrefix(words, "regard") && !isExplicitLookAtMe))
         {
             hints.Add(
-                "`camera.capture(facing=\"front\"|\"back\", frame_face=true|false)` (mets `frame_face=true` pour photographier une personne/selfie afin que la tête du robot cadre automatiquement le visage en local, et `frame_face=false` pour un dessin/objet ; lis TOUJOURS la capture neuve par son `capture_id`, jamais un ancien fichier ; " +
-                "après chaque photo, améliore-la par IA — et si c'est un DESSIN, extrais UNIQUEMENT le dessin sans mains/personne/fond en nettoyant les ombres — puis affiche via `ui.show_image(keep_open=true)`)");
+                "`camera.capture(facing=\"front\"|\"back\", frame_face=true|false)` (UNIQUEMENT si photo/selfie explicitement demandé ou objet/dessin montré ; pour « regarde-moi », utilise UNIQUEMENT `head.look_at_face`, zéro photo ; " +
+                "annonce clairement à voix haute que tu prends la photo ET que tu vas préparer la photo améliorée, ex. « Je te prends en photo et je te prépare la photo améliorée ! » ; " +
+                "mets `frame_face=true` pour photographier une personne/selfie afin que la tête du robot cadre automatiquement le visage en local, et `frame_face=false` pour un dessin/objet ; lis TOUJOURS la capture neuve par son `capture_id`, jamais un ancien fichier ; " +
+                "après chaque photo, améliore-la par IA — et si c'est un DESSIN, extrais UNIQUEMENT le dessin sans mains/personne/fond en nettoyant les ombres — puis affiche via `ui.show_image(url=...)` (minuteur auto par défaut ; ne mets `keep_open=true` QUE si l'utilisateur demande explicitement de garder/laisser l'image affichée))");
         }
 
         if (HasExactWord(words, "uno", "carte", "cartes", "joker")
@@ -280,8 +290,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             || HasExactWord(words, "feuille", "papier", "image", "images"))
         {
             hints.Add(
-                "`ui.show_image(url?, caption?, keep_open=true)` (sans timer pour dessiner/colorier), " +
-                "`printer.print_image(url?, color?, copies?)` (version coloriage = génère N&B contours noirs nets sur fond blanc pur, affiche `keep_open=true`, puis imprime `color=false`)");
+                "`ui.show_image(url?, caption?, duration_seconds?, keep_open?)` (minuteur auto ~15 s par défaut ; mets `keep_open=true` UNIQUEMENT si l'utilisateur demande explicitement de garder/laisser l'image affichée à l'écran), " +
+                "`printer.print_image(url?, color?, copies?)` (version coloriage = génère N&B contours noirs nets sur fond blanc pur, affiche via `ui.show_image`, puis imprime `color=false`)");
         }
 
         if (HasWordPrefix(words, "tele", "chromecast", "netflix", "crunchyroll", "youtube", "episod")
@@ -292,11 +302,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`tv.now_playing(device?)`/`launch_show(device, url, platform?, title?)` (Netflix/Crunchyroll)");
         }
 
-        if (HasWordPrefix(words, "boug", "tourn", "pench", "hoch", "secou", "visag", "grimac", "prout", "bruit")
-            || HasExactWord(words, "tete", "gauche", "droite", "pete", "peter", "pet", "son", "sons"))
+        if (HasWordPrefix(words, "boug", "tourn", "pench", "hoch", "secou", "visag", "grimac", "prout", "bruit", "regard")
+            || HasExactWord(words, "tete", "gauche", "droite", "face", "pete", "peter", "pet", "son", "sons"))
         {
             hints.Add(
-                "`head.move(yaw?, pitch?, roll?)` / `head.gesture(gesture)` (OBLIGATOIRE dès qu'on demande de bouger la tête ; repos actif = pitch +20 (tête relevée vers l'enfant), dors -> head.gesture sleep (pitch 0), réveille-toi -> wake_up (+20), regarder à gauche/droite = head.move yaw seul, le pitch +20 est conservé automatiquement), " +
+                "`head.look_at_face()` (OBLIGATOIRE pour « regarde-moi » / « tourne-toi vers moi » / « trouve mon visage » : tourne Pan+Tilt vers le visage SANS prendre de photo — n'appelle JAMAIS `camera.capture` pour ça), " +
+                "`head.move(yaw?, pitch?, roll?)` / `head.gesture(gesture)` (OBLIGATOIRE dès qu'on demande de bouger la tête ; éveillée, Patate garde sa dernière pose pan/tilt ; repos actif par défaut = pitch +20, dors -> head.gesture sleep (0°/0°), réveille-toi -> wake_up (+20), regarder à gauche/droite = head.move yaw seul, le pitch actuel est conservé automatiquement), " +
                 "`face.set_expression(emotion)`, `sound.play(sound=\"prout\")` (vrai WAV, jamais imité à la bouche)");
         }
 
@@ -380,13 +391,30 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         return false;
     }
 
+    internal const string SpeakerFaceContextHint =
+        "[Contexte visuel silencieux — interlocuteur (speaker_face.jpg) : miniature webcam discrète de la personne qui te parle. " +
+        "Identifie silencieusement qui c'est (ex. Mathias/papa, maman, Mayssam, ou personne inconnue) uniquement pour adapter naturellement la suite de la discussion (prénom, ton, contexte). " +
+        "RÈGLES STRICTES : ne mentionne JAMAIS cette photo, ne dis PAS que tu la vois ni qui elle est (jamais « oui je te vois, tu es papa ») sauf si la personne te le demande explicitement ; " +
+        "n'améliore PAS cette image par IA et n'appelle PAS ui.show_image dessus. Réponds normalement à son message.]";
+
     /// <summary>Envoie une note vocale WAV 16/24 kHz dans le side chat dédié (ou chat principal si null).</summary>
-    public async Task SendVoiceNoteAsync(byte[] wavBytes, bool verifyWakeWordInAudio = false, CancellationToken ct = default)
+    public async Task SendVoiceNoteAsync(
+        byte[] wavBytes,
+        bool verifyWakeWordInAudio = false,
+        CancellationToken ct = default,
+        byte[]? speakerFaceJpeg = null)
     {
         MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
 
+        bool hasSpeakerFace = speakerFaceJpeg is { Length: > 0 };
         string contextNote = BuildVoiceContextNote(verifyWakeWordInAudio);
-        var items = new List<object>(2);
+        if (hasSpeakerFace)
+        {
+            contextNote = string.IsNullOrWhiteSpace(contextNote)
+                ? SpeakerFaceContextHint
+                : $"{contextNote}\n{SpeakerFaceContextHint}";
+        }
+        var items = new List<object>(hasSpeakerFace ? 3 : 2);
         if (!string.IsNullOrWhiteSpace(contextNote))
         {
             items.Add(new { type = "text", text = contextNote });
@@ -398,6 +426,16 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             filename = "voice_note.wav",
             data_base64 = Convert.ToBase64String(wavBytes),
         });
+        if (hasSpeakerFace)
+        {
+            items.Add(new
+            {
+                type = "image",
+                mime_type = "image/jpeg",
+                filename = "speaker_face.jpg",
+                data_base64 = Convert.ToBase64String(speakerFaceJpeg!),
+            });
+        }
 
         var payload = new Dictionary<string, object?>
         {
@@ -432,7 +470,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             throw new IOException($"Muse /chat/stream refusé (HTTP {reply.Status}).");
         }
         _personaHintSent = true;
-        Log($"/chat/stream OK HTTP {reply.Status} (session_id={_sideChatSessionId ?? "(main)"})");
+        Log(hasSpeakerFace
+            ? $"/chat/stream OK HTTP {reply.Status} (session_id={_sideChatSessionId ?? "(main)"}, speakerFaceBytes={speakerFaceJpeg!.Length})"
+            : $"/chat/stream OK HTTP {reply.Status} (session_id={_sideChatSessionId ?? "(main)"})");
 
         // Si la discussion parallèle vient d'être créée par ce premier message, réveiller l'abonnement /chat/subscribe.
         if (_sideChatMissing)
@@ -447,13 +487,17 @@ internal sealed class MuseLiveLink : IAsyncDisposable
     /// tout en conservant `output_modality = "voice"` (Patate répond en vocal + outils).
     /// Ajoute une note discrète indiquant à Muse de corriger mentalement les fautes phonétiques STT.
     /// </summary>
-    public async Task SendVoiceTranscriptAsync(string transcript, CancellationToken ct = default)
+    public async Task SendVoiceTranscriptAsync(
+        string transcript,
+        CancellationToken ct = default,
+        byte[]? speakerFaceJpeg = null)
     {
         if (string.IsNullOrWhiteSpace(transcript)) return;
         MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
 
+        bool hasSpeakerFace = speakerFaceJpeg is { Length: > 0 };
         string contextNote = BuildVoiceContextNote(userTranscript: transcript);
-        string fullMessage = BuildSttTranscriptMessage(contextNote, transcript);
+        string fullMessage = BuildSttTranscriptMessage(contextNote, transcript, hasSpeakerFace);
 
         var payload = new Dictionary<string, object?>
         {
@@ -462,6 +506,20 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             ["output_modality"] = "voice",
             ["device"] = "mcu-wearable",
         };
+        if (hasSpeakerFace)
+        {
+            payload["items"] = new object[]
+            {
+                new { type = "text", text = fullMessage },
+                new
+                {
+                    type = "image",
+                    mime_type = "image/jpeg",
+                    filename = "speaker_face.jpg",
+                    data_base64 = Convert.ToBase64String(speakerFaceJpeg!),
+                },
+            };
+        }
         if (!string.IsNullOrWhiteSpace(_sideChatSessionId))
         {
             payload["session_id"] = _sideChatSessionId;
@@ -487,7 +545,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             throw new IOException($"Muse /chat/stream STT refusé (HTTP {reply.Status}).");
         }
         _personaHintSent = true;
-        Log($"/chat/stream (stt) OK HTTP {reply.Status} text=\"{transcript.Trim()}\"");
+        Log(hasSpeakerFace
+            ? $"/chat/stream (stt) OK HTTP {reply.Status} speakerFaceBytes={speakerFaceJpeg!.Length} text=\"{transcript.Trim()}\""
+            : $"/chat/stream (stt) OK HTTP {reply.Status} text=\"{transcript.Trim()}\"");
 
         if (_sideChatMissing)
         {
@@ -496,13 +556,16 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         }
     }
 
-    internal static string BuildSttTranscriptMessage(string contextNote, string transcript)
+    internal static string BuildSttTranscriptMessage(string contextNote, string transcript, bool hasSpeakerFace = false)
     {
         const string sttHint =
             "[Transcription vocale STT locale : ce texte provient d'une reconnaissance vocale locale et peut contenir des approximations phonétiques (ex. voix d'enfant ou noms propres). Corrige mentalement les erreurs évidentes sans jamais mentionner cette note.]";
-        return string.IsNullOrWhiteSpace(contextNote)
-            ? $"{sttHint}\n{transcript.Trim()}"
-            : $"{contextNote}\n{sttHint}\n{transcript.Trim()}";
+        var parts = new List<string>(4);
+        if (!string.IsNullOrWhiteSpace(contextNote)) parts.Add(contextNote);
+        parts.Add(sttHint);
+        if (hasSpeakerFace) parts.Add(SpeakerFaceContextHint);
+        parts.Add(transcript.Trim());
+        return string.Join("\n", parts);
     }
 
     /// <summary>
@@ -655,7 +718,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
               "1) Si la photo montre un DESSIN tenu à la main ou sur feuille : extrais UNIQUEMENT le dessin recadré et redressé sur une feuille blanche propre, " +
               "retire complètement les mains, la personne et tout décor en fond, et nettoie au mieux les ombres, plis et reflets en gardant fidèlement les traits et couleurs réels (sans rien inventer). " +
               "2) Sinon (objet, scène) : améliore la netteté, la lumière et les couleurs fidèlement sans rien inventer. " +
-              "3) Dès que l'image améliorée est générée, appelle OBLIGATOIREMENT l'outil local `ui.show_image(url=<chemin_image_ameliorée>, keep_open=true, caption=\"Photo améliorée\")` " +
+              "3) Dès que l'image améliorée est générée, appelle OBLIGATOIREMENT l'outil local `ui.show_image(url=<chemin_image_ameliorée>, caption=\"Photo améliorée\")` " +
               "pour l'afficher en grand sur la tablette, puis dis en 1 phrase joyeuse (en français, style Patate 7 ans, zéro chemin/URL/base64) ce que tu vois !"
             : $"{BuildVoiceContextNote()}\n{message.Trim()}";
         var items = new List<object>(2)
@@ -845,7 +908,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             $"[Bouton tablette « Imprimer la version coloriage » — ACTION OBLIGATOIRE{subjectHint}] " +
             "Convertis l'image ci-jointe en une vraie page de coloriage pour un enfant de 7 ans : " +
             "uniquement des contours noirs nets et propres sur fond blanc pur, sans aucune couleur, sans remplissage gris ni ombrage (style cahier de coloriage). " +
-            "Affiche ensuite cette nouvelle version coloriage avec `ui.show_image(url=..., keep_open=true, caption=\"Version coloriage\")` " +
+            "Affiche ensuite cette nouvelle version coloriage avec `ui.show_image(url=..., caption=\"Version coloriage\")` " +
             "et imprime-la aussitôt avec `printer.print_image(url=..., color=false)`. " +
             "Annonce en 1 phrase joyeuse quand l'impression est lancée (sans JAMAIS écrire de nom de fichier, de chemin, d'URL, de UUID ni de base64 dans ta réponse).";
 
@@ -1248,7 +1311,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 using var invokeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 invokeCts.CancelAfter(command is "ui.show_video" or "spotify.play" or "spotify.play_story"
                     ? TimeSpan.FromSeconds(45)
-                    : (command is "camera.capture" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" or "tv.now_playing" or "tv.launch_show" or "spotify.search" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
+                    : (command is "camera.capture" or "head.look_at_face" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" or "tv.now_playing" or "tv.launch_show" or "spotify.search" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
                 result = await ExecuteCommandAsync(command, root, invokeCts.Token).ConfigureAwait(false);
                 bool okFlag = result.TryGetValue("ok", out object? okObj) && okObj is true;
                 string? detail = null;
@@ -1580,14 +1643,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 {
                     try
                     {
-                        bool keepOpenGenerated = capturedPath.Contains("media-generation", StringComparison.OrdinalIgnoreCase)
-                            || capturedPath.Contains("imagine_media", StringComparison.OrdinalIgnoreCase);
                         using JsonDocument doc = JsonDocument.Parse(JsonSerializer.Serialize(new
                         {
                             url = capturedPath,
                             caption = capturedCaption,
-                            duration_seconds = 14.0,
-                            keep_open = keepOpenGenerated,
+                            duration_seconds = 15.0,
+                            keep_open = false,
                         }));
                         await _tools.TryExecuteAsync("ui.show_image", doc.RootElement, _cts.Token).ConfigureAwait(false);
                     }
@@ -2061,21 +2122,21 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["ui.show_image"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Display a generated or fetched image full-height on a pure black background on the tablet screen. Set keep_open=true (or duration_seconds=0) to leave the image on screen indefinitely without any timer — ALWAYS use keep_open=true when showing a drawing/coloring reference or when the user asks to keep an image visible! Otherwise auto-closes after duration_seconds (default 12s).",
+                        ["description"] = "Display a generated or fetched image full-height on a pure black background on the tablet screen. Auto-closes after duration_seconds (default 15s). Set keep_open=true (or duration_seconds=0) ONLY when the user EXPLICITLY asks to keep/leave the image on screen (e.g. 'laisse-la affichée', 'garde l'image à l'écran'). NEVER set keep_open=true by default.",
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>
                         {
                             ["image_base64"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Base64-encoded PNG/JPEG/WebP image (or data:image/... URI)." },
                             ["url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "HTTPS image URL or Muse-relative file path (e.g. /api/...)." },
                             ["caption"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional short French caption." },
-                            ["keep_open"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "If true, keep the image displayed indefinitely with no timer until the user taps 'Fermer' or ui.close is called (ideal for drawing/coloring references)." },
-                            ["duration_seconds"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Seconds before auto-returning to the EVE face (default 12, range 3..120; set 0 for no timer / keep_open)." },
+                            ["keep_open"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Default false (auto-closes after timer). Set true ONLY when the user explicitly asks to keep/leave the image displayed indefinitely without a timer." },
+                            ["duration_seconds"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Seconds before auto-returning to the EVE face (default 15, range 3..120; set 0 ONLY when the user explicitly asks to keep the image open)." },
                         },
                         ["timeout_ms"] = 15000,
                     },
                     ["printer.print_image"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Print an image on the home physical color printer (EPSON ET-2980, US Letter paper, color by default, auto portrait/landscape). If url and image_base64 are omitted, prints the last displayed image. If the user asks to print a 'coloring page version' ('imprimer la version coloriage') of a color image, FIRST generate a black-and-white line-art coloring page version (crisp black outlines on pure white background, no color or shading), display it with ui.show_image(keep_open=true), then print it with printer.print_image(color=false).",
+                        ["description"] = "Print an image on the home physical color printer (EPSON ET-2980, US Letter paper, color by default, auto portrait/landscape). If url and image_base64 are omitted, prints the last displayed image. If the user asks to print a 'coloring page version' ('imprimer la version coloriage') of a color image, FIRST generate a black-and-white line-art coloring page version (crisp black outlines on pure white background, no color or shading), display it with ui.show_image, then print it with printer.print_image(color=false).",
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>
                         {
@@ -2145,7 +2206,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["camera.capture"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Capture one max-resolution still JPEG frame from the tablet camera (front facing the user by default, or back camera behind the tablet). Returns jpeg-base64 with a fresh capture_id and captured_at_utc (ALWAYS decode this brand-new capture, NEVER an older file). Because the tablet camera sensor is modest, ALWAYS use your AI image editing/enhancement tool after capturing to produce a sharper, better-lit, faithful version without inventing details; if the photo shows a hand-held drawing on paper, extract ONLY the cropped/straightened drawing (remove hands, person, and background completely) and clean up shadows/creases on a clean page, then show it via ui.show_image(url=..., keep_open=true) (unless a B&W coloring page was requested).",
+                        ["description"] = "ONLY call when the user EXPLICITLY asks to take a photo/selfie ('prends-moi en photo', 'fais une photo') OR asks you to view a physical drawing/object ('regarde mon dessin', 'regarde ce que je tiens'). NEVER call camera.capture for a simple 'regarde-moi' — use head.look_at_face instead (no photo!). Capture one max-resolution still JPEG frame from the tablet camera (front facing the user by default, or back camera behind the tablet). Returns jpeg-base64 with a fresh capture_id and captured_at_utc (ALWAYS decode this brand-new capture, NEVER an older file). Because the tablet camera sensor is modest, ALWAYS use your AI image editing/enhancement tool after capturing to produce a sharper, better-lit, faithful version without inventing details; if the photo shows a hand-held drawing on paper, extract ONLY the cropped/straightened drawing (remove hands, person, and background completely) and clean up shadows/creases on a clean page, then show it via ui.show_image(url=...) (default auto-close timer; set keep_open=true ONLY if explicitly asked).",
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>
                         {
@@ -2176,6 +2237,13 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                             ["roll"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Side head tilt in degrees (positive=tilt to the robot's right, negative=left)." },
                         },
                         ["timeout_ms"] = 5000,
+                    },
+                    ["head.look_at_face"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Turn the motorized robot head (Pan + Tilt) via local real-time face detection to look at the person speaking WITHOUT taking, previewing, enhancing, or displaying any photo. ALWAYS use this tool (and NEVER camera.capture) for 'regarde-moi', 'tourne-toi vers moi', 'fais-moi face', or 'trouve mon visage' when no photo or object/drawing was requested. NEVER call while an interactive webapp/game or Settings panel is open.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 20000,
                     },
                     ["conversation.stop"] = new Dictionary<string, object?>
                     {

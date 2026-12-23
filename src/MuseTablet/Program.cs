@@ -153,6 +153,69 @@ internal static class Program
             return;
         }
 
+        if (args.Contains("--test-speaker-look"))
+        {
+            string logPath = Path.Combine(store.StateDirectory, "speaker-look-test.log");
+            Directory.CreateDirectory(store.StateDirectory);
+            object logLock = new();
+            File.WriteAllText(logPath, "");
+            void WriteLog(string msg)
+            {
+                string line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {msg}";
+                Console.WriteLine(line);
+                lock (logLock)
+                {
+                    File.AppendAllText(logPath, line + Environment.NewLine);
+                }
+            }
+
+            bool resetHead = args.Contains("--reset-head");
+            bool testNod = args.Contains("--test-nod");
+            var head = new MuseHeadController();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try
+            {
+                if (resetHead)
+                {
+                    MuseHeadCommandResult resetRes = head.SendPoseAsync(0.0, MuseHeadController.ActiveRestPitchDeg, null, cts.Token).GetAwaiter().GetResult();
+                    WriteLog($"Reset head yaw=0 pitch={MuseHeadController.ActiveRestPitchDeg:F1}: connected={resetRes.Connected} ({resetRes.ReplyOrReason})");
+                    if (resetRes.Connected)
+                    {
+                        Task.Delay(1200, cts.Token).GetAwaiter().GetResult();
+                    }
+                }
+
+                MuseSpeakerLookResult? result = MuseFaceFramer.LookAtSpeakerAsync(head, cts.Token, WriteLog).GetAwaiter().GetResult();
+                if (result is not null)
+                {
+                    WriteLog(string.Format(
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        "RESULT ok=true found={0} head={1} yaw={2:F1} pitch={3:F1} anchor_yaw={4:F1}",
+                        result.FoundFace,
+                        result.HeadConnected,
+                        result.Yaw,
+                        result.Pitch,
+                        head.GestureAnchorYawDeg));
+                    if (testNod && result.FoundFace && MuseHeadController.TryGetGesture("nod_yes", out MuseHeadGesture nod))
+                    {
+                        MuseHeadCommandResult nodRes = head.SendMovesAsync(nod.MovesJson, cts.Token).GetAwaiter().GetResult();
+                        WriteLog($"TEST_NOD connected={nodRes.Connected} anchor_yaw={head.GestureAnchorYawDeg:F1} ({nodRes.ReplyOrReason})");
+                    }
+                }
+                else
+                {
+                    WriteLog("RESULT ok=false");
+                    Environment.ExitCode = 1;
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteLog($"RESULT ok=false error={ex.GetType().Name}: {ex.Message}");
+                Environment.ExitCode = 1;
+            }
+            return;
+        }
+
         if (ReadOption(args, "--test-wake") is { } pcmPath && File.Exists(pcmPath))
         {
             using var engine = OpenWakeWordEngine.CreateDefault(store.StateDirectory, threshold: wakeThreshold, patience: 3);
@@ -176,18 +239,48 @@ internal static class Program
             return;
         }
 
-        ApplicationConfiguration.Initialize();
-        Application.Run(new MuseTabletForm(
-            store, windowSize, vmId, sideChatSessionId,
-            useEveFace: !startWithAvatar,
-            pitchFactor: pitchFactor,
-            robotMix: robotMix,
-            wakeWordEnabled: wakeWordEnabled,
-            wakeThreshold: wakeThreshold,
-            displayName: displayName,
-            updateSource: updateSource,
-            sttUrl: sttUrl,
-            autoTestPhoto: autoTestPhoto));
+        // Verrou mono-instance : empêche de lancer 2 instances de MuseTablet (évite les conflits micro/caméra/WebView2).
+        // Placé après les commandes CLI (--info, --list-apps, --reset-audio, etc.) pour qu'elles restent utilisables.
+        using var singleInstanceMutex = new Mutex(initiallyOwned: false, name: @"Local\MuseTablet.SingleInstance");
+        bool ownsMutex = false;
+        try
+        {
+            try
+            {
+                ownsMutex = singleInstanceMutex.WaitOne(0, exitContext: false);
+            }
+            catch (AbandonedMutexException)
+            {
+                // L'instance précédente s'est arrêtée brutalement : on reprend le verrou proprement.
+                ownsMutex = true;
+            }
+
+            if (!ownsMutex)
+            {
+                Console.WriteLine("MuseTablet est déjà en cours d'exécution (instance unique).");
+                return;
+            }
+
+            ApplicationConfiguration.Initialize();
+            Application.Run(new MuseTabletForm(
+                store, windowSize, vmId, sideChatSessionId,
+                useEveFace: !startWithAvatar,
+                pitchFactor: pitchFactor,
+                robotMix: robotMix,
+                wakeWordEnabled: wakeWordEnabled,
+                wakeThreshold: wakeThreshold,
+                displayName: displayName,
+                updateSource: updateSource,
+                sttUrl: sttUrl,
+                autoTestPhoto: autoTestPhoto));
+        }
+        finally
+        {
+            if (ownsMutex)
+            {
+                try { singleInstanceMutex.ReleaseMutex(); } catch { }
+            }
+        }
     }
 
     private static float ParseRange(string? raw, float min, float max, float fallback) =>

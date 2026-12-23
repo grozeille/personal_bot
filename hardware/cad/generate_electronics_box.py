@@ -152,32 +152,35 @@ def build_base() -> bd.Part:
                                 align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
                                 mode=bd.Mode.SUBTRACT)
 
-        # 6) Découpes de ports — ARRIÈRE (-Y) : Ethernet + 2× USB-A (dongle Wi-Fi libre !) + Alim 5V/4A
-        #    Sur Pi 1 B Rev 2 : RJ45 (y_pi ≈ 1..17) + 2× USB-A (y_pi ≈ 24..40) => X ∈ [-55, -16]
+        # 6) Découpes de ports — FACE -Y (extérieur gauche après rotation -90° sur la planche) :
+        #    Ethernet + 2× USB-A (dongle Wi-Fi + antenne 86 mm vers l'extérieur, hors tablette !)
         pi_rear_cx = -29.0   # couvre X ∈ [-55, -3] avec 1,7 mm plein avant la colonnette M3 (-56,7)
         with bd.BuildSketch(bd.Plane.XZ.offset(INNER_W / 2.0 - 1.0)):
             with bd.Locations((pi_rear_cx, FLOOR + STANDOFF_H + 10.5)):
                 bd.RectangleRounded(52.0, 21.0, radius=2.5)
         bd.extrude(amount=WALL + 4.0, dir=(0, -1, 0), mode=bd.Mode.SUBTRACT)
 
-        # Entrée alim 5V/4A servos à l'arrière droit (toit pointu 45°, 0 support)
-        with bd.BuildSketch(bd.Plane.XZ.offset(INNER_W / 2.0 - 1.0)):
-            with bd.Locations((PCA_CX, FLOOR + 9.0)):
-                bd.Polygon((-8.0, -9.0), (8.0, -9.0), (8.0, 1.0), (0.0, 9.0), (-8.0, 1.0))
-        bd.extrude(amount=WALL + 4.0, dir=(0, -1, 0), mode=bd.Mode.SUBTRACT)
-
-        # 7) Découpe AVANT (+Y) : micro-USB alim Pi (y_pi ≈ 4..12 => X ≈ -48) + carte SD (y_pi ≈ 17..41 => X ≈ -27)
-        #    Largeur 44 mm centrée à X = -32,5 => X ∈ [-54,5 ; -10,5], Z ∈ [4 ; 19 mm] (2,2 mm avant colonnette M3)
+        # 7) FACE +Y (tournée vers Robot/TROND après rotation -90° sur la planche) :
+        #    a) Micro-USB alim Pi (y_pi ≈ 4..12) + carte SD (y_pi ≈ 17..41) => X ∈ [-54,5 ; -10,5]
         with bd.BuildSketch(bd.Plane.XZ.offset(-INNER_W / 2.0 + 1.0)):
             with bd.Locations((-32.5, FLOOR + STANDOFF_H + 2.5)):
                 bd.RectangleRounded(44.0, 15.0, radius=2.5)
         bd.extrude(amount=WALL + 4.0, dir=(0, +1, 0), mode=bd.Mode.SUBTRACT)
 
-        # 8) Sortie câbles servos côté DROIT (+X, face au robot, toit pointu 45° — 0 support)
-        with bd.BuildSketch(bd.Plane.YZ.offset(INNER_L / 2.0 - 1.0)):
-            with bd.Locations((PCA_CY, FLOOR + 10.0)):
-                bd.Polygon((-13.0, -10.0), (13.0, -10.0), (13.0, 1.0), (0.0, 14.0), (-13.0, 1.0))
-        bd.extrude(amount=WALL + 4.0, dir=(+1, 0, 0), mode=bd.Mode.SUBTRACT)
+        #    b) Arche unifiée câbles servos PCA9685 + alim 5V/4A (larg. 32 mm, toit 45° sans support)
+        #       centrée sur X = PCA_CX (+33,0 mm), X ∈ [+17, +49], murs Z=3..13, faîtage Z=29 mm
+        with bd.BuildSketch(bd.Plane.XZ.offset(-INNER_W / 2.0 + 1.0)):
+            with bd.Locations((PCA_CX, 0.0)):
+                bd.Polygon((-16.0, FLOOR), (16.0, FLOOR), (16.0, 13.0), (0.0, 29.0), (-16.0, 13.0))
+        bd.extrude(amount=WALL + 4.0, dir=(0, +1, 0), mode=bd.Mode.SUBTRACT)
+
+        # 8) Fentes d'aération côté DROIT (+X, flux d'air traversant -X <-> +X)
+        for i in range(5):
+            vy = -26.0 + i * 13.0
+            with bd.BuildSketch(bd.Plane.YZ.offset(INNER_L / 2.0 - 1.0)):
+                with bd.Locations((vy, FLOOR + 18.0)):
+                    bd.SlotOverall(20.0, 4.0, rotation=90)
+            bd.extrude(amount=WALL + 4.0, dir=(+1, 0, 0), mode=bd.Mode.SUBTRACT)
 
         # 9) Fentes d'aération latérales propres (côté gauche -X, près du Pi)
         for i in range(5):
@@ -255,8 +258,8 @@ def build_lid() -> bd.Part:
     return lid.part
 
 
-def build_dummy_electronics() -> tuple[bd.Part, bd.Part]:
-    """Gabarits de référence Pi 1 B Rev 2 et PCA9685 (non imprimables, pour contrôle FreeCAD)."""
+def build_dummy_electronics() -> tuple[bd.Part, bd.Part, bd.Part]:
+    """Gabarits de référence Pi 1 B Rev 2, PCA9685 et dongle Wi-Fi + antenne 86 mm (contrôle FreeCAD)."""
     z0 = FLOOR + STANDOFF_H
     with bd.BuildPart() as pi:
         with bd.BuildSketch(bd.Plane.XY.offset(z0)):
@@ -302,7 +305,22 @@ def build_dummy_electronics() -> tuple[bd.Part, bd.Part]:
                 bd.Rectangle(14.0, 9.0)
         bd.extrude(amount=10.0)
     pca.part.label = "ref_pca9685_16ch"
-    return pi.part, pca.part
+
+    # Dongle Wi-Fi USB (40 mm de long hors boîtier) + antenne cylindrique pliée 90° (Ø10 × H=86 mm)
+    outer_y_neg = -(INNER_W / 2.0 + WALL)  # -53.0 mm
+    dongle_x = PI_X0 + 32.0                # -24.0 mm (aligné sur les ports USB-A du Pi)
+    dongle_len = 40.0
+    ant_r = 5.0                            # Ø10 mm (+10 mm longueur totale => Y_min = -103 mm)
+    ant_h = 86.0
+    dongle_z_bot = z0 + 6.5                # = 15.5 mm (dans l'ouverture USB-A)
+    with bd.BuildPart() as wf:
+        with bd.Locations((dongle_x, outer_y_neg - dongle_len / 2.0, dongle_z_bot + 5.0)):
+            bd.Box(16.0, dongle_len, 10.0)
+        with bd.Locations((dongle_x, outer_y_neg - dongle_len - ant_r, dongle_z_bot)):
+            bd.Cylinder(radius=ant_r, height=ant_h,
+                        align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    wf.part.label = "ref_dongle_wifi"
+    return pi.part, pca.part, wf.part
 
 
 def export_part(part: bd.Part, name: str) -> None:
@@ -327,7 +345,7 @@ def main() -> None:
     lid.label = "boite_elec_couvercle"
     export_part(lid, "boite_elec_couvercle")
 
-    pi, pca = build_dummy_electronics()
+    pi, pca, wifi = build_dummy_electronics()
 
     # Contrôle booléen d'interférence !
     lid_asm = lid.rotate(bd.Axis.X, 180).translate((0, 0, FLOOR + INNER_H + LID_T))
@@ -338,13 +356,15 @@ def main() -> None:
         ("Pi vs PCA", pi, pca),
         ("Pi vs Lid", pi, lid_asm),
         ("PCA vs Lid", pca, lid_asm),
+        ("Wifi vs Base", wifi, base),
+        ("Wifi vs Lid", wifi, lid_asm),
         ("Lid vs Base", lid_asm, base),
     ]:
         inter = a & b
         vol = sum(s.volume for s in inter.solids()) if inter else 0.0
         print(f"OVERLAP {name}: {vol:.2f} mm^3")
 
-    asm = bd.Compound(children=[base, pi, pca, lid_asm])
+    asm = bd.Compound(children=[base, pi, pca, wifi, lid_asm])
     bd.export_step(asm, str(OUT_DIR / "boite_elec_assemblage.step"))
     print(f"[OK] boite_elec_assemblage.step exported ({(OUT_DIR / 'boite_elec_assemblage.step').stat().st_size // 1024} Ko)")
 

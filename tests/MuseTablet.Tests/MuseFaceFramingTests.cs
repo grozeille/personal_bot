@@ -1,5 +1,6 @@
 using System.Text.Json;
 using MuseTablet.Muse;
+using MuseTablet.UI;
 using SkiaSharp;
 using Xunit;
 
@@ -290,5 +291,423 @@ public class MuseFaceFramingTests
         IReadOnlyList<string> hints = MuseLiveLink.MatchDomainHints("Prends-moi en photo !");
         string joined = string.Join(" ", hints);
         Assert.Contains("frame_face=true", joined, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task MuseHeadController_GestureAnchorYaw_OffsetsExpressiveGestures_AndResetsOnSleep()
+    {
+        var sentLines = new List<string>();
+        var head = new MuseHeadController(
+            tcpSender: (_, _, line, _) => { sentLines.Add(line); return Task.FromResult("{\"ok\":true}"); },
+            endpointResolver: () => ("127.0.0.1", 9080));
+        var tools = new MuseDeviceTools(headController: head);
+
+        static double[] ReadAxis(string line, string axis)
+        {
+            using JsonDocument doc = JsonDocument.Parse(line);
+            return doc.RootElement.GetProperty("moves").EnumerateArray()
+                .Select(k => k.GetProperty(axis).GetDouble()).ToArray();
+        }
+
+        head.GestureAnchorYawDeg = -35.0;
+        Assert.True(MuseHeadController.TryGetGesture("nod_yes", out MuseHeadGesture nod));
+        await head.SendMovesAsync(nod.MovesJson);
+        Assert.Equal(new[] { -35.0, -35.0, -35.0, -35.0, -35.0 }, ReadAxis(sentLines[^1], "yaw"));
+        Assert.Equal(new[] { 20.0, 0.0, 20.0, 0.0, 20.0 }, ReadAxis(sentLines[^1], "pitch"));
+
+        Assert.True(MuseHeadController.TryGetGesture("shake_no", out MuseHeadGesture shake));
+        await head.SendMovesAsync(shake.MovesJson);
+        Assert.Equal(new[] { -35.0, -51.0, -19.0, -51.0, -19.0, -35.0 }, ReadAxis(sentLines[^1], "yaw"));
+
+        head.GestureAnchorYawDeg = 80.0;
+        head.GestureAnchorPitchDeg = 12.0;
+        Assert.True(MuseHeadController.TryGetGesture("look_away_shy", out MuseHeadGesture shy));
+        await head.SendMovesAsync(shy.MovesJson);
+        Assert.Equal(new[] { 80.0, 90.0, 90.0, 80.0 }, ReadAxis(sentLines[^1], "yaw"));
+        Assert.Equal(new[] { 12.0, 22.0, 22.0, 12.0 }, ReadAxis(sentLines[^1], "pitch"));
+
+        using JsonDocument sleepParams = JsonDocument.Parse("{\"gesture\":\"sleep\"}");
+        Dictionary<string, object?>? res = await tools.TryExecuteAsync("head.gesture", sleepParams.RootElement, CancellationToken.None);
+        Assert.NotNull(res);
+        Assert.Equal(true, res["ok"]);
+        Assert.Equal(0.0, head.GestureAnchorYawDeg);
+        Assert.Equal(MuseHeadController.ActiveRestPitchDeg, head.GestureAnchorPitchDeg);
+        Assert.Equal(new[] { 0.0, 0.0, 0.0 }, ReadAxis(sentLines[^1], "yaw"));
+
+        head.GestureAnchorYawDeg = -25.0;
+        head.GestureAnchorPitchDeg = 8.0;
+        await head.SendSleepModeAsync(true);
+        Assert.Equal(0.0, head.GestureAnchorYawDeg);
+        Assert.Equal(MuseHeadController.ActiveRestPitchDeg, head.GestureAnchorPitchDeg);
+    }
+
+    [Fact]
+    public void FaceFramingController_SpeakerLookMode_AdjustsPanOnly_AndUsesReduced40DegSweep()
+    {
+        Assert.Equal(new[] { -40.0, 40.0, 0.0 }, MuseFaceFramingController.BuildReducedSweepWaypoints(0.0));
+        Assert.Equal(new[] { 0.0, 40.0, -35.0 }, MuseFaceFramingController.BuildReducedSweepWaypoints(-35.0));
+        Assert.Equal(new[] { 0.0, -40.0, 30.0 }, MuseFaceFramingController.BuildReducedSweepWaypoints(30.0));
+
+        DateTime t0 = new(2026, 12, 22, 10, 0, 0, DateTimeKind.Utc);
+        var lookCtrl = new MuseFaceFramingController(
+            headConnected: true,
+            initialYaw: 0.0,
+            initialPitch: 20.0,
+            startedUtc: t0,
+            yawSignOverride: -1.0,
+            pitchSignOverride: -1.0,
+            adjustPitch: false,
+            sweepWaypoints: MuseFaceFramingController.BuildReducedSweepWaypoints(0.0),
+            centerToleranceX: 0.10,
+            minCenteredFrames: 1,
+            stableHoldMs: 0.0,
+            maxFramingMs: 6500.0,
+            stopAfterSweepExhausted: true);
+
+        // Visage décalé à droite (x=0.78) et bas (y=0.60) : seul le yaw doit bouger
+        var offsetFace = new[] { new DetectedFace(700, 500, 140, 160, 0.92f, 750, 600, 810, 600, 780, 630) };
+        MuseFaceFramingStep step = lookCtrl.Update(t0.AddMilliseconds(100), 1000, 1000, offsetFace);
+        Assert.False(step.ShouldCapture);
+        Assert.NotNull(step.MoveYaw);
+        Assert.True(step.MoveYaw!.Value < 0.0);
+        Assert.Null(step.MovePitch);
+
+        // X centré (0.52) même avec Y très bas (0.62) : verrouillage immédiat sur la 1re trame
+        var centeredX = new[] { new DetectedFace(450, 520, 140, 160, 0.92f, 490, 620, 550, 620, 520, 650) };
+        MuseFaceFramingStep locked = lookCtrl.Update(t0.AddMilliseconds(100 + step.SettleDelayMs + 20.0), 1000, 1000, centeredX);
+        Assert.True(locked.ShouldCapture);
+        Assert.True(locked.FaceFramed);
+
+        // Balayage réduit épuisé sans visage : retour à 0° et arrêt immédiat
+        var sweepCtrl = new MuseFaceFramingController(
+            headConnected: true,
+            initialYaw: 0.0,
+            initialPitch: 20.0,
+            startedUtc: t0,
+            adjustPitch: false,
+            sweepWaypoints: MuseFaceFramingController.BuildReducedSweepWaypoints(0.0),
+            centerToleranceX: 0.10,
+            minCenteredFrames: 1,
+            stableHoldMs: 0.0,
+            maxFramingMs: 6500.0,
+            stopAfterSweepExhausted: true);
+        var noFaces = Array.Empty<DetectedFace>();
+
+        MuseFaceFramingStep s1 = sweepCtrl.Update(t0.AddMilliseconds(300), 640, 480, noFaces);
+        Assert.Equal(-40.0, s1.MoveYaw);
+        Assert.False(s1.ShouldCapture);
+
+        MuseFaceFramingStep s2 = sweepCtrl.Update(t0.AddMilliseconds(2400), 640, 480, noFaces);
+        Assert.Equal(40.0, s2.MoveYaw);
+        Assert.False(s2.ShouldCapture);
+
+        MuseFaceFramingStep s3 = sweepCtrl.Update(t0.AddMilliseconds(4600), 640, 480, noFaces);
+        Assert.Equal(0.0, s3.MoveYaw);
+        Assert.True(s3.ShouldCapture);
+        Assert.False(s3.FaceFramed);
+
+        // Départ décalé (yaw=-35, pitch=12) : le balayage préserve le pitch et revient à -35°
+        var offsetSweepCtrl = new MuseFaceFramingController(
+            headConnected: true,
+            initialYaw: -35.0,
+            initialPitch: 12.0,
+            startedUtc: t0,
+            adjustPitch: false,
+            sweepWaypoints: MuseFaceFramingController.BuildReducedSweepWaypoints(-35.0),
+            centerToleranceX: 0.10,
+            minCenteredFrames: 1,
+            stableHoldMs: 0.0,
+            maxFramingMs: 6500.0,
+            stopAfterSweepExhausted: true);
+        MuseFaceFramingStep os1 = offsetSweepCtrl.Update(t0.AddMilliseconds(300), 640, 480, noFaces);
+        Assert.Equal(0.0, os1.MoveYaw);
+        Assert.Null(os1.MovePitch);
+        Assert.Equal(12.0, offsetSweepCtrl.CurrentPitch);
+        MuseFaceFramingStep os2 = offsetSweepCtrl.Update(t0.AddMilliseconds(2400), 640, 480, noFaces);
+        Assert.Equal(40.0, os2.MoveYaw);
+        Assert.Null(os2.MovePitch);
+        MuseFaceFramingStep os3 = offsetSweepCtrl.Update(t0.AddMilliseconds(4600), 640, 480, noFaces);
+        Assert.Equal(-35.0, os3.MoveYaw);
+        Assert.Null(os3.MovePitch);
+        Assert.Equal(12.0, offsetSweepCtrl.CurrentPitch);
+        Assert.True(os3.ShouldCapture);
+    }
+
+    [Fact]
+    public async Task MuseDeviceTools_HeadMoveAndFramedCapture_UpdateGestureAnchorYaw()
+    {
+        byte[] dummyJpeg;
+        using (var bmp = new SKBitmap(32, 32))
+        {
+            using (var c = new SKCanvas(bmp)) c.Clear(SKColors.SkyBlue);
+            using SKData d = bmp.Encode(SKEncodedImageFormat.Jpeg, 90);
+            dummyJpeg = d.ToArray();
+        }
+
+        var head = new MuseHeadController(
+            tcpSender: (_, _, _, _) => Task.FromResult("{\"ok\":true}"),
+            endpointResolver: () => ("127.0.0.1", 9080));
+        var tools = new MuseDeviceTools(
+            headController: head,
+            framedCameraCapturer: (facing, _, _) => Task.FromResult<MuseCameraCaptureResult?>(new MuseCameraCaptureResult(
+                dummyJpeg, facing, "FramedCam", FaceFramed: true, FacesCount: 1, HeadConnected: true, FinalYaw: -42.5, FinalPitch: 18.0)));
+
+        using JsonDocument moveParams = JsonDocument.Parse("{\"yaw\":-28}");
+        Dictionary<string, object?>? moveRes = await tools.TryExecuteAsync("head.move", moveParams.RootElement, CancellationToken.None);
+        Assert.NotNull(moveRes);
+        Assert.Equal(true, moveRes["ok"]);
+        Assert.Equal(-28.0, tools.Head.GestureAnchorYawDeg);
+        Assert.Equal(MuseHeadController.ActiveRestPitchDeg, tools.Head.GestureAnchorPitchDeg);
+
+        using JsonDocument capParams = JsonDocument.Parse("{\"facing\":\"front\",\"frame_face\":true,\"show_preview\":false}");
+        Dictionary<string, object?>? capRes = await tools.TryExecuteAsync("camera.capture", capParams.RootElement, CancellationToken.None);
+        Assert.NotNull(capRes);
+        Assert.Equal(true, capRes["ok"]);
+        Assert.Equal(-42.5, tools.Head.GestureAnchorYawDeg);
+        Assert.Equal(18.0, tools.Head.GestureAnchorPitchDeg);
+    }
+
+    [Fact]
+    public void PhotoEnhancementAnnouncement_HandoffDetection_ActivityFormatting_AndHints()
+    {
+        Assert.True(MuseTabletForm.LooksLikeWorkingHandoff("Attends, je te prépare la photo améliorée !"));
+        Assert.True(MuseTabletForm.LooksLikeWorkingHandoff("Oui, je reprends une photo !"));
+        Assert.True(MuseTabletForm.LooksLikeWorkingHandoff("Je te prends en photo et je te prépare la version améliorée !"));
+        Assert.False(MuseTabletForm.LooksLikeWorkingHandoff("Tu veux que je te prépare la photo améliorée ?"));
+
+        Assert.Equal("Patate prépare la photo améliorée…", MuseTabletForm.FormatAgentActivityStatus("Patate", "Improving photo", true));
+        Assert.Equal("Patate prépare la photo améliorée…", MuseTabletForm.FormatAgentActivityStatus("Patate", "is working", true));
+        Assert.Equal("Patate affiche la photo améliorée…", MuseTabletForm.FormatAgentActivityStatus("Patate", "Displaying photo", true));
+        Assert.Equal("Patate réfléchit…", MuseTabletForm.FormatAgentActivityStatus("Patate", "is working", false));
+
+        string joined = string.Join(" ", MuseLiveLink.MatchDomainHints("Prends-moi en photo"));
+        Assert.Contains("photo améliorée", joined, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UiShowImage_DefaultsToTimer_AndOnlyPinsWhenExplicitlyRequested()
+    {
+        byte[] dummyPng;
+        using (var bmp = new SKBitmap(16, 16))
+        {
+            using (var c = new SKCanvas(bmp)) c.Clear(SKColors.Orange);
+            using SKData d = bmp.Encode(SKEncodedImageFormat.Png, 100);
+            dummyPng = d.ToArray();
+        }
+        string b64 = Convert.ToBase64String(dummyPng);
+        var tools = new MuseDeviceTools();
+
+        using JsonDocument pDefault = JsonDocument.Parse(JsonSerializer.Serialize(new { image_base64 = b64, caption = "Test" }));
+        Dictionary<string, object?>? rDefault = await tools.TryExecuteAsync("ui.show_image", pDefault.RootElement, CancellationToken.None);
+        Assert.NotNull(rDefault);
+        var payloadDefault = Assert.IsType<Dictionary<string, object?>>(rDefault["payload"]);
+        Assert.Equal(false, payloadDefault["keep_open"]);
+        Assert.Equal(15.0, payloadDefault["duration_seconds"]);
+
+        using JsonDocument pPinned = JsonDocument.Parse(JsonSerializer.Serialize(new { image_base64 = b64, caption = "Test", keep_open = true }));
+        Dictionary<string, object?>? rPinned = await tools.TryExecuteAsync("ui.show_image", pPinned.RootElement, CancellationToken.None);
+        Assert.NotNull(rPinned);
+        var payloadPinned = Assert.IsType<Dictionary<string, object?>>(rPinned["payload"]);
+        Assert.Equal(true, payloadPinned["keep_open"]);
+        Assert.Equal(0.0, payloadPinned["duration_seconds"]);
+
+        string photoHints = string.Join(" ", MuseLiveLink.MatchDomainHints("Prends-moi en photo"));
+        Assert.DoesNotContain("ui.show_image(keep_open=true)", photoHints, StringComparison.Ordinal);
+        Assert.Contains("explicitement", photoHints, StringComparison.OrdinalIgnoreCase);
+
+        string imageHints = string.Join(" ", MuseLiveLink.MatchDomainHints("affiche une image"));
+        Assert.DoesNotContain("ui.show_image(url?, caption?, keep_open=true)", imageHints, StringComparison.Ordinal);
+        Assert.Contains("UNIQUEMENT", imageHints, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void OverlayRenderer_CachesScaledImage_HandlesResize_Expiry_AndPinnedMode()
+    {
+        byte[] imgBytes;
+        using (var bmp = new SKBitmap(200, 120))
+        {
+            using (var c = new SKCanvas(bmp)) c.Clear(SKColors.MediumPurple);
+            using SKData d = bmp.Encode(SKEncodedImageFormat.Png, 100);
+            imgBytes = d.ToArray();
+        }
+
+        using var renderer = new MuseCanvasRenderer
+        {
+            IsPaired = true,
+            IsOnline = true,
+            CallState = MuseCallState.Listening,
+        };
+        Assert.True(renderer.SetOverlayImage(imgBytes, "Planète imaginaire", TimeSpan.FromSeconds(1), durationSeconds: 15.0, keepOpen: false));
+        using (var surf1 = SKSurface.Create(new SKImageInfo(800, 600)))
+        {
+            renderer.Draw(surf1.Canvas, 800, 600, timeSec: 2.0, dtSec: 0.033);
+            renderer.Draw(surf1.Canvas, 800, 600, timeSec: 2.033, dtSec: 0.033);
+            Assert.True(renderer.HasOverlayImage);
+        }
+        using (var surf2 = SKSurface.Create(new SKImageInfo(640, 480)))
+        {
+            renderer.Draw(surf2.Canvas, 640, 480, timeSec: 2.1, dtSec: 0.033);
+            Assert.True(renderer.HasOverlayImage);
+            renderer.Draw(surf2.Canvas, 640, 480, timeSec: 20.0, dtSec: 0.033);
+            Assert.False(renderer.HasOverlayImage);
+        }
+
+        Assert.True(renderer.SetOverlayImage(imgBytes, "Garder", TimeSpan.FromSeconds(30), durationSeconds: 0.0, keepOpen: true));
+        Assert.True(renderer.IsOverlayPinned);
+        using (var surf3 = SKSurface.Create(new SKImageInfo(800, 600)))
+        {
+            renderer.Draw(surf3.Canvas, 800, 600, timeSec: 120.0, dtSec: 0.033);
+            Assert.True(renderer.HasOverlayImage);
+        }
+        renderer.ClearOverlayImage();
+        Assert.False(renderer.HasOverlayImage);
+    }
+
+    [Fact]
+    public void WakeWordAndMetaAsr_Thresholds_And_EmptyCloseFallback()
+    {
+        using var engine = OpenWakeWordEngine.CreateDefault(Path.GetTempPath(), threshold: 0.52f, patience: 2);
+        using var listener = new MuseWakeWordListener(engine);
+        Assert.Equal(MuseWakeWordListener.HighConfidenceInstantThreshold, listener.InstantTriggerThreshold);
+        listener.InstantTriggerThreshold = 0.60f;
+        Assert.Equal(0.60f, listener.InstantTriggerThreshold);
+
+        Assert.True(MuseTabletForm.ShouldFallbackToWavOnEmptyStt(
+            new MusePcSttFinalResult("", 3372, 2.5, "server_close"), heardSpeech: true, peakRms: 4233.1, speechRmsThreshold: 320.0));
+        Assert.True(MuseTabletForm.ShouldFallbackToWavOnEmptyStt(
+            new MusePcSttFinalResult("", 1500, 1.8, "eof"), heardSpeech: true, peakRms: 900.0, speechRmsThreshold: 320.0));
+        Assert.False(MuseTabletForm.ShouldFallbackToWavOnEmptyStt(
+            new MusePcSttFinalResult("", 1200, 1.5, "meta_endpointing"), heardSpeech: true, peakRms: 4233.1, speechRmsThreshold: 320.0));
+        Assert.False(MuseTabletForm.ShouldFallbackToWavOnEmptyStt(
+            new MusePcSttFinalResult("", 1200, 1.5, "server_close"), heardSpeech: true, peakRms: 10.0, speechRmsThreshold: 320.0));
+        Assert.False(MuseTabletForm.ShouldFallbackToWavOnEmptyStt(
+            new MusePcSttFinalResult("", 7139, 7.0, "clean_empty"), heardSpeech: true, peakRms: 10923.9, speechRmsThreshold: 320.0));
+    }
+
+    [Fact]
+    public void HiddenControlCaption_And_ThinkingHaloStates_WorkProperly()
+    {
+        Assert.True(MuseTabletForm.IsHiddenControlCaption("[SILENCE]"));
+        Assert.True(MuseTabletForm.IsHiddenControlCaption("[SLIENCE]"));
+        Assert.True(MuseTabletForm.IsHiddenControlCaption("[SIL"));
+        Assert.True(MuseTabletForm.IsHiddenControlCaption("["));
+        Assert.True(MuseTabletForm.IsHiddenControlCaption("..."));
+        Assert.False(MuseTabletForm.IsHiddenControlCaption("Bonjour Mayssam !"));
+        Assert.False(MuseTabletForm.IsHiddenControlCaption("Il fait silence dehors."));
+
+        using var renderer = new MuseCanvasRenderer
+        {
+            IsPaired = true,
+            IsOnline = true,
+            CallState = MuseCallState.Working,
+            IsListeningActive = false,
+        };
+        using var surf = SKSurface.Create(new SKImageInfo(640, 480));
+        renderer.Draw(surf.Canvas, 640, 480, timeSec: 1.0, dtSec: 0.033);
+        renderer.IsListeningActive = true;
+        renderer.Draw(surf.Canvas, 640, 480, timeSec: 1.033, dtSec: 0.033);
+        renderer.CallState = MuseCallState.Speaking;
+        renderer.IsListeningActive = false;
+        renderer.Draw(surf.Canvas, 640, 480, timeSec: 1.066, dtSec: 0.033);
+    }
+
+    [Fact]
+    public void SpeakerFaceIdentification_CropsPortraitJpeg_AndFormatsSilentContextHint()
+    {
+        const int srcW = 640;
+        const int srcH = 480;
+        byte[] pixels = new byte[srcW * srcH * 4];
+        for (int i = 0; i < pixels.Length; i += 4)
+        {
+            pixels[i + 0] = 90;  // B
+            pixels[i + 1] = 140; // G
+            pixels[i + 2] = 200; // R
+            pixels[i + 3] = 255; // A
+        }
+        var face = new DetectedFace(240, 140, 100, 120, 0.92f, 270, 185, 310, 185, 290, 215);
+
+        byte[]? jpeg = MuseFaceFramer.EncodeSpeakerFaceCropJpeg(pixels, srcW, srcH, avgLuma: 140.0, face);
+        Assert.NotNull(jpeg);
+        Assert.NotEmpty(jpeg!);
+
+        using SKBitmap? decoded = SKBitmap.Decode(jpeg);
+        Assert.NotNull(decoded);
+        Assert.InRange(decoded!.Width, 101, 384);
+        Assert.InRange(decoded.Height, 101, 384);
+        Assert.True(decoded.Width < srcW && decoded.Height < srcH);
+
+        string withoutFace = MuseLiveLink.BuildSttTranscriptMessage("ctx", "Bonjour", hasSpeakerFace: false);
+        Assert.DoesNotContain("speaker_face.jpg", withoutFace, StringComparison.Ordinal);
+
+        string withFace = MuseLiveLink.BuildSttTranscriptMessage("ctx", "Bonjour", hasSpeakerFace: true);
+        Assert.Contains("speaker_face.jpg", withFace, StringComparison.Ordinal);
+        Assert.Contains("ne mentionne JAMAIS", withFace, StringComparison.Ordinal);
+        Assert.Contains("ui.show_image", withFace, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task HeadLookAtFace_TurnsHeadWithoutTakingPhoto_AndRoutesRegardeMoiHints()
+    {
+        Assert.Equal(new[] { -35.0, 35.0, -65.0, 65.0, 0.0 }, MuseFaceFramingController.BuildWideSweepWaypoints(0.0));
+        Assert.Equal(new[] { 0.0, 35.0, -65.0, 65.0, -35.0 }, MuseFaceFramingController.BuildWideSweepWaypoints(-35.0));
+        Assert.Equal(new[] { 0.0, -35.0, 65.0, -65.0, 30.0 }, MuseFaceFramingController.BuildWideSweepWaypoints(30.0));
+
+        byte[]? capturedFace = null;
+        bool photoCaptured = false;
+        bool imageShown = false;
+        bool soundPlayed = false;
+        int lookCalls = 0;
+        bool settingsOpen = false;
+
+        var tools = new MuseDeviceTools(
+            speakerLookRunner: _ =>
+            {
+                lookCalls++;
+                return Task.FromResult<MuseSpeakerLookResult?>(new MuseSpeakerLookResult(
+                    FoundFace: true,
+                    HeadConnected: true,
+                    Yaw: -24.5,
+                    Pitch: 17.0,
+                    FaceJpegBytes: new byte[] { 1, 2, 3 }));
+            });
+        tools.SpeakerFaceCaptured += bytes => capturedFace = bytes;
+        tools.CameraPhotoCaptured += _ => photoCaptured = true;
+        tools.ImageRequested += _ => imageShown = true;
+        tools.SoundRequested += _ => soundPlayed = true;
+        tools.SettingsOpenProvider = () => settingsOpen;
+
+        using JsonDocument emptyParams = JsonDocument.Parse("{}");
+        Dictionary<string, object?>? okRes = await tools.TryExecuteAsync("head.look_at_face", emptyParams.RootElement, CancellationToken.None);
+        Assert.NotNull(okRes);
+        Assert.Equal(true, okRes!["ok"]);
+        var payload = Assert.IsType<Dictionary<string, object?>>(okRes["payload"]);
+        Assert.Equal(true, payload["found_face"]);
+        Assert.Equal(true, payload["head_connected"]);
+        Assert.Equal(-24.5, payload["yaw"]);
+        Assert.Equal(17.0, payload["pitch"]);
+        Assert.Equal(1, lookCalls);
+        Assert.Equal(new byte[] { 1, 2, 3 }, capturedFace);
+        Assert.False(photoCaptured);
+        Assert.False(imageShown);
+        Assert.False(soundPlayed);
+
+        settingsOpen = true;
+        Dictionary<string, object?>? blockedRes = await tools.TryExecuteAsync("head.look_at_face", emptyParams.RootElement, CancellationToken.None);
+        Assert.NotNull(blockedRes);
+        Assert.Equal(false, blockedRes!["ok"]);
+        Assert.Equal(1, lookCalls);
+
+        foreach (string phrase in new[] { "Regarde moi", "Regarde-moi !" })
+        {
+            string joined = string.Join(" ", MuseLiveLink.MatchDomainHints(phrase));
+            Assert.Contains("head.look_at_face", joined, StringComparison.Ordinal);
+            Assert.DoesNotContain("camera.capture(facing=", joined, StringComparison.Ordinal);
+        }
+
+        foreach (string phrase in new[] { "Prends-moi en photo", "Regarde le dessin que je tiens" })
+        {
+            string joined = string.Join(" ", MuseLiveLink.MatchDomainHints(phrase));
+            Assert.Contains("camera.capture", joined, StringComparison.Ordinal);
+        }
     }
 }
