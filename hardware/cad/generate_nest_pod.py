@@ -239,20 +239,23 @@ def build_pod_base() -> bd.Part:
         rib_t = 3.0
         for spk_x in SPK_XS:
             half_in = SPK_D / 2.0 + slot_clear               # 20.4 mm
-            # Parois latérales gauche & droite du slot
+            # Parois latérales gauche & droite prolongées jusqu'à l'arrière du rebord -> angle plein monolithique !
+            side_y_min = slot_back_y - rib_t                 # 51.9 mm
+            side_len_y = slot_front_y - side_y_min           # 26.1 mm
             for sx in (-1, 1):
                 rx = spk_x + sx * (half_in + rib_t / 2.0)
                 with bd.BuildSketch(bd.Plane.XY.offset(FLOOR)):
-                    with bd.Locations((rx, slot_back_y + slot_len_y / 2.0)):
-                        bd.Rectangle(rib_t, slot_len_y)
+                    with bd.Locations((rx, side_y_min + side_len_y / 2.0)):
+                        bd.Rectangle(rib_t, side_len_y)
                 bd.extrude(amount=slot_top_z - FLOOR)
-            # Rebord arrière gauche & droit (ouverture centrale 18 mm pour passage câble + évent)
+            # Rebord arrière gauche & droit fusionné sur toute la largeur du rail latéral (ouverture centrale 18 mm)
             flange_w = 11.4
+            flange_tot_w = flange_w + rib_t                  # recouvre complètement le coin 3×3 mm
             for sx in (-1, 1):
-                fx = spk_x + sx * (half_in - flange_w / 2.0)
+                fx = spk_x + sx * (half_in + rib_t - flange_tot_w / 2.0)
                 with bd.BuildSketch(bd.Plane.XY.offset(FLOOR)):
                     with bd.Locations((fx, slot_back_y - rib_t / 2.0)):
-                        bd.Rectangle(flange_w, rib_t)
+                        bd.Rectangle(flange_tot_w, rib_t)
                 bd.extrude(amount=slot_top_z - FLOOR)
             # Berceau bas concave (arc R = 20,4 mm) épousant la courbure du HP Ø 40 mm
             # -> centre exactement le HP à Z = SPK_CZ (29,0 mm) devant sa grille acoustique !
@@ -280,10 +283,12 @@ def build_pod_base() -> bd.Part:
                         bd.SlotOverall(slot_h, 2.6, rotation=90)
                 bd.extrude(amount=WALL + 4.0, dir=(0, +1, 0), mode=bd.Mode.SUBTRACT)
 
-        # 10) Découpe arrière (-Y) : Ethernet + 2× USB-A Pi (dongle Wi-Fi vers l'arrière)
+        # 10) Découpe arrière (-Y) : Ethernet RJ45 (X ∈ [-69..-53]) + 2× USB-A Pi (X ∈ [-45.5..-30.5])
+        #     Centrée à X = -48.0, larg. 50 mm (X ∈ [-73..-23]), haut. 23 mm (Z ∈ [8..31]) :
+        #     -> +4 mm libre à côté du RJ45 pour le clip du câble réseau, 1,8 mm plein avant la colonnette M3 !
         with bd.BuildSketch(bd.Plane.XZ.offset(INNER_Y / 2.0 - 1.0)):
-            with bd.Locations((-42.0, FLOOR + STANDOFF_H + 10.5)):
-                bd.RectangleRounded(48.0, 21.0, radius=2.5)
+            with bd.Locations((-48.0, 19.5)):
+                bd.RectangleRounded(50.0, 23.0, radius=2.5)
         bd.extrude(amount=WALL + 4.0, dir=(0, -1, 0), mode=bd.Mode.SUBTRACT)
 
         # 11) Trou rond arrière (-Y) pour embase DC 5.5×2.1 mm (1 seul câble d'alim externe !)
@@ -534,13 +539,14 @@ def build_dummies() -> list[bd.Part]:
     mg_pan.label = "ref_MG996R_pan"
     parts.append(mg_pan)
 
-    # 8. Dongle Wi-Fi USB sortant à l'arrière (-Y) + antenne verticale pliée
-    dongle = bd.Box(14.0, 40.0, 7.0).translate((-44.0, -OUTER_Y / 2.0 - 20.0, z0 + 9.0))
+    # 8. Dongle Wi-Fi USB aligné pile sur le bloc 2× USB-A (X = PI_X0 + 32.0 = -38.0 mm) + antenne verticale
+    wifi_x = PI_X0 + 32.0
+    dongle = bd.Box(14.0, 40.0, 7.0).translate((wifi_x, -OUTER_Y / 2.0 - 20.0, z0 + 9.0))
     ant = bd.Cylinder(
         radius=5.0,
         height=86.0,
         align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
-    ).translate((-44.0, -OUTER_Y / 2.0 - 40.0, z0 + 9.0))
+    ).translate((wifi_x, -OUTER_Y / 2.0 - 40.0, z0 + 9.0))
     wifi = dongle + ant
     wifi.label = "ref_wifi_dongle_antenne"
     parts.append(wifi)
@@ -649,8 +655,28 @@ def main() -> None:
                 min_tab_gap = gap
     print(f"[CHECK Yaw +-90 / Pitch +-45] Min tablet Z above pod top ({Z_POD_TOP:.1f} mm): {min_tab_gap:.1f} mm margin")
 
-    asm_children = [base, lid_asm, p2, mg_tilt, p3, tablet] + dummies
-    asm = bd.Compound(children=asm_children)
+    # Organisation claire en groupes hiérarchiques pour FreeCAD
+    grp_base = bd.Compound(label="1_IMPRESSION_BASE", children=[base, lid_asm])
+    grp_tete = bd.Compound(label="2_IMPRESSION_TETE", children=[p2, p3])
+    grp_meca = bd.Compound(
+        label="3_MECANIQUE",
+        children=[by_label["ref_lazy_susan_4po"], by_label["ref_MG996R_pan"], mg_tilt],
+    )
+    grp_elec = bd.Compound(
+        label="4_ELECTRONIQUE_NON_IMPRIMEE",
+        children=[
+            by_label["ref_raspberry_pi_1B_rev2"],
+            by_label["ref_pca9685_16ch"],
+            by_label["ref_mini_ups_1200mAh_98x28x28"],
+            by_label["ref_gelrhonr_speaker_40mm_gauche"],
+            by_label["ref_gelrhonr_speaker_40mm_droit"],
+            by_label["ref_wago_221_415_plus5v"],
+            by_label["ref_wago_221_415_gnd"],
+            by_label["ref_wifi_dongle_antenne"],
+            tablet,
+        ],
+    )
+    asm = bd.Compound(label="Pod_Nest_PanTilt_v2", children=[grp_base, grp_tete, grp_meca, grp_elec])
     asm_path = OUT_DIR / "pod_nest_assemblage.step"
     bd.export_step(asm, str(asm_path))
     print(f"[OK] pod_nest_assemblage.step exported ({asm_path.stat().st_size // 1024} Ko)")

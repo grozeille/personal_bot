@@ -266,14 +266,15 @@ def build_piece2_plateau_bras() -> bd.Part:
             )
         bd.extrude(amount=cradle_depth)
 
-        # 3) Renforts latéraux triangulaires bas (alignés sur les 2 flancs de la colonne, sous Z=26 mm)
+        # 3) Renforts latéraux triangulaires bas (alignés sur les 2 flancs de la colonne, sous Z=26 mm,
+        #    face arrière noyée dans la colonne pour éviter tout décrochage à l'arrière)
         for rx in (cradle_x_min + 3.0, cradle_x_max - 3.0):
             with bd.BuildSketch(bd.Plane.YZ.offset(rx)):
                 bd.Polygon(
-                    (-48.5, plate_t - 0.5),
+                    (-46.5, plate_t - 0.5),
                     (-18.0, plate_t - 0.5),
                     (-38.0, 25.0),
-                    (-53.0, 25.0),
+                    (-48.0, 25.0),
                 )
             bd.extrude(amount=3.0, both=True)
 
