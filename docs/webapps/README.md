@@ -1,0 +1,16 @@
+# Specs des WebApps Patate
+
+Regroupées ici le 23 déc. 2026 (avant : `docs/spec-*.md`).
+
+- [`spec-uno.md`](spec-uno.md) — Uno Express (`patate-uno.html`) : humains en
+  cartes physiques, Patate seule adversaire, tactile + voix.
+- [`spec-poop-run.md`](spec-poop-run.md) — Patate Runner (`patate-runner.html`).
+- [`spec-pont-vocal-webapp.md`](spec-pont-vocal-webapp.md) — pont vocal
+  générique WebApp ↔ Patate : actions déclarées par la WebApp, outil unique
+  `webapp.call_action`, bouton « Parler ».
+- [`patate-uno-branchement-musetablet.md`](patate-uno-branchement-musetablet.md)
+  — branchement vocal de patate-uno et conduite vocale de Patate (texte à
+  coller dans ses instructions permanentes).
+
+`docs/spec-muse-charm.md` reste à la racine de `docs/` : c'est la spec
+matériel/architecture de la tablette, pas une WebApp.
