@@ -14,3 +14,7 @@ Regroupées ici le 23 déc. 2026 (avant : `docs/spec-*.md`).
 
 `docs/spec-muse-charm.md` reste à la racine de `docs/` : c'est la spec
 matériel/architecture de la tablette, pas une WebApp.
+
+Convention de construction des webapps (fichier unique, atlas WebP
+base64, viewport, actions vocales, source git) :
+[`webapps/README.md`](../../webapps/README.md), section « Convention ».
