@@ -391,6 +391,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         return false;
     }
 
+    public Func<string?>? ActiveWebAppContextHintProvider { get; set; }
+
     internal const string SpeakerFaceContextHint =
         "[Contexte visuel silencieux — interlocuteur (speaker_face.jpg) : miniature webcam discrète de la personne qui te parle. " +
         "Identifie silencieusement qui c'est (ex. Mathias/papa, maman, Mayssam, ou personne inconnue) uniquement pour adapter naturellement la suite de la discussion (prénom, ton, contexte). " +
@@ -408,6 +410,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
 
         bool hasSpeakerFace = speakerFaceJpeg is { Length: > 0 };
         string contextNote = BuildVoiceContextNote(verifyWakeWordInAudio);
+        if (ActiveWebAppContextHintProvider?.Invoke() is { Length: > 0 } webAppHint)
+        {
+            contextNote = string.IsNullOrWhiteSpace(contextNote)
+                ? webAppHint
+                : $"{contextNote}\n{webAppHint}";
+        }
         if (hasSpeakerFace)
         {
             contextNote = string.IsNullOrWhiteSpace(contextNote)
@@ -497,6 +505,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
 
         bool hasSpeakerFace = speakerFaceJpeg is { Length: > 0 };
         string contextNote = BuildVoiceContextNote(userTranscript: transcript);
+        if (ActiveWebAppContextHintProvider?.Invoke() is { Length: > 0 } webAppHint)
+        {
+            contextNote = string.IsNullOrWhiteSpace(contextNote)
+                ? webAppHint
+                : $"{contextNote}\n{webAppHint}";
+        }
         string fullMessage = BuildSttTranscriptMessage(contextNote, transcript, hasSpeakerFace);
 
         var payload = new Dictionary<string, object?>
@@ -2076,9 +2090,23 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 10000,
                     },
+                    ["ui.set_app_thumbnail"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Set or replace the thumbnail image (card cover) shown in the 🎮 Jeux menu for a saved mini-app (e.g. 'patate-uno'). Accepts PNG, JPEG or WebP via image_base64 or url/path (HTTPS or Muse-relative /api/... or /fs/raw/...). Takes priority over built-in/default icons immediately.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["name"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Saved app slug (from ui.list_apps), e.g. 'patate-uno'." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["image_base64"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Base64-encoded PNG/JPEG/WebP image (or data:image/... URI)." },
+                            ["url"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "HTTPS image URL or Muse-relative file path (e.g. /api/...)." },
+                        },
+                        ["timeout_ms"] = 15000,
+                    },
                     ["ui.open_app"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Open a previously saved HTML mini-app on the tablet screen.",
+                        ["description"] = "Open a previously saved HTML mini-app on the tablet screen (returns {name, source, bytes, sha256}). Set force_refresh=true after updating a Muse Space so the tablet re-fetches /fs/raw/workspace/ts-spaces/{name}/index.html instead of reusing the local cached copy.",
                         ["required"] = new Dictionary<string, object?>
                         {
                             ["name"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Saved app name (from ui.list_apps)." },
@@ -2086,8 +2114,40 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["optional"] = new Dictionary<string, object?>
                         {
                             ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional display title." },
+                            ["force_refresh"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Default false. Set true to re-fetch the latest HTML from the Muse Space and overwrite the local copy." },
                         },
                         ["timeout_ms"] = 10000,
+                    },
+                    ["webapp.call_action"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Invoke a voice action declared by the currently open interactive HTML webapp (via window.patate.registerActions). Returns the webapp's JSON result. If `spokenLine` is present in the result, speak it verbatim. If `needsInput` is present, ask the question (`spokenLine`), listen to the reply, and call the action again with the completed params.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["name"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Action name declared by the active webapp (e.g. 'human_played', 'undo', 'state')." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["params"] = new Dictionary<string, object?> { ["type"] = "object", ["description"] = "Optional JSON object of parameters matching the action declaration." },
+                        },
+                        ["timeout_ms"] = 8000,
+                    },
+                    ["webapp.get_state"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Shortcut for webapp.call_action(name='state') to read the current public state of the active interactive webapp.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 8000,
+                    },
+                    ["ui.reload_app"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Force-reload the currently open (or named) mini-app by re-fetching /fs/raw/workspace/ts-spaces/{name}/index.html, overwriting the local copy in apps/, redisplaying it immediately, and returning {name, source, bytes, sha256} plus initial web diagnostics so you can confirm the exact version loaded.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["name"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional app slug (defaults to the currently open app)." },
+                            ["title"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional display title." },
+                        },
+                        ["timeout_ms"] = 12000,
                     },
                     ["ui.list_apps"] = new Dictionary<string, object?>
                     {

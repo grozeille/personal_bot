@@ -64,7 +64,42 @@ internal sealed class MuseWebAppOverlay : Panel
           window.patate = {
             send: function(text) { post({ type: 'say', text: String(text || '') }); },
             close: function() { post({ type: 'close' }); },
-            action: function(name, data) { post({ type: 'action', name: String(name || ''), data: data || {} }); }
+            action: function(name, data) { post({ type: 'action', name: String(name || ''), data: data || {} }); },
+            registerActions: function(spec) { post({ type: 'register_actions', spec: spec || {} }); },
+            listen: function(opts) { post({ type: 'listen', prompt: (opts && opts.prompt) ? String(opts.prompt) : '' }); }
+          };
+
+          window.__patateDispatchAction = function(callId, name, params) {
+            function reply(res) {
+              post({ type: 'action_result', callId: String(callId || ''), result: res });
+            }
+            try {
+              var handler = window.patate && typeof window.patate.onAction === 'function' ? window.patate.onAction : null;
+              if (!handler) {
+                var frames = document.querySelectorAll('iframe');
+                for (var i = 0; i < frames.length; i++) {
+                  try {
+                    var fw = frames[i].contentWindow;
+                    if (fw && fw.patate && typeof fw.patate.onAction === 'function') {
+                      handler = fw.patate.onAction.bind(fw.patate);
+                      break;
+                    }
+                  } catch (e) {}
+                }
+              }
+              if (!handler) {
+                reply({ ok: false, error: 'window.patate.onAction non défini dans la webapp.' });
+                return;
+              }
+              Promise.resolve(handler(name, params || {})).then(function(out) {
+                if (out && typeof out === 'object') reply(out);
+                else reply({ ok: true, value: out });
+              }).catch(function(err) {
+                reply({ ok: false, error: String(err && err.message ? err.message : err) });
+              });
+            } catch (err) {
+              reply({ ok: false, error: String(err && err.message ? err.message : err) });
+            }
           };
 
           ['log', 'warn', 'error'].forEach(function(lvl) {
@@ -190,9 +225,175 @@ internal sealed class MuseWebAppOverlay : Panel
     public event Action? SpotifyPlayerClosed;
     public event Action? SpotifyOAuthClosed;
     public event Action? TalkRequested;
+    public event Action<string?>? WebListenRequested;
     public event Action<string>? WebMessageToPatate;
     public event Action<string, string>? WebActionRequested;
     public event Action<string>? LogMessage;
+
+    internal sealed record WebAppDeclaredAction(string Name, string Description, string ParamsSummary);
+    internal sealed record WebAppActionSpec(string App, IReadOnlyList<WebAppDeclaredAction> Actions);
+
+    private readonly object _actionSpecLock = new();
+    private WebAppActionSpec? _activeActionSpec;
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<Dictionary<string, object?>>> _pendingActionCalls = new();
+    private int _actionCallSeq;
+
+    internal WebAppActionSpec? ActiveActionSpec
+    {
+        get { lock (_actionSpecLock) return _activeActionSpec; }
+    }
+
+    public string? BuildActiveWebAppContextHint()
+    {
+        if (!_isOpen) return null;
+        WebAppActionSpec? spec = ActiveActionSpec;
+        if (spec is null || spec.Actions.Count == 0) return null;
+        var sb = new StringBuilder();
+        sb.Append($"[WebApp active : {spec.App}. Actions vocales disponibles via webapp.call_action :\n");
+        foreach (WebAppDeclaredAction act in spec.Actions)
+        {
+            string sig = string.IsNullOrWhiteSpace(act.ParamsSummary) ? $"{act.Name}()" : $"{act.Name}({act.ParamsSummary})";
+            sb.Append($"- {sig} : {act.Description}\n");
+        }
+        sb.Append("RÈGLE : si l'action retourne `spokenLine`, dis exactement cette phrase à voix haute. Si `needsInput` est renseigné, pose cette question (`spokenLine`), écoute la réponse puis rappelle l'action complétée.]");
+        return sb.ToString();
+    }
+
+    public async Task<Dictionary<string, object?>> CallActionAsync(string name, string paramsJson, CancellationToken ct = default)
+    {
+        if (!_isOpen)
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "aucune webapp active sur la tablette." };
+        }
+        WebAppActionSpec? spec = ActiveActionSpec;
+        if (spec is null || spec.Actions.Count == 0)
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "la webapp active n'a déclaré aucune action vocale (window.patate.registerActions)." };
+        }
+        if (!spec.Actions.Any(a => string.Equals(a.Name, name, StringComparison.OrdinalIgnoreCase)))
+        {
+            string avail = string.Join(", ", spec.Actions.Select(a => a.Name));
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"action inconnue '{name}'. Actions disponibles : {avail}" };
+        }
+
+        string callId = "act-" + Interlocked.Increment(ref _actionCallSeq);
+        var tcs = new TaskCompletionSource<Dictionary<string, object?>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingActionCalls[callId] = tcs;
+        try
+        {
+            string jsCallId = JsonSerializer.Serialize(callId);
+            string jsName = JsonSerializer.Serialize(name);
+            string safeParams = string.IsNullOrWhiteSpace(paramsJson) ? "{}" : paramsJson;
+            string script = $"window.__patateDispatchAction && window.__patateDispatchAction({jsCallId}, {jsName}, {safeParams});";
+
+            void DispatchOnUi()
+            {
+                try
+                {
+                    if (!_isOpen || _webView?.CoreWebView2 is null)
+                    {
+                        tcs.TrySetResult(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "aucune webapp active sur la tablette." });
+                        return;
+                    }
+                    _ = _webView.CoreWebView2.ExecuteScriptAsync(script);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetResult(new Dictionary<string, object?> { ["ok"] = false, ["error"] = ex.Message });
+                }
+            }
+
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(DispatchOnUi));
+            }
+            else
+            {
+                DispatchOnUi();
+            }
+
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+            using var reg = timeoutCts.Token.Register(() => tcs.TrySetCanceled(timeoutCts.Token));
+            Dictionary<string, object?> result = await tcs.Task.ConfigureAwait(false);
+            bool ok = result.TryGetValue("ok", out object? okVal) && okVal is bool b ? b : true;
+            AddWebLog(ok ? "log" : "warn", $"webapp.call_action({name}) ok={ok}", "bridge");
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            AddWebLog("warn", $"webapp.call_action({name}) timeout (5s)", "bridge");
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"la webapp n'a pas répondu à l'action '{name}' (timeout 5 s)." };
+        }
+        catch (Exception ex)
+        {
+            AddWebLog("error", $"webapp.call_action({name}) erreur: {ex.Message}", "bridge");
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = ex.Message };
+        }
+        finally
+        {
+            _pendingActionCalls.TryRemove(callId, out _);
+        }
+    }
+
+    private void ClearActionSpecAndPending()
+    {
+        lock (_actionSpecLock) _activeActionSpec = null;
+        foreach (var kv in _pendingActionCalls)
+        {
+            if (_pendingActionCalls.TryRemove(kv.Key, out var tcs))
+            {
+                tcs.TrySetResult(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "webapp fermée ou rechargée." });
+            }
+        }
+    }
+
+    private void HandleRegisterActionsMessage(JsonElement root)
+    {
+        if (!root.TryGetProperty("spec", out JsonElement specEl) || specEl.ValueKind != JsonValueKind.Object) return;
+        string app = specEl.TryGetProperty("app", out JsonElement appEl) && appEl.ValueKind == JsonValueKind.String
+            ? (appEl.GetString() ?? "").Trim()
+            : (_titleLabel.Text ?? "webapp");
+        var list = new List<WebAppDeclaredAction>();
+        if (specEl.TryGetProperty("actions", out JsonElement arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in arr.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                string? name = item.TryGetProperty("name", out JsonElement nEl) && nEl.ValueKind == JsonValueKind.String ? nEl.GetString()?.Trim() : null;
+                if (string.IsNullOrWhiteSpace(name)) continue;
+                string desc = item.TryGetProperty("description", out JsonElement dEl) && dEl.ValueKind == JsonValueKind.String ? (dEl.GetString() ?? "").Trim() : "";
+                string paramsSummary = "";
+                if (item.TryGetProperty("params", out JsonElement pEl) && pEl.ValueKind == JsonValueKind.Object)
+                {
+                    paramsSummary = string.Join(", ", pEl.EnumerateObject().Select(p => p.Name));
+                }
+                list.Add(new WebAppDeclaredAction(name, desc, paramsSummary));
+            }
+        }
+        lock (_actionSpecLock)
+        {
+            _activeActionSpec = new WebAppActionSpec(app, list);
+        }
+        AddWebLog("log", $"registerActions({app}): {list.Count} action(s) [{string.Join(", ", list.Select(a => a.Name))}]", "bridge");
+        LogMessage?.Invoke($"WebApp '{app}' registered {list.Count} voice action(s).");
+    }
+
+    private void HandleActionResultMessage(JsonElement root)
+    {
+        string? callId = root.TryGetProperty("callId", out JsonElement idEl) && idEl.ValueKind == JsonValueKind.String ? idEl.GetString() : null;
+        if (string.IsNullOrWhiteSpace(callId) || !_pendingActionCalls.TryRemove(callId, out var tcs)) return;
+        var dict = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        if (root.TryGetProperty("result", out JsonElement resEl) && resEl.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty prop in resEl.EnumerateObject())
+            {
+                dict[prop.Name] = prop.Value.Clone();
+            }
+        }
+        if (!dict.ContainsKey("ok")) dict["ok"] = true;
+        tcs.TrySetResult(dict);
+    }
 
     /// <summary>Téléchargeur asynchrone d'assets VM Muse (/fs/raw/...) via Noise_XX pour les mini-apps.</summary>
     public Func<string, CancellationToken, Task<byte[]?>>? MuseAssetFetcher { get; set; }
@@ -333,6 +534,7 @@ internal sealed class MuseWebAppOverlay : Panel
         _currentMode = "html";
         _allowedExternalRootHost = null;
         _currentExternalUrl = null;
+        ClearActionSpecAndPending();
         ResetDiagnostics();
         _navCompletedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         UpdateNavBackVisibility(false);
@@ -1045,12 +1247,13 @@ internal sealed class MuseWebAppOverlay : Panel
                         if (data is { Length: > 0 })
                         {
                             string mime = GuessMimeType(fsRawPath);
+                            string cacheHeader = IsHtmlAssetPath(fsRawPath) ? "no-store" : "public, max-age=86400";
                             var ms = new MemoryStream(data, writable: false);
                             e.Response = _env.CreateWebResourceResponse(
                                 ms,
                                 200,
                                 "OK",
-                                $"Content-Type: {mime}\r\nCache-Control: public, max-age=86400\r\nAccess-Control-Allow-Origin: *");
+                                $"Content-Type: {mime}\r\nCache-Control: {cacheHeader}\r\nAccess-Control-Allow-Origin: *");
                         }
                         else
                         {
@@ -1137,6 +1340,24 @@ internal sealed class MuseWebAppOverlay : Panel
                 string dataJson = root.TryGetProperty("data", out JsonElement dataEl) ? dataEl.GetRawText() : "{}";
                 WebActionRequested?.Invoke(actName.Trim(), dataJson);
             }
+            else if (type == "register_actions")
+            {
+                HandleRegisterActionsMessage(root);
+            }
+            else if (type == "action_result")
+            {
+                HandleActionResultMessage(root);
+            }
+            else if (type == "listen")
+            {
+                string? prompt = root.TryGetProperty("prompt", out JsonElement prEl) && prEl.ValueKind == JsonValueKind.String
+                    ? prEl.GetString()?.Trim()
+                    : null;
+                if (WebListenRequested is not null)
+                    WebListenRequested.Invoke(string.IsNullOrWhiteSpace(prompt) ? null : prompt);
+                else
+                    TalkRequested?.Invoke();
+            }
             else if (type == "log"
                 && root.TryGetProperty("message", out JsonElement msgEl)
                 && msgEl.ValueKind == JsonValueKind.String)
@@ -1157,6 +1378,7 @@ internal sealed class MuseWebAppOverlay : Panel
 
     private void DestroyWebView()
     {
+        ClearActionSpecAndPending();
         WebView2? wv = _webView;
         _webView = null;
         if (wv is null) return;
@@ -1239,6 +1461,7 @@ internal sealed class MuseWebAppOverlay : Panel
         string clean = path.Split('?', '#')[0];
         return Path.GetExtension(clean).ToLowerInvariant() switch
         {
+            ".html" or ".htm" => "text/html; charset=utf-8",
             ".jpg" or ".jpeg" => "image/jpeg",
             ".png" => "image/png",
             ".webp" => "image/webp",
@@ -1360,26 +1583,40 @@ internal sealed class MuseWebAppOverlay : Panel
             _museFsCacheFolder,
             Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fsRawPath))) + ".bin");
 
+    private static bool IsHtmlAssetPath(string fsRawPath)
+    {
+        string clean = fsRawPath.Split('?', '#')[0];
+        string ext = Path.GetExtension(clean);
+        return ext.Equals(".html", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".htm", StringComparison.OrdinalIgnoreCase);
+    }
+
     private Task<byte[]?> FetchOrReadCachedMuseAssetAsync(string fsRawPath, CancellationToken ct = default)
     {
         string cacheFile = GetMuseCacheFilePath(fsRawPath);
-        try
+        bool isHtml = IsHtmlAssetPath(fsRawPath);
+        // Ne jamais servir indéfiniment un .html/.htm depuis musefs-cache : toujours re-télécharger la dernière version
+        // (les images/sons/polices restent en cache disque pour un chargement instantané).
+        if (!isHtml)
         {
-            if (File.Exists(cacheFile))
+            try
             {
-                byte[] cached = File.ReadAllBytes(cacheFile);
-                if (cached.Length > 0) return Task.FromResult<byte[]?>(cached);
+                if (File.Exists(cacheFile))
+                {
+                    byte[] cached = File.ReadAllBytes(cacheFile);
+                    if (cached.Length > 0) return Task.FromResult<byte[]?>(cached);
+                }
+            }
+            catch
+            {
             }
         }
-        catch
-        {
-        }
 
-        Task<byte[]?> task = _inFlightAssets.GetOrAdd(fsRawPath, key => FetchAndCacheSingleAssetAsync(key, cacheFile));
+        Task<byte[]?> task = _inFlightAssets.GetOrAdd(fsRawPath, key => FetchAndCacheSingleAssetAsync(key, cacheFile, bypassCacheRead: isHtml));
         return ct.CanBeCanceled ? task.WaitAsync(ct) : task;
     }
 
-    private async Task<byte[]?> FetchAndCacheSingleAssetAsync(string fsRawPath, string cacheFile)
+    private async Task<byte[]?> FetchAndCacheSingleAssetAsync(string fsRawPath, string cacheFile, bool bypassCacheRead = false)
     {
         try
         {
@@ -1389,7 +1626,7 @@ internal sealed class MuseWebAppOverlay : Panel
             await _assetFetchGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (File.Exists(cacheFile))
+                if (!bypassCacheRead && File.Exists(cacheFile))
                 {
                     byte[] cached = await File.ReadAllBytesAsync(cacheFile).ConfigureAwait(false);
                     if (cached.Length > 0) return cached;
@@ -1403,6 +1640,20 @@ internal sealed class MuseWebAppOverlay : Panel
                     {
                         Directory.CreateDirectory(_museFsCacheFolder);
                         await File.WriteAllBytesAsync(cacheFile, fetched).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                    return fetched;
+                }
+
+                // Repli hors-ligne : si la VM ne répond plus pour un HTML, utiliser la dernière copie en cache.
+                if (bypassCacheRead && File.Exists(cacheFile))
+                {
+                    try
+                    {
+                        byte[] fallback = await File.ReadAllBytesAsync(cacheFile).ConfigureAwait(false);
+                        if (fallback.Length > 0) return fallback;
                     }
                     catch
                     {

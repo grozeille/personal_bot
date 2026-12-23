@@ -47,6 +47,7 @@ internal sealed class MuseHeadController
 
     private readonly Func<string, int, string, CancellationToken, Task<string>> _tcpSender;
     private readonly Func<(string Host, int Port)> _endpointResolver;
+    private readonly Func<bool> _isOnExternalPower;
     private readonly object _anchorLock = new();
     private double _gestureAnchorYawDeg;
     private double _gestureAnchorPitchDeg = ActiveRestPitchDeg;
@@ -88,10 +89,24 @@ internal sealed class MuseHeadController
 
     public MuseHeadController(
         Func<string, int, string, CancellationToken, Task<string>>? tcpSender = null,
-        Func<(string Host, int Port)>? endpointResolver = null)
+        Func<(string Host, int Port)>? endpointResolver = null,
+        Func<bool>? isOnExternalPower = null)
     {
         _tcpSender = tcpSender ?? SendTcpLineAsync;
         _endpointResolver = endpointResolver ?? ResolveEndpoint;
+        _isOnExternalPower = isOnExternalPower ?? DefaultIsOnExternalPower;
+    }
+
+    private static bool DefaultIsOnExternalPower()
+    {
+        try
+        {
+            return System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus != System.Windows.Forms.PowerLineStatus.Offline;
+        }
+        catch
+        {
+            return true;
+        }
     }
 
     public static IReadOnlyCollection<string> AvailableGestureNames => EmbeddedGestures.Value.Keys;
@@ -256,6 +271,10 @@ internal sealed class MuseHeadController
     {
         (string host, int port) = _endpointResolver();
         string target = $"{host}:{port}";
+        if (!_isOnExternalPower())
+        {
+            return new MuseHeadCommandResult(false, target, "tablette débranchée (sur batterie) — moteurs désactivés");
+        }
         try
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);

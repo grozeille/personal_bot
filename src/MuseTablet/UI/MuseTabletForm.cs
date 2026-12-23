@@ -227,6 +227,13 @@ internal sealed class MuseTabletForm : Form
             }
         };
         _webAppOverlay.WebActionRequested += HandleWebOverlayAction;
+        _webAppOverlay.WebListenRequested += prompt => Ui(() =>
+        {
+            if (!_recording && !_speaking)
+            {
+                HandleFaceTap();
+            }
+        });
         Controls.Add(_webAppOverlay);
 
         // Framerate adaptatif pour ménager l'Atom Z3745D et laisser toute la marge au wake word ONNX :
@@ -621,6 +628,8 @@ internal sealed class MuseTabletForm : Form
             Ui(() => AppendLog($"head.look_at_face captured silent face crop ({faceBytes.Length} B) for next Muse turn"));
         };
 
+        link.ActiveWebAppContextHintProvider = () => _webAppOverlay.BuildActiveWebAppContextHint();
+        link.DeviceTools.WebAppActionCaller = (name, paramsJson, ct) => _webAppOverlay.CallActionAsync(name, paramsJson, ct);
         link.DeviceTools.WebAppRequested += req => Ui(() =>
         {
             _renderer.WakeUp(_clock.Elapsed);
@@ -2671,8 +2680,7 @@ internal sealed class MuseTabletForm : Form
         bool fromWakeWord = wakePrefixPcm16k is { Length: > 0 };
         int captureSampleRate = _wakeListener is not null ? OpenWakeWordEngine.SampleRate : MuseVoiceCall.SampleRate;
         bool hasExternalStt = MuseAudioSelection.GetOrderedSttProviders().Count > 0;
-        bool expectPcWakeVerify = fromWakeWord && hasExternalStt && captureSampleRate == OpenWakeWordEngine.SampleRate
-            && wakeScore < _wakeThreshold;
+        bool expectPcWakeVerify = fromWakeWord && hasExternalStt && captureSampleRate == OpenWakeWordEngine.SampleRate;
 
         // Si le wake word arrive sans aucun STT externe actif avec un score trop faible (hors seuil strict), on rejette sans bruit
         if (fromWakeWord && !hasExternalStt && wakeScore < _wakeThreshold)
@@ -3837,12 +3845,14 @@ internal sealed class MuseTabletForm : Form
             else if (isWon && string.Equals(game, "feed_patate", StringComparison.OrdinalIgnoreCase))
             {
                 _petStore.RecordMeal(now);
-                AppendLog($"Pet meal recorded (feed_patate won): energy={_petStore.Energy}/5, bathroom due in 30 min");
+                _renderer.HappyUntilUtc = DateTime.UtcNow.AddMinutes(10);
+                AppendLog($"Pet meal recorded (feed_patate won): energy={_petStore.Energy}/5, bathroom due in 30 min, happy 10 min");
             }
             else if (isWon && string.Equals(game, "patate_runner", StringComparison.OrdinalIgnoreCase))
             {
                 _petStore.ClearBathroom();
-                AppendLog("Pet bathroom done (patate_runner won)");
+                _renderer.HappyUntilUtc = DateTime.UtcNow.AddMinutes(10);
+                AppendLog("Pet bathroom done (patate_runner won), happy 10 min");
             }
             else if (isLost)
             {

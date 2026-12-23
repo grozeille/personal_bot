@@ -12,6 +12,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>MuseTablet</AssemblyName>
     <RootNamespace>MuseTablet</RootNamespace>
+    <ApplicationIcon>..\TabletApp\app.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>

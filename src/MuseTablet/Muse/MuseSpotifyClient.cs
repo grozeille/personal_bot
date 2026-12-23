@@ -44,6 +44,9 @@ internal sealed class MuseSpotifyConfig
 
     [JsonPropertyName("last_story")]
     public MuseSpotifyLastPlayed? LastStory { get; set; }
+
+    [JsonPropertyName("history")]
+    public List<MuseSpotifyLastPlayed> History { get; set; } = new();
 }
 
 internal sealed class MuseSpotifyLastPlayed
@@ -236,6 +239,14 @@ internal sealed class MuseSpotifyClient : IDisposable
         get { lock (_stateLock) return _config.LastStory?.Clone(); }
     }
 
+    public IReadOnlyList<MuseSpotifyLastPlayed> GetHistory()
+    {
+        lock (_stateLock)
+        {
+            return _config.History.Select(h => h.Clone()).ToList();
+        }
+    }
+
     public void RememberLastPlayed(
         string rawUri,
         string? title = null,
@@ -303,6 +314,24 @@ internal sealed class MuseSpotifyClient : IDisposable
             _config.LastPlayed = entry;
             if (isStory) _config.LastStory = entry.Clone();
             else _config.LastMusic = entry.Clone();
+            _config.History ??= new List<MuseSpotifyLastPlayed>();
+            int existingIdx = _config.History.FindIndex(h => string.Equals(h.Uri, uri, StringComparison.Ordinal));
+            if (existingIdx >= 0)
+            {
+                MuseSpotifyLastPlayed old = _config.History[existingIdx];
+                if (string.IsNullOrWhiteSpace(entry.Title)) entry.Title = old.Title;
+                if (string.IsNullOrWhiteSpace(entry.Subtitle)) entry.Subtitle = old.Subtitle;
+                if (string.IsNullOrWhiteSpace(entry.ContextUri)) entry.ContextUri = old.ContextUri;
+                if (string.IsNullOrWhiteSpace(entry.ShowUri)) entry.ShowUri = old.ShowUri;
+                if (string.IsNullOrWhiteSpace(entry.ImageUrl)) entry.ImageUrl = old.ImageUrl;
+                if (entry.DurationMs <= 0) entry.DurationMs = old.DurationMs;
+                _config.History.RemoveAt(existingIdx);
+            }
+            _config.History.Insert(0, entry.Clone());
+            if (_config.History.Count > 100)
+            {
+                _config.History.RemoveRange(100, _config.History.Count - 100);
+            }
             SaveConfigLocked();
         }
     }
@@ -1612,7 +1641,7 @@ internal sealed class MuseSpotifyClient : IDisposable
                 if (string.Equals(path, "/player", StringComparison.OrdinalIgnoreCase))
                 {
                     bool autoResume = qs.TryGetValue("auto_resume", out string? ar) && ar == "1";
-                    string html = BuildPlayerHtml(_sessionSecret, TabletPlayerName, VolumePercent, LastPlayed, autoResume);
+                    string html = BuildPlayerHtml(_sessionSecret, TabletPlayerName, VolumePercent, LastPlayed, autoResume, GetHistory());
                     await WriteHttpResponseAsync(stream, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html), ct).ConfigureAwait(false);
                     return;
                 }
@@ -1781,12 +1810,29 @@ internal sealed class MuseSpotifyClient : IDisposable
         string deviceName,
         int initialVolumePercent = DefaultVolumePercent,
         MuseSpotifyLastPlayed? lastPlayed = null,
-        bool autoResumeLast = false)
+        bool autoResumeLast = false,
+        IReadOnlyList<MuseSpotifyLastPlayed>? history = null)
     {
         string jsSecret = JsonSerializer.Serialize(sessionSecret);
         string jsName = JsonSerializer.Serialize(deviceName);
         int clampedInitVol = Math.Clamp(initialVolumePercent, 5, 100);
         string jsInitVol = (clampedInitVol / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
+        string jsHistory = JsonSerializer.Serialize((history ?? Array.Empty<MuseSpotifyLastPlayed>())
+            .Where(h => !string.IsNullOrWhiteSpace(h.Uri))
+            .Take(100)
+            .Select(h => new
+            {
+                uri = h.Uri,
+                title = h.Title ?? "",
+                subtitle = h.Subtitle ?? "",
+                context_uri = h.ContextUri ?? "",
+                show_uri = h.ShowUri ?? "",
+                image_url = h.ImageUrl ?? "",
+                is_story = h.IsStory,
+                position_ms = h.GetResumePositionMs(),
+                duration_ms = Math.Max(0, h.DurationMs),
+                updated_utc = h.UpdatedUtc.ToString("o", CultureInfo.InvariantCulture),
+            }));
         string jsLastPlayed = lastPlayed is not null && !string.IsNullOrWhiteSpace(lastPlayed.Uri)
             ? JsonSerializer.Serialize(new
             {
@@ -1984,6 +2030,14 @@ internal sealed class MuseSpotifyClient : IDisposable
                 font-size: 12.5px; color: #9db2ce; margin-top: 3px;
                 white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
               }
+              .tab.recent-tab.active { background: #38bdf8; color: #06131d; }
+              .pager {
+                grid-column: 1 / -1; display: flex; justify-content: center; align-items: center;
+                gap: 12px; padding: 10px 0 6px;
+              }
+              .pager button { padding: 9px 16px; border-radius: 999px; font-size: 14px; background: rgba(255,255,255,0.12); }
+              .pager button:disabled { opacity: 0.35; cursor: default; }
+              .pager-info { font-size: 14px; font-weight: 700; color: #9db2ce; }
               .empty-msg {
                 grid-column: 1 / -1; color: #9db2ce; padding: 28px 12px;
                 text-align: center; font-size: 16px;
@@ -2022,6 +2076,9 @@ internal sealed class MuseSpotifyClient : IDisposable
               const SECRET = {{jsSecret}};
               const DEVICE_NAME = {{jsName}};
               const LAST_PLAYED = {{jsLastPlayed}};
+              const HISTORY_DATA = {{jsHistory}};
+              const RECENT_PAGE_SIZE = 12;
+              let recentPage = 0;
               const AUTO_RESUME_LAST = {{jsAutoResume}};
               const DEFAULT_MUSIC_IMG = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231db954'/%3E%3Cstop offset='100%25' stop-color='%23103622'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23g)'/%3E%3Cpath d='M52 80a10 10 0 1 1-6-9.2V40l36-8v38a10 10 0 1 1-6-9.2V45.5l-24 5.3V80z' fill='%23ffffff'/%3E%3C/svg%3E";
               const DEFAULT_STORY_IMG = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='s' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%238b5cf6'/%3E%3Cstop offset='100%25' stop-color='%232e1065'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23s)'/%3E%3Cpath d='M28 36c11-4 22-4 32 2 10-6 21-6 32-2v48c-11-4-22-4-32 2-10-6-21-6-32-2V36zm32 6v40' stroke='%23ffffff' stroke-width='5' fill='none' stroke-linejoin='round'/%3E%3C/svg%3E";
@@ -2036,7 +2093,7 @@ internal sealed class MuseSpotifyClient : IDisposable
               let storiesHasMore = true;
               let storiesLoading = false;
               let storiesLoaded = false;
-              let activePlIdx = 0; // -1 = onglet Histoires
+              let activePlIdx = -2; // -2 = onglet Récent (premier), -1 = onglet Histoires
               let currentTrackUri = (LAST_PLAYED && LAST_PLAYED.uri) ? LAST_PLAYED.uri : '';
               let currentContextUri = (LAST_PLAYED && LAST_PLAYED.context_uri) ? LAST_PLAYED.context_uri : '';
               let currentShowUri = (LAST_PLAYED && LAST_PLAYED.show_uri) ? LAST_PLAYED.show_uri : '';
@@ -2059,9 +2116,6 @@ internal sealed class MuseSpotifyClient : IDisposable
                 const cov = document.getElementById('cover');
                 if (cov) cov.src = LAST_PLAYED.image_url;
               }
-              if (LAST_PLAYED && LAST_PLAYED.is_story) {
-                activePlIdx = -1;
-              }
 
               function postLastPlayed(payload, force) {
                 if (!payload || !payload.uri) return;
@@ -2076,6 +2130,24 @@ internal sealed class MuseSpotifyClient : IDisposable
                 lastSavedTrackUri = payload.uri;
                 lastSavedPosMs = pos;
                 lastSavedAtMs = nowMs;
+                // Met à jour l'historique local en direct (tête de liste, sans doublon)
+                const hIdx = HISTORY_DATA.findIndex(h => h.uri === payload.uri);
+                const oldH = hIdx >= 0 ? HISTORY_DATA[hIdx] : null;
+                const nextH = {
+                  uri: payload.uri,
+                  title: payload.title || (oldH ? oldH.title : ''),
+                  subtitle: payload.subtitle || (oldH ? oldH.subtitle : ''),
+                  context_uri: payload.context_uri || (oldH ? oldH.context_uri : ''),
+                  show_uri: payload.show_uri || (oldH ? oldH.show_uri : ''),
+                  image_url: payload.image_url || (oldH ? oldH.image_url : ''),
+                  is_story: !!payload.is_story,
+                  position_ms: pos,
+                  duration_ms: Math.max(0, Math.round(payload.duration_ms || (oldH ? oldH.duration_ms : 0))),
+                  updated_utc: new Date().toISOString()
+                };
+                if (hIdx >= 0) HISTORY_DATA.splice(hIdx, 1);
+                HISTORY_DATA.unshift(nextH);
+                if (HISTORY_DATA.length > 100) HISTORY_DATA.length = 100;
                 fetch('/last-played?s=' + encodeURIComponent(SECRET), {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
@@ -2093,7 +2165,7 @@ internal sealed class MuseSpotifyClient : IDisposable
                 const isStory = !!LAST_PLAYED.is_story
                   || uri.indexOf('spotify:episode:') === 0
                   || uri.indexOf('spotify:show:') === 0;
-                const posMs = (!isCtx && LAST_PLAYED.position_ms > 0) ? Math.round(LAST_PLAYED.position_ms) : 0;
+                const posMs = (!isCtx && isStory && LAST_PLAYED.position_ms > 0) ? Math.round(LAST_PLAYED.position_ms) : 0;
                 await playUriOnTablet(uri, isCtx, ctx, isStory, LAST_PLAYED.show_uri || null, posMs);
                 return true;
               }
@@ -2387,16 +2459,20 @@ internal sealed class MuseSpotifyClient : IDisposable
                   document.getElementById('btnPlay').textContent = state.paused ? '▶' : '⏸';
                   document.getElementById('status').textContent = state.paused ? 'En pause' : 'En lecture sur la tablette';
                   if (player && player.getVolume) {
-                    player.getVolume().then(v => {
-                      if (typeof v === 'number' && !isNaN(v)) {
-                        const pct = Math.max(5, Math.min(100, Math.round(v * 100)));
-                        curVol = pct / 100;
-                        updateVolLabel(pct);
-                        if (Math.abs(pct - lastSavedVolPct) >= 2) {
-                          persistVolPct(pct);
+                    const volNowMs = Date.now();
+                    if (!window.__lastVolPollMs || (volNowMs - window.__lastVolPollMs) >= 10000) {
+                      window.__lastVolPollMs = volNowMs;
+                      player.getVolume().then(v => {
+                        if (typeof v === 'number' && !isNaN(v)) {
+                          const pct = Math.max(5, Math.min(100, Math.round(v * 100)));
+                          curVol = pct / 100;
+                          updateVolLabel(pct);
+                          if (Math.abs(pct - lastSavedVolPct) >= 2) {
+                            persistVolPct(pct);
+                          }
                         }
-                      }
-                    }).catch(() => {});
+                      }).catch(() => {});
+                    }
                   }
                   if (window.patate && window.patate.action) {
                     window.patate.action('spotify_state', { playing: !state.paused });
@@ -2497,6 +2573,12 @@ internal sealed class MuseSpotifyClient : IDisposable
                 tabs.innerHTML = '';
                 list.innerHTML = '';
 
+                const recentTab = document.createElement('button');
+                recentTab.className = 'tab recent-tab' + (activePlIdx === -2 ? ' active' : '');
+                recentTab.textContent = 'Récent';
+                recentTab.onclick = () => { activePlIdx = -2; recentPage = 0; renderPlaylists(); };
+                tabs.appendChild(recentTab);
+
                 playlistsData.forEach((pl, i) => {
                   const b = document.createElement('button');
                   b.className = 'tab' + (i === activePlIdx ? ' active' : '');
@@ -2514,6 +2596,59 @@ internal sealed class MuseSpotifyClient : IDisposable
                   if (!storiesLoaded) loadMoreStories();
                 };
                 tabs.appendChild(storyTab);
+
+                if (activePlIdx === -2) {
+                  if (HISTORY_DATA.length === 0) {
+                    const msg = document.createElement('div');
+                    msg.className = 'empty-msg';
+                    msg.textContent = 'Aucune écoute récente pour l’instant — lance une musique ou une histoire !';
+                    list.appendChild(msg);
+                    return;
+                  }
+                  const totalPages = Math.max(1, Math.ceil(HISTORY_DATA.length / RECENT_PAGE_SIZE));
+                  if (recentPage >= totalPages) recentPage = totalPages - 1;
+                  if (recentPage < 0) recentPage = 0;
+                  const slice = HISTORY_DATA.slice(recentPage * RECENT_PAGE_SIZE, (recentPage + 1) * RECENT_PAGE_SIZE);
+                  slice.forEach(item => {
+                    const isCtx = item.uri.indexOf('spotify:playlist:') === 0
+                      || item.uri.indexOf('spotify:album:') === 0
+                      || item.uri.indexOf('spotify:show:') === 0;
+                    const badge = item.is_story ? 'Histoire' : 'Musique';
+                    const fallback = item.is_story ? DEFAULT_STORY_IMG : DEFAULT_MUSIC_IMG;
+                    list.appendChild(createTileCard(
+                      item.uri,
+                      item.title || (item.is_story ? 'Histoire' : 'Musique'),
+                      item.subtitle || '',
+                      item.image_url,
+                      fallback,
+                      badge,
+                      () => {
+                        const posMs = (!isCtx && item.is_story && item.position_ms > 0) ? Math.round(item.position_ms) : 0;
+                        playUriOnTablet(item.uri, isCtx, !isCtx ? (item.context_uri || null) : null, !!item.is_story, item.show_uri || null, posMs);
+                      }
+                    ));
+                  });
+                  if (totalPages > 1) {
+                    const pager = document.createElement('div');
+                    pager.className = 'pager';
+                    const prevBtn = document.createElement('button');
+                    prevBtn.textContent = '← Précédent';
+                    prevBtn.disabled = recentPage <= 0;
+                    prevBtn.onclick = () => { recentPage--; renderPlaylists(); };
+                    const info = document.createElement('span');
+                    info.className = 'pager-info';
+                    info.textContent = 'Page ' + (recentPage + 1) + ' / ' + totalPages;
+                    const nextBtn = document.createElement('button');
+                    nextBtn.textContent = 'Suivant →';
+                    nextBtn.disabled = recentPage >= totalPages - 1;
+                    nextBtn.onclick = () => { recentPage++; renderPlaylists(); };
+                    pager.appendChild(prevBtn);
+                    pager.appendChild(info);
+                    pager.appendChild(nextBtn);
+                    list.appendChild(pager);
+                  }
+                  return;
+                }
 
                 if (activePlIdx === -1) {
                   if (storiesData.length > 0) {
@@ -2540,7 +2675,19 @@ internal sealed class MuseSpotifyClient : IDisposable
                     list.appendChild(msg);
                     return;
                   }
-                  storiesData.forEach(st => list.appendChild(buildStoryCard(st)));
+                  // Trie les histoires : celles écoutées récemment en premier (selon l'historique local), puis les autres
+                  const recentRank = new Map();
+                  HISTORY_DATA.forEach((h, idx) => {
+                    if (!h.is_story) return;
+                    if (h.uri && !recentRank.has(h.uri)) recentRank.set(h.uri, idx);
+                    if (h.show_uri && !recentRank.has(h.show_uri)) recentRank.set(h.show_uri, idx);
+                  });
+                  const sortedStories = storiesData.map((st, origIdx) => {
+                    const r1 = recentRank.has(st.uri) ? recentRank.get(st.uri) : 999999;
+                    const r2 = (st.show_uri && recentRank.has(st.show_uri)) ? recentRank.get(st.show_uri) : 999999;
+                    return { st, origIdx, rank: Math.min(r1, r2) };
+                  }).sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.origIdx - b.origIdx));
+                  sortedStories.forEach(entry => list.appendChild(buildStoryCard(entry.st)));
                   updateStoriesFooter(list);
                   return;
                 }

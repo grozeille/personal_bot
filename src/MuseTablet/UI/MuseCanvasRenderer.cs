@@ -354,6 +354,9 @@ internal sealed class MuseCanvasRenderer : IDisposable
     /// <summary>Envie de toilette (échéance +30 min après le repas) : affiche l'icône toilette en colonne droite.</summary>
     public bool BathroomActive { get; set; }
 
+    /// <summary>Si dans le futur, garde le visage de Patate heureux (Happy) au repos (ex. 10 min après un repas ou toilette).</summary>
+    public DateTime HappyUntilUtc { get; set; } = DateTime.MinValue;
+
     public void Draw(SKCanvas canvas, int width, int height, double timeSec, double dtSec)
     {
         TimeSpan now = TimeSpan.FromSeconds(timeSec);
@@ -446,7 +449,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
                     MuseCallState.Working => RobotExpression.Thinking,
                     MuseCallState.Connecting => RobotExpression.Thinking,
                     MuseCallState.Error => RobotExpression.Shocked,
-                    _ => RobotExpression.Neutral,
+                    _ => DateTime.UtcNow < HappyUntilUtc ? RobotExpression.Happy : RobotExpression.Neutral,
                 };
             if (desired != _lastAutomaticExpr || (_expression.Current != desired && _sleep.IsAwake && _expression.Current != RobotExpression.Tired))
             {

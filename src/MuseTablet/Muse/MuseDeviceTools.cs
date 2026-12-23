@@ -109,6 +109,7 @@ internal sealed class MuseDeviceTools
     public event Action? UnoTurnCompleted; // Patate vient de poser une carte ou piocher -> au tour de l'humain (pas d'écoute de suivi)
     public event Action<string>? EmotionSuggested;
     public event Action<MuseWebAppRequest>? WebAppRequested;
+    public Func<string, string, CancellationToken, Task<Dictionary<string, object?>>>? WebAppActionCaller { get; set; }
     public event Action<MuseWebUrlRequest>? WebUrlRequested;
     public event Action? WebAppCloseRequested;
     public event Action<MuseImageDisplayRequest>? ImageRequested;
@@ -272,8 +273,20 @@ internal sealed class MuseDeviceTools
             case "ui.save_app":
                 return HandleUiSaveApp(paramsEl);
 
+            case "ui.set_app_thumbnail":
+                return await HandleUiSetAppThumbnailAsync(paramsEl, ct).ConfigureAwait(false);
+
             case "ui.open_app":
                 return await HandleUiOpenAppAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "ui.reload_app":
+                return await HandleUiReloadAppAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "webapp.call_action":
+                return await HandleWebAppCallActionAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "webapp.get_state":
+                return await HandleWebAppGetStateAsync(ct).ConfigureAwait(false);
 
             case "ui.list_apps":
                 return HandleUiListApps();
@@ -1895,23 +1908,98 @@ internal sealed class MuseDeviceTools
         {
             return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "missing required parameter: name" };
         }
+        bool forceRefresh = ReadBool(paramsEl, "force_refresh") ?? ReadBool(paramsEl, "refresh") ?? false;
+        string? title = ReadString(paramsEl, "title");
+        return await OpenOrReloadAppAsync(name, title, forceRefresh, ct).ConfigureAwait(false);
+    }
 
+    private async Task<Dictionary<string, object?>> HandleWebAppCallActionAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? name = ReadString(paramsEl, "name");
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "missing required parameter: name" };
+        }
+        if (WebAppActionCaller is null)
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "pont vocal webapp non initialisé." };
+        }
+        string paramsJson = paramsEl.TryGetProperty("params", out JsonElement pEl) && pEl.ValueKind == JsonValueKind.Object
+            ? pEl.GetRawText()
+            : "{}";
+        Dictionary<string, object?> res = await WebAppActionCaller(name.Trim(), paramsJson, ct).ConfigureAwait(false);
+        return res;
+    }
+
+    private Task<Dictionary<string, object?>> HandleWebAppGetStateAsync(CancellationToken ct)
+    {
+        if (WebAppActionCaller is null)
+        {
+            return Task.FromResult(new Dictionary<string, object?> { ["ok"] = false, ["error"] = "pont vocal webapp non initialisé." });
+        }
+        return WebAppActionCaller("state", "{}", ct);
+    }
+
+    private async Task<Dictionary<string, object?>> HandleUiReloadAppAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? name = ReadString(paramsEl, "name") ?? CurrentAppSlug;
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "no app currently open and missing parameter: name" };
+        }
+        string? title = ReadString(paramsEl, "title");
+        return await OpenOrReloadAppAsync(name, title, forceRefresh: true, ct).ConfigureAwait(false);
+    }
+
+    private async Task<Dictionary<string, object?>> OpenOrReloadAppAsync(
+        string name,
+        string? customTitle,
+        bool forceRefresh,
+        CancellationToken ct)
+    {
         string slug = SanitizeAppSlug(name);
         string path = Path.Combine(_appsDir, slug + ".html");
         string? html = null;
-        if (File.Exists(path))
+        string source = "local_cache";
+
+        if (forceRefresh || !File.Exists(path))
+        {
+            // Charge / recharge depuis le Muse Space natif OU depuis workspace/your_files/{slug}.html
+            var candidates = new List<string>
+            {
+                $"/fs/raw/workspace/ts-spaces/{slug}/index.html",
+                $"/fs/raw/workspace/your_files/{slug}.html",
+            };
+            if (File.Exists(path))
+            {
+                string existing = File.ReadAllText(path, Encoding.UTF8);
+                foreach (Match m in Regex.Matches(existing, @"sandbox://([A-Za-z0-9_./\-]+\.html?)", RegexOptions.IgnoreCase))
+                {
+                    string fsPath = "/fs/raw/" + m.Groups[1].Value.TrimStart('/');
+                    if (!candidates.Contains(fsPath, StringComparer.OrdinalIgnoreCase))
+                    {
+                        candidates.Add(fsPath);
+                    }
+                }
+            }
+
+            foreach (string candidate in candidates)
+            {
+                byte[]? remote = await _imageFetcher(candidate, ct).ConfigureAwait(false);
+                if (remote is { Length: > 0 and <= MaxAppHtmlBytes })
+                {
+                    html = Encoding.UTF8.GetString(remote);
+                    SaveAppFile(slug, html);
+                    source = "remote_space";
+                    break;
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(html) && File.Exists(path))
         {
             html = File.ReadAllText(path, Encoding.UTF8);
-        }
-        else
-        {
-            // Repli : tente de charger un Muse Space natif depuis /fs/raw/workspace/ts-spaces/{slug}/index.html
-            byte[]? remote = await _imageFetcher($"/fs/raw/workspace/ts-spaces/{slug}/index.html", ct).ConfigureAwait(false);
-            if (remote is { Length: > 0 and <= MaxAppHtmlBytes })
-            {
-                html = Encoding.UTF8.GetString(remote);
-                SaveAppFile(slug, html);
-            }
+            source = "local_cache";
         }
 
         if (string.IsNullOrWhiteSpace(html))
@@ -1923,14 +2011,21 @@ internal sealed class MuseDeviceTools
             };
         }
 
-        string title = ReadString(paramsEl, "title") ?? slug.Replace('-', ' ');
+        byte[] utf8 = Encoding.UTF8.GetBytes(html);
+        string shaShort = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(utf8))[..12].ToLowerInvariant();
+        string title = customTitle ?? ExtractHtmlTitle(html) ?? slug.Replace('-', ' ');
         SetCurrentAppSlug(slug);
         SetInteractiveWebAppOpen(true);
         WebAppRequested?.Invoke(new MuseWebAppRequest(title, html));
         var payload = new Dictionary<string, object?>
         {
-            ["message"] = $"Mini-app « {title} » ouverte sur la tablette.",
+            ["message"] = forceRefresh
+                ? $"Mini-app « {title} » rechargée ({source}, {utf8.Length} octets, sha256={shaShort})."
+                : $"Mini-app « {title} » ouverte sur la tablette.",
             ["name"] = slug,
+            ["source"] = source,
+            ["bytes"] = utf8.Length,
+            ["sha256"] = shaShort,
         };
         await AppendInitialWebDiagnosticsAsync(payload, settleMs: 1200, ct).ConfigureAwait(false);
         return Ok(payload);
@@ -2018,7 +2113,7 @@ internal sealed class MuseDeviceTools
             {
                 string title = System.Net.WebUtility.HtmlEncode(ReadGameTitle(slug));
                 sb.Append("<button class=\"game\" onclick=\"try{window.patate&&patate.action('open_game',{name:'" + slug + "'})}catch(e){}\">");
-                sb.Append("<div class=\"game-img\">" + GameMenuImageForSlug(slug) + "</div><div class=\"n\">" + title + "</div></button>");
+                sb.Append("<div class=\"game-img\">" + GameMenuImageForSlug(slug, _appsDir) + "</div><div class=\"n\">" + title + "</div></button>");
             }
             sb.Append("</div>");
         }
@@ -2072,9 +2167,129 @@ internal sealed class MuseDeviceTools
         return "🎲";
     }
 
-    /// <summary>Illustration SVG intégrée (aucun asset externe) affichée sur la carte du jeu dans le menu 🎮, à la place de l'emoji.</summary>
-    internal static string GameMenuImageForSlug(string slug)
+    private static readonly string[] ThumbnailExtensions = [".jpg", ".jpeg", ".png", ".webp"];
+
+    private async Task<Dictionary<string, object?>> HandleUiSetAppThumbnailAsync(JsonElement paramsEl, CancellationToken ct)
     {
+        string? rawName = ReadString(paramsEl, "name");
+        if (string.IsNullOrWhiteSpace(rawName))
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "missing required parameter: name" };
+        }
+        string slug = SanitizeAppSlug(rawName);
+        if (string.IsNullOrWhiteSpace(slug))
+        {
+            return new Dictionary<string, object?> { ["ok"] = false, ["error"] = $"invalid app name: {rawName}" };
+        }
+
+        string? b64 = ReadString(paramsEl, "image_base64") ?? ReadString(paramsEl, "data_base64") ?? ReadString(paramsEl, "base64");
+        string? url = ReadString(paramsEl, "url") ?? ReadString(paramsEl, "image_url") ?? ReadString(paramsEl, "path");
+
+        byte[]? bytes = null;
+        if (!string.IsNullOrWhiteSpace(b64))
+        {
+            bytes = TryDecodeBase64Image(b64);
+        }
+        else if (!string.IsNullOrWhiteSpace(url))
+        {
+            bytes = url.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+                ? TryDecodeBase64Image(url)
+                : await _imageFetcher(url, ct).ConfigureAwait(false);
+        }
+
+        if (bytes is not { Length: > 0 } || bytes.Length > MaxImageBytes)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "unable to load thumbnail image: provide valid image_base64 or reachable url",
+            };
+        }
+
+        (string ext, string mime) = DetectThumbnailFormat(bytes);
+        if (string.IsNullOrEmpty(ext))
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "unsupported image format: expected PNG, JPEG or WebP",
+            };
+        }
+
+        Directory.CreateDirectory(_appsDir);
+        DeleteAppThumbnails(slug);
+        string destPath = Path.Combine(_appsDir, slug + ext);
+        File.WriteAllBytes(destPath, bytes);
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["message"] = $"Vignette de « {slug} » mise à jour sur la tablette ({mime}, {bytes.Length / 1024} Ko).",
+            ["name"] = slug,
+            ["bytes"] = bytes.Length,
+            ["mime_type"] = mime,
+            ["hint"] = "Appelle ui.show_games pour rafraîchir visuellement le menu Jeux si souhaité.",
+        });
+    }
+
+    private void DeleteAppThumbnails(string slug)
+    {
+        foreach (string ext in ThumbnailExtensions)
+        {
+            string thumbPath = Path.Combine(_appsDir, slug + ext);
+            if (File.Exists(thumbPath))
+            {
+                File.Delete(thumbPath);
+            }
+        }
+    }
+
+    private static (string Ext, string Mime) DetectThumbnailFormat(byte[] bytes)
+    {
+        if (bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+            return (".jpg", "image/jpeg");
+        if (bytes.Length >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+            return (".png", "image/png");
+        if (bytes.Length >= 12
+            && bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F'
+            && bytes[8] == (byte)'W' && bytes[9] == (byte)'E' && bytes[10] == (byte)'B' && bytes[11] == (byte)'P')
+            return (".webp", "image/webp");
+        return ("", "");
+    }
+
+    private static string? TryLoadCustomGameThumbnailDataUri(string? appsDir, string slug)
+    {
+        if (string.IsNullOrWhiteSpace(appsDir) || !Directory.Exists(appsDir)) return null;
+        try
+        {
+            foreach (string ext in ThumbnailExtensions)
+            {
+                string path = Path.Combine(appsDir, slug + ext);
+                if (!File.Exists(path)) continue;
+                byte[] bytes = File.ReadAllBytes(path);
+                if (bytes.Length == 0 || bytes.Length > MaxImageBytes) continue;
+                string mime = ext switch
+                {
+                    ".png" => "image/png",
+                    ".webp" => "image/webp",
+                    _ => "image/jpeg",
+                };
+                return $"data:{mime};base64," + Convert.ToBase64String(bytes);
+            }
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    /// <summary>Illustration affichée sur la carte du jeu dans le menu 🎮 : vignette locale personnalisée d'abord, puis ressource embarquée, puis SVG.</summary>
+    internal static string GameMenuImageForSlug(string slug, string? appsDir = null)
+    {
+        if (TryLoadCustomGameThumbnailDataUri(appsDir, slug) is { } customPhoto)
+        {
+            string alt = System.Net.WebUtility.HtmlEncode(PrettifyGameSlug(slug));
+            return $"<img src=\"{customPhoto}\" alt=\"{alt}\">";
+        }
         string s = slug.ToLowerInvariant();
         if (s.Contains("angry") || s.Contains("bird") || s.Contains("oiseau") || s.Contains("colere"))
         {
@@ -2314,6 +2529,7 @@ internal sealed class MuseDeviceTools
                 File.Delete(filePath);
                 deleted = true;
             }
+            DeleteAppThumbnails(slug);
 
             string dirPath = Path.Combine(_appsDir, slug);
             if (Directory.Exists(dirPath))
