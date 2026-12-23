@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Prototype Pod Nest Pan/Tilt Stéréo (5 V tout-en-un)</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--background, #ffffff);
+    color: var(--foreground, #171717);
+    font-family: var(--font-sans, system-ui, -apple-system, Segoe UI, sans-serif);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+    margin: 0 0 12px 0;
+  }
+  .stat {
+    background: var(--card, #f8fafc);
+    border: 1px solid var(--border, #e2e8f0);
+    border-radius: var(--radius, 8px);
+    padding: 10px 12px;
+  }
+  .stat .k {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground, #64748b);
+  }
+  .stat .v {
+    font-size: 16px;
+    font-weight: 700;
+    margin-top: 2px;
+  }
+  .img-wrap {
+    border: 1px solid var(--border, #e2e8f0);
+    border-radius: var(--radius, 8px);
+    overflow: hidden;
+    background: #ffffff;
+  }
+  .img-wrap img {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  .note {
+    margin-top: 10px;
+    padding: 10px 12px;
+    background: var(--muted, #f1f5f9);
+    color: var(--foreground, #171717);
+    border-radius: var(--radius, 8px);
+    font-size: 13px;
+  }
+</style>
+</head>
+<body>
+  <div class="stats">
+    <div class="stat">
+      <div class="k">Dimensions Pod</div>
+      <div class="v">180 × 162 × 64 mm</div>
+    </div>
+    <div class="stat">
+      <div class="k">Audio intégré</div>
+      <div class="v">2× HP Ø 40 mm (stéréo)</div>
+    </div>
+    <div class="stat">
+      <div class="k">Surface vs Option A</div>
+      <div class="v">−70 % (292 cm²)</div>
+    </div>
+    <div class="stat">
+      <div class="k">Collisions CAO</div>
+      <div class="v">0,00 mm³ (21/21)</div>
+    </div>
+    <div class="stat">
+      <div class="k">Marge tablette</div>
+      <div class="v">+38,1 mm (Yaw ±90° / Pitch ±45°)</div>
+    </div>
+  </div>
+  <div class="img-wrap">
+    <img src="cad_pod_nest_stereo.png" alt="Prototype CAO Pod Nest Pan/Tilt Stéréo 4 vues">
+  </div>
+  <div class="note">
+    <strong>Même encombrement compact :</strong> les deux mini HP <code>GELRHONR Ø 40 mm</code> (lot de 2) tiennent côte à côte en façade (<code>X = ±25 mm</code>, double grille acoustique symétrique), avec les 2 WAGO déplacés proprement à l'extérieur (<code>X = ±62 mm</code>).
+  </div>
+</body>
+</html>

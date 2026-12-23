@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Pod Nest Pan/Tilt v2 — Tout-en-un 5 V DC</title>
+<style>
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    background: transparent;
+    color: var(--foreground, #e5e7eb);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .img-wrap {
+    border-radius: var(--radius, 8px);
+    overflow: hidden;
+    border: 1px solid var(--border, #2e3440);
+    background: #0e1117;
+  }
+  .img-wrap img {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+  }
+  .card {
+    background: var(--card, #1c2128);
+    color: var(--card-foreground, #e5e7eb);
+    border: 1px solid var(--border, #2e3440);
+    border-radius: var(--radius, 8px);
+    padding: 12px 14px;
+  }
+  .card.c1 { border-color: color-mix(in srgb, #4ade80 45%, var(--border, #2e3440)); }
+  .card.c2 { border-color: color-mix(in srgb, #facc15 45%, var(--border, #2e3440)); }
+  .card.c3 { border-color: color-mix(in srgb, #38bdf8 55%, var(--border, #2e3440)); }
+  .card h3 {
+    margin: 0 0 6px 0;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted-foreground, #9aa4b2);
+  }
+  .kpi {
+    display: flex;
+    gap: 8px;
+    margin: 0 0 8px 0;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border, #2e3440);
+  }
+  .kpi > div { flex: 1; }
+  .kpi .lbl {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground, #9aa4b2);
+  }
+  .kpi .val {
+    font-size: 14px;
+    font-weight: 700;
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .card ul { margin: 0; padding-left: 16px; }
+  .card li { margin: 2px 0; }
+  .ok { color: #4ade80; font-weight: 600; }
+  .yel { color: #facc15; font-weight: 600; }
+  .sky { color: #38bdf8; font-weight: 600; }
+  .note {
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: var(--radius, 8px);
+    background: var(--card, #1c2128);
+    border: 1px solid var(--border, #2e3440);
+    color: var(--muted-foreground, #9aa4b2);
+    font-size: 12px;
+  }
+  .note strong { color: var(--foreground, #e5e7eb); }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 11.5px;
+    background: var(--muted, #272e3a);
+    color: var(--foreground, #e5e7eb);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+  <div class="img-wrap">
+    <img src="cad_pod_nest_v2.png" alt="Pod Nest Pan/Tilt v2 — 4 vues CAO haute précision (Z-buffer 2x)">
+  </div>
+
+  <div class="grid">
+    <div class="card c3">
+      <h3>Dimensions &amp; gain</h3>
+      <div class="kpi">
+        <div><div class="lbl">Boîtier</div><div class="val">180×162</div></div>
+        <div><div class="lbl">Surface</div><div class="val sky">−70 %</div></div>
+      </div>
+      <ul>
+        <li>Hauteur socle : <code>64 mm</code> (2 ½ po)</li>
+        <li>Empreinte : <code>292 cm²</code> vs <code>988 cm²</code> (Option A)</li>
+        <li>Plus étroit que la tablette Dell (<code>216 mm</code>)</li>
+      </ul>
+    </div>
+
+    <div class="card c1">
+      <h3>Audio &amp; autonomie</h3>
+      <div class="kpi">
+        <div><div class="lbl">Haut-parleurs</div><div class="val ok">2× Ø40</div></div>
+        <div><div class="lbl">Mini UPS</div><div class="val ok">1200 mAh</div></div>
+      </div>
+      <ul>
+        <li>Berceaux concaves <code>R=20,4 mm</code> (0 vis / 0 colle)</li>
+        <li>Double grille acoustique symétrique en façade</li>
+        <li>UPS <code>98×28×28 mm</code> pour déplacer sans reboot du Pi</li>
+      </ul>
+    </div>
+
+    <div class="card c2">
+      <h3>Mécanique &amp; câbles</h3>
+      <div class="kpi">
+        <div><div class="lbl">Collisions</div><div class="val ok">0,00 mm³</div></div>
+        <div><div class="lbl">Marge ±45°</div><div class="val yel">+17,7 mm</div></div>
+      </div>
+      <ul>
+        <li>Audit complet : <strong>120/120 paires OK</strong></li>
+        <li>Colonne Tilt alignée + gousset <code>36,2 mm</code> à 45°</li>
+        <li>Câbles tablette &amp; Tilt passent par le centre <code>Ø 54 mm</code></li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="note">
+    <strong>Alimentation unique 5 V DC :</strong> bloc externe <code>BTF-LIGHTING 5 V / 6 A</code> déjà possédé → 1 seul câble fin à l'arrière. Aucun <code>120 V AC</code> dans le boîtier. Fichier FreeCAD : <code>hardware/cad/out/pod_nest_assemblage.step</code>.
+  </div>
+</body>
+</html>
