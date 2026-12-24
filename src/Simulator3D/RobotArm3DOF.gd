@@ -17,10 +17,10 @@ var _current := {"yaw": 0.0, "pitch": 0.0, "roll": 0.0}
 var _track: Array = []
 var _track_t := 0.0
 var _track_active := false
-var _cam_yaw := deg_to_rad(45.0)
+var _cam_yaw := deg_to_rad(30.0)
 var _cam_pitch := deg_to_rad(12.0)
-var _cam_dist := 0.8
-const CAM_TARGET := Vector3(0, 0.15, 0.0)
+var _cam_dist := 0.42
+const CAM_TARGET := Vector3(0, 0.17, 0.0)
 
 @onready var _pan_pivot: Node3D = $Head/base/u_court_48/pan_mg996r/PanPivot
 @onready var _tilt_pivot: Node3D = $Head/base/u_court_48/pan_mg996r/PanPivot/TiltPivot

@@ -71,28 +71,27 @@ position = Vector3(0, -0.05, 0)
 material = SubResource("Mat_dark")
 
 [node name="Head" parent="." instance=ExtResource("2_head")]
-rotation = Vector3(0, 3.14159, 0)
 
 [node name="PiBoard" type="CSGBox3D" parent="."]
 mesh = SubResource("Mesh_box")
 scale = Vector3(0.085, 0.015, 0.056)
-position = Vector3(0.09, 0.033, 0.06)
+position = Vector3(-0.09, 0.033, -0.06)
 material = SubResource("Mat_pcb")
 
 [node name="PiUsb" type="CSGBox3D" parent="."]
 mesh = SubResource("Mesh_box")
 scale = Vector3(0.03, 0.016, 0.014)
-position = Vector3(0.09, 0.034, 0.095)
+position = Vector3(-0.09, 0.034, -0.095)
 material = SubResource("Mat_bracket")
 
 [node name="PcaBoard" type="CSGBox3D" parent="."]
 mesh = SubResource("Mesh_box")
 scale = Vector3(0.062, 0.012, 0.026)
-position = Vector3(0.02, 0.031, -0.075)
+position = Vector3(-0.02, 0.031, 0.075)
 material = SubResource("Mat_pcb")
 
 [node name="PsuMod" type="CSGBox3D" parent="."]
 mesh = SubResource("Mesh_box")
 scale = Vector3(0.045, 0.02, 0.022)
-position = Vector3(-0.07, 0.035, 0.075)
+position = Vector3(0.07, 0.035, -0.075)
 material = SubResource("Mat_servo")
