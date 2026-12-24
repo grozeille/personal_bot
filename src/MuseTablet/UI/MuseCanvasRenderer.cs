@@ -88,6 +88,8 @@ internal sealed class MuseCanvasRenderer : IDisposable
     }
 
     public bool IsPaired { get; set; }
+    /// <summary>Aperçu local (--preview-emotion) : dessine le visage même non appairé (test sans compte Muse).</summary>
+    public bool PreviewMode { get; set; }
     public bool IsOnline { get; set; }
     public bool UseEveFace { get; set; } = true;
     public bool HasPendingAnnouncement { get; set; }
@@ -383,7 +385,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
             return;
         }
 
-        if (!IsPaired)
+        if (!IsPaired && !PreviewMode)
         {
             canvas.Clear(new SKColor(10, 14, 24));
             DrawUnpairedGuide(canvas, width, height);

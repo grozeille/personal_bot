@@ -1893,6 +1893,9 @@ public sealed class MuseProtocolAndClientTests
         Assert.Equal(TabletApp.UI.RobotExpression.Mean, meanExpr);
         Assert.True(MuseTablet.UI.MuseCanvasRenderer.TryResolveExpression("triste", out var tiredExpr));
         Assert.Equal(TabletApp.UI.RobotExpression.Tired, tiredExpr);
+        Assert.True(MuseTablet.UI.MuseCanvasRenderer.TryResolveExpression("kawaii", out var kawaiiExpr));
+        Assert.Equal(TabletApp.UI.RobotExpression.Kawaii, kawaiiExpr);
+        Assert.True(TabletApp.UI.FacePainter.Blinks(TabletApp.UI.RobotExpression.Kawaii));
     }
 
     [Fact]

@@ -33,10 +33,14 @@ internal static class Program
         float wakeThreshold = ParseRange(ReadOption(args, "--wake-threshold"), 0.05f, 0.99f, 0.70f);
         float pitchFactor = ParseRange(ReadOption(args, "--pitch"), 0.5f, 2.0f, MuseVoiceNoteClient.DefaultPitchFactor);
         float robotMix = ParseRange(ReadOption(args, "--robot"), 0.0f, 1.0f, MuseVoiceNoteClient.DefaultRobotMix);
-        Size? windowSize = ParseSize(ReadOption(args, "--size"));
+        // --windowed : fenêtre bordée centrée (test local) au lieu du plein écran sans bordure ;
+        // --size WxH explicite reste prioritaire.
+        Size? windowSize = ParseSize(ReadOption(args, "--size"))
+            ?? (args.Contains("--windowed") ? new Size(1024, 720) : null);
         string? updateSource = ReadOption(args, "--update-source");
         string? sttUrl = ReadOption(args, "--stt-url");
         bool autoTestPhoto = args.Contains("--test-photo");
+        string? previewEmotion = ReadOption(args, "--preview-emotion");
 
         var store = new MuseCredentialStore(stateDir);
 
@@ -272,7 +276,8 @@ internal static class Program
                 displayName: displayName,
                 updateSource: updateSource,
                 sttUrl: sttUrl,
-                autoTestPhoto: autoTestPhoto));
+                autoTestPhoto: autoTestPhoto,
+            previewEmotion: previewEmotion));
         }
         finally
         {

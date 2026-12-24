@@ -88,6 +88,7 @@ internal static class FacePainter
         float ox = (width - ViewW * scale) / 2;
         float oy = (height - ViewH * scale) / 2;
 
+
         double open = awake && !Blinks(expression) ? 1.0 : openAmount;
         float squash = (float)Math.Max(0.02, open);
         float squeeze = (float)(1 - 0.1 * yawn);
@@ -106,18 +107,54 @@ internal static class FacePainter
             SvgFaceLoader.PartLayer? busyMouth = mouthOverride is null && expression == RobotExpression.Busy
                 ? SvgFaceLoader.BusyMouth(timeSeconds)
                 : null;
-            SKPicture mouthPic = mouthOverride is null
-                ? busyMouth?.Picture ?? face.Mouth
-                : SvgFaceLoader.For(mouthOverride.Expression).Mouth;
-            float mouthSY = (float)(mouthOverride?.Openness ?? 1.0);
-            RobotExpression mouthExpr = mouthOverride?.Expression ?? expression;
-            float mouthPivotY = mouthOverride is null
-                ? busyMouth?.PivotY ?? face.MouthPivotY
-                : SvgFaceLoader.For(mouthOverride.Expression).MouthPivotY;
+            // Kawaii qui parle : le ω reste fixe (non aplati), seule la langue
+            // suit l'ouverture vocale — le forçage "parole" (Laugh) ne remplace
+            // donc pas la bouche kawaii, il anime seulement sa langue.
+            bool kawaiiSpeaking = expression == RobotExpression.Kawaii
+                && mouthOverride?.Expression == RobotExpression.Laugh
+                && face.Tongue is not null;
+            SKPicture mouthPic = kawaiiSpeaking
+                ? face.Mouth
+                : mouthOverride is null
+                    ? busyMouth?.Picture ?? face.Mouth
+                    : SvgFaceLoader.For(mouthOverride.Expression).Mouth;
+            float mouthSY = kawaiiSpeaking ? 1f : (float)(mouthOverride?.Openness ?? 1.0);
+            RobotExpression mouthExpr = kawaiiSpeaking ? expression : mouthOverride?.Expression ?? expression;
+            float mouthPivotY = kawaiiSpeaking
+                ? face.MouthPivotY
+                : mouthOverride is null
+                    ? busyMouth?.PivotY ?? face.MouthPivotY
+                    : SvgFaceLoader.For(mouthOverride.Expression).MouthPivotY;
 
             float prevGaze = LooksAround(previous) ? 1f : 0f;
             float nextGaze = LooksAround(expression) ? 1f : 0f;
             float mouthNextGaze = LooksAround(mouthExpr) ? 1f : 0f;
+
+            // Langue kawaii (sous le ω) : pleine au repos, animée par la voix
+            // en parole, masquée pendant bâillement/réveil (forçages Sleep/Shocked).
+            if (expression == RobotExpression.Kawaii && face.Tongue is not null
+                && mouthOverride?.Expression is not (RobotExpression.Sleep or RobotExpression.Shocked))
+            {
+                float tongueSY;
+                if (kawaiiSpeaking)
+                {
+                    tongueSY = (float)mouthOverride!.Openness;
+                }
+                else if (settled || previous == RobotExpression.Kawaii)
+                {
+                    tongueSY = 1f;
+                }
+                else
+                {
+                    tongueSY = progress < 0.5 ? 0f : (float)Smooth((progress - 0.5) * 2);
+                }
+                if (tongueSY > 0.01)
+                {
+                    DrawInstance(canvas, face.Tongue.Picture, ox, oy, scale,
+                        ex * mouthParallax * nextGaze, ey * mouthParallax * nextGaze,
+                        1f, tongueSY, FaceCenterX, 360f, glowPaint);
+                }
+            }
 
             DrawMorphPart(canvas, mouthPic, old?.Mouth,
                 settled || SvgFaceLoader.PartsMatch(FacePart.Mouth, previous, mouthExpr),
@@ -138,6 +175,37 @@ internal static class FacePainter
                 ex * nextGaze, ey * nextGaze, ex * prevGaze, ey * prevGaze,
                 squeeze, squash, 550f, face.RightPivotY,
                 old?.RightPivotY ?? face.RightPivotY, progress, glowPaint);
+
+            // Joues kawaii : calque séparé, elles suivent le regard mais PAS le
+            // squash de clignement (sy=1 toujours) — elles ne clignent pas.
+            if (face.LeftCheek is not null && face.RightCheek is not null)
+            {
+                float cheekScale = settled || previous == RobotExpression.Kawaii
+                    ? 1f
+                    : (float)Smooth(progress);
+                if (cheekScale > 0.01)
+                {
+                    DrawInstance(canvas, face.LeftCheek.Picture, ox, oy, scale,
+                        ex * nextGaze, ey * nextGaze, cheekScale, cheekScale,
+                        250f, face.LeftCheek.PivotY, glowPaint);
+                    DrawInstance(canvas, face.RightCheek.Picture, ox, oy, scale,
+                        ex * nextGaze, ey * nextGaze, cheekScale, cheekScale,
+                        550f, face.RightCheek.PivotY, glowPaint);
+                }
+            }
+            else if (old?.LeftCheek is not null && old.RightCheek is not null && !settled && progress < 0.5)
+            {
+                float cheekScale = (float)(1 - Smooth(progress * 2));
+                if (cheekScale > 0.01)
+                {
+                    DrawInstance(canvas, old.LeftCheek.Picture, ox, oy, scale,
+                        ex * prevGaze, ey * prevGaze, cheekScale, cheekScale,
+                        250f, old.LeftCheek.PivotY, glowPaint);
+                    DrawInstance(canvas, old.RightCheek.Picture, ox, oy, scale,
+                        ex * prevGaze, ey * prevGaze, cheekScale, cheekScale,
+                        550f, old.RightCheek.PivotY, glowPaint);
+                }
+            }
 
             if (updateAvailable)
             {
@@ -175,8 +243,10 @@ internal static class FacePainter
     {
         RobotExpression.Neutral => true,
         RobotExpression.Happy => true,
+        RobotExpression.Kawaii => true,
         _ => false,
     };
+
 
     internal static bool LooksAround(RobotExpression expression) => expression switch
     {

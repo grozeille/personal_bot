@@ -123,6 +123,7 @@ internal sealed class MuseTabletForm : Form
     private readonly HashSet<string> _voiceRepeatedMessageIds = new(StringComparer.Ordinal);
     private DateTime _voiceRepeatGuardUntilUtc = DateTime.MinValue;
     private readonly bool _autoTestPhoto;
+    private readonly string? _previewEmotion;
     private int _autoTestPhotoFired;
     private int _conversationFaceLookDone;
 
@@ -139,10 +140,12 @@ internal sealed class MuseTabletForm : Form
         string displayName = "Patate",
         string? updateSource = null,
         string? sttUrl = null,
-        bool autoTestPhoto = false)
+        bool autoTestPhoto = false,
+        string? previewEmotion = null)
     {
         _store = store;
         _autoTestPhoto = autoTestPhoto;
+        _previewEmotion = previewEmotion;
         _voiceHistory = new MuseVoiceHistoryStore(store.StateDirectory);
         _petStore = new MusePetStore(store.StateDirectory);
         _ = Task.Run(() => _voiceHistory.PruneNow());
@@ -179,6 +182,7 @@ internal sealed class MuseTabletForm : Form
 
         _renderer.StateDirectory = _store.StateDirectory;
         _renderer.UseEveFace = useEveFace;
+        _renderer.PreviewMode = previewEmotion is not null;
 
         _ttsPlayer.SpeechRms += rms => _renderer.TargetRms = rms;
 
@@ -441,6 +445,11 @@ internal sealed class MuseTabletForm : Form
             SetThreadExecutionState(EsContinuous | EsDisplayRequired | EsSystemRequired);
             _ttsWorkerTask = Task.Run(() => RunTtsPlaybackLoopAsync(_appCts.Token));
             StartOrRestartLiveLink();
+            if (_previewEmotion is not null)
+            {
+                _renderer.SetEmotionFromMuse(_previewEmotion, _clock.Elapsed, holdSeconds: 3600);
+                _renderer.StatusText = "Aperçu local (non appairé) : " + _previewEmotion;
+            }
             // Préchauffe CoreWebView2Environment 15 s après le boot (une fois AudioRecovery/WakeWord prêts)
             // pour éliminer les ~15 s de démarrage à froid lors de la 1re ouverture d'une mini-app.
             _ = Task.Run(async () =>

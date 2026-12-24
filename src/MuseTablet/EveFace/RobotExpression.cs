@@ -22,6 +22,8 @@ internal enum RobotExpression
     Confirm,
     /// <summary>Occupé : yeux ronds + bouche ... animée (analyse en cours).</summary>
     Busy,
+    /// <summary>Kawaii : formes inspirées de l'image de référence, dessinées dans le format EVE (cyan sur noir).</summary>
+    Kawaii,
 }
 
 /// <summary>
@@ -92,6 +94,7 @@ internal sealed class ExpressionController
             "shocked" or "surprised" => RobotExpression.Shocked,
             "confirm" or "question" => RobotExpression.Confirm,
             "busy" => RobotExpression.Busy,
+            "kawaii" => RobotExpression.Kawaii,
             _ => null,
         };
         if (parsed is null)

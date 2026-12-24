@@ -61,6 +61,9 @@ ce qui saute la transition entre elles.
 | eye-left-arc-down | 10 | 10 |
 | eye-left-x-small | 13 | 13 |
 | eye-left-round | 14 | 14 |
+| eye-left-kawaii-round | kawaii (23 déc.) | kawaii |
+| eye-right-kawaii-round | kawaii (23 déc.) | kawaii |
+| mouth-kawaii-cat | kawaii (23 déc.) | kawaii |
 | eye-right-oval | 01 (absorbe le décalage de 5 et 11) | 1, 5, 11 |
 | eye-right-big-oval | 12 | 12 |
 | eye-right-x | 02 | 2 |

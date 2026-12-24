@@ -33,6 +33,7 @@ internal static class SvgFaceLoader
         ArcUp,
         ArcDown,
         Round,
+        KawaiiRound,
     }
 
     internal enum MouthVariant
@@ -45,6 +46,7 @@ internal static class SvgFaceLoader
         Ring,
         Dot,
         Ellipsis,
+        KawaiiCat,
     }
 
     // Composition de chaque émotion : (œil gauche, œil droit, bouche).
@@ -65,6 +67,7 @@ internal static class SvgFaceLoader
         [RobotExpression.Shocked] = (EyeVariant.BigOval, EyeVariant.BigOval, MouthVariant.Ring),
         [RobotExpression.Confirm] = (EyeVariant.XSmall, EyeVariant.Check, MouthVariant.Dot),
         [RobotExpression.Busy] = (EyeVariant.Round, EyeVariant.Round, MouthVariant.Ellipsis),
+        [RobotExpression.Kawaii] = (EyeVariant.KawaiiRound, EyeVariant.KawaiiRound, MouthVariant.KawaiiCat),
     };
 
     private static string EyeFile(string side, EyeVariant variant) => variant switch
@@ -81,6 +84,7 @@ internal static class SvgFaceLoader
         EyeVariant.ArcUp => $"eye-{side}-arc-up.svg",
         EyeVariant.ArcDown => $"eye-{side}-arc-down.svg",
         EyeVariant.Round => $"eye-{side}-round.svg",
+        EyeVariant.KawaiiRound => $"eye-{side}-kawaii-round.svg",
         _ => throw new ArgumentOutOfRangeException(nameof(variant)),
     };
 
@@ -94,6 +98,7 @@ internal static class SvgFaceLoader
         MouthVariant.Ring => "mouth-ring.svg",
         MouthVariant.Dot => "mouth-dot.svg",
         MouthVariant.Ellipsis => "mouth-ellipsis-3.svg",
+        MouthVariant.KawaiiCat => "mouth-kawaii-cat.svg",
         _ => throw new ArgumentOutOfRangeException(nameof(variant)),
     };
 
@@ -109,6 +114,11 @@ internal static class SvgFaceLoader
         public required PartLayer Left;
         public required PartLayer Right;
         public required PartLayer MouthPart;
+        /// <summary>Joues séparées des yeux (kawaii) : dessinées sans le squash de clignement.</summary>
+        public PartLayer? LeftCheek;
+        public PartLayer? RightCheek;
+        /// <summary>Langue séparée du ω (kawaii) : animée par la voix, le ω reste fixe.</summary>
+        public PartLayer? Tongue;
         public SKPicture EyesLeft => Left.Picture;
         public SKPicture EyesRight => Right.Picture;
         public SKPicture Mouth => MouthPart.Picture;
@@ -309,7 +319,14 @@ internal static class SvgFaceLoader
                 $"Géométrie inattendue pour {expression} " +
                 $"(yeux y={left.PivotY:F0}/{right.PivotY:F0}, bouche y={mouth.PivotY:F0}).");
         }
-        return new FaceLayers { Left = left, Right = right, MouthPart = mouth };
+        var layers = new FaceLayers { Left = left, Right = right, MouthPart = mouth };
+        if (expression == RobotExpression.Kawaii)
+        {
+            layers.LeftCheek = Part("cheek-left-kawaii.svg", "eyes");
+            layers.RightCheek = Part("cheek-right-kawaii.svg", "eyes");
+            layers.Tongue = Part("mouth-kawaii-tongue.svg", "mouth");
+        }
+        return layers;
     }
 
     private static PartLayer Part(string file, string layer)
