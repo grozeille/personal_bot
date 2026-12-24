@@ -1,6 +1,7 @@
 # MuseTablet — Architecture, décisions d'implantation et suivi
 
-> Document de référence technique et de reprise pour la branche `grozeille/muse-charm` (mis à jour le **16 décembre 2026**, basé sur le commit `438114a`).  
+> Document de référence technique et de reprise pour la branche **`main`** (mis à jour le **24 décembre 2026**, basé sur `2628e2c`).  
+> L’ancienne architecture à IA locale (`TabletApp`, `LocalVoiceServer`, `CharmAvatarServer`, `TtsBench`) a été supprimée de `main` et archivée sur **`old_version`** (`02d14e5`).  
 > Voir aussi : [Guide d'utilisation des fonctionnalités (voix, tactile, invariants UX)](muse-tablet-guide-utilisation.md) et [README technique `src/MuseTablet`](../src/MuseTablet/README.md).
 
 ---
@@ -11,7 +12,8 @@
 - **Exécutable** : `src/MuseTablet/MuseTablet.csproj` compilé en single-file autonome `win-x86` (`publish-musetablet/MuseTablet.exe`), déployé dans `C:\Users\mathi\MuseTablet\MuseTablet.exe`, autostart Windows (`MuseTablet.lnk`) + raccourci Bureau `Patate (MuseTablet).lnk`. Cible Velopack après migration : `%LOCALAPPDATA%\MuseTablet\MuseTablet.exe` via `P:\MuseMaj\Setup.exe`.
 - **Service compagnon PC (optionnel)** : `src/MuseSttServer/` — serveur STT local Windows (tray app + WebSocket, Whisper CUDA sur GPU du PC fixe, archive vocale glissante 24 h).
 - **NAS** : lecteur `P:` monté sur le PC et la tablette ; flux Velopack `P:\MuseMaj` (MuseTablet) distinct de `P:\RobotMaj` (TabletApp).
-- **Isolation historique** : `src/TabletApp/` et `src/LocalVoiceServer/` ne doivent **jamais** être modifiés (réutilisation uniquement via `<Compile Include>` / `<EmbeddedResource>` dans `MuseTablet.csproj`). Tout le code ajouté côté Muse est autonome et sans couplage `TabletApp`.
+- **Architecture autonome Muse-only** : les 15 fichiers `.cs` et 3 assets jadis liés depuis `src/TabletApp/` ont été rapatriés dans `src/MuseTablet/` (`EveFace/`, `Skills/`, `Vision/`, `Uno/`, `Assets/`). `src/MuseTablet/MuseTablet.csproj` n'a plus aucune dépendance externe.
+- **Audit matinal automatisé (Orca)** : automation `Audit logs tablette Patate` (`25e01e3e-ff22-4e6e-8f9e-31275e5341d2`) planifiée tous les jours à **07:00** (`America/Toronto`, `antigravity` / `gemini-helium`, effort `xhigh`, session fraîche, lecture seule, precheck SSH sur `192.168.0.52`).
 - **Contraintes de sécurité & confidentialité** :
   - `MuseCredentialStore.DefaultGuideMarkdown` doit rester **≤ 4096 octets UTF-8** (limite serveur Muse).
   - Ne jamais commiter ni logguer `SPOTIFY_CLIENTID`, `spotify.json`, `pairing.json`, `identity.json`, `sdk_token`, `adbkey`, `audio-prefs.json` ou `publish-musetablet/`.
@@ -93,6 +95,8 @@
 | **ADR-12** | **Spotify lecture seule, PKCE embarqué & API 2026** | OAuth 2.0 PKCE sans `CLIENT_SECRET` (uniquement `CLIENT_ID`), ouvert dans `WebView2` embarqué (pour ne pas être masqué par le kiosk `TopMost`), scopes strictement **lecture seule** (aucun scope `playlist-modify-*`), favoris stockés localement dans `spotify.json` (max 16), migration vers `/v1/playlists/{id}/items` (`entry.item`), lecteur Web Playback SDK avec onglet `Histoires`, pagination infinie, mode plein écran avec fondu après 30 s, timer histoire 30 min, volume persisté et ducking conversationnel. | Empêche toute modification accidentelle des playlists du compte parent, survit au changement cassant Spotify Web API 2026, et absorbe le démarrage à froid lent de l'Atom (timeout SDK 28 s / `link.invoke` 45 s). |
 | **ADR-13** | **UI Paramètres 4 onglets & icônes vectorielles SkiaSharp** | Panneau tactile natif SkiaSharp (`Audio`, `STT`, `Routines`, `Spotify`) avec icônes dessinées en vecteurs SkiaSharp / GDI+ (micro sur le bouton `Parler`, play/note dans Spotify) au lieu de glyphes Unicode (`▶`, `♫`). | Windows 10 Segoe UI ne contient pas certains glyphes (affichés en carrés `□`) ; le rendu vectoriel est net à toute taille et coûte < 1 ms. |
 | **ADR-14** | **Récupération audio & CPU Atom** | `WaveInEvent` unique continu + tâche planifiée SYSTEM `--reset-audio` désactivant la veille D3 Intel SST ; désactivation du flou gaussien `enableGlow` et FPS adaptatif (30 / 15 / 5 FPS). | Stabilise le micro Intel SST sur > 24 h sans `.ps1` et ramène le CPU total autour de ~22 % sur l'Atom. |
+| **ADR-15** | **Pont vocal générique WebApp ↔ Patate** | `window.patate.registerActions(spec)`, `window.patate.listen(opts?)` et `window.patate.onAction(name, params)` supportant les iframes `srcdoc` et Promises ; outils génériques `webapp.call_action` / `webapp.get_state` + contexte injecté `[WebApp active : …]`. | Zéro code spécifique par jeu dans `MuseTablet` (Uno, bingo, recette…) ; fix thread WebView2 (`BeginInvoke` avant accès `CoreWebView2`) et fix cache HTML `musefs-cache` (`no-store` pour `.html`/`.htm`). |
+| **ADR-16** | **Vérification wake-word systématique + garde batterie servos** | `expectPcWakeVerify` toujours actif dès qu’un STT externe (`MetaAsr`) est disponible (suppression de `&& wakeScore < _wakeThreshold`) ; blocage automatique de toutes les commandes servos dans `MuseHeadController` lorsque la tablette est sur batterie (`PowerLineStatus.Offline`). | Élimine les faux positifs TV à score élevé (~0,96–0,99) en filtrant sur le préfixe *« Hey Patate »* en streaming (~700 ms), et évite de piloter les moteurs quand la tablette est déplacée hors socle. |
 
 ---
 
@@ -159,10 +163,13 @@ Les tests unitaires ne simulent pas le matériel physique ; les éléments suiva
 
 ## 7. Reste à faire & backlog
 
-1. **Migration Velopack sur la Dell** : lancer une fois `P:\MuseMaj\Setup.exe` puis repointer `MuseTablet.lnk` vers `%LOCALAPPDATA%\MuseTablet\MuseTablet.exe`.
-2. **Découpler `MuseTablet.csproj` de `src/TabletApp/`** : rapatrier les ~15 fichiers liés par `<Compile Include="..\TabletApp\...">` (`FacePainter`, contrôleurs EVE, `Uno*`, `RobotSounds`, `CameraCapture`, `HeadTcpClient`, etc.) avant toute suppression de `TabletApp`.
-3. **Finalisation Git** : mettre à jour le `README.md` racine, clôturer l'issue `#33` (Spotify, implémentée et testée sur tablette) après validation finale, puis merger `grozeille/muse-charm` dans `master`.
-4. **Évolutions futures suivies en issues GitHub** : notamment `#47` (*Reconnaissance du locuteur par empreinte vocale locale ONNX*), mode danse, histoires interactives, compagnon Minecraft/Hytale.
+1. **Déployer le visage *kawaii* (`2628e2c` / `d37f3ce`) sur la Dell** et vérifier le rendu animé (joues fixes au clignement, ω fixe pendant la parole).
+2. **Watchdog Wi-Fi tablette** : dès que la Dell (`192.168.0.52`) est rallumée, vérifier s’il existe un script ou une tâche planifiée Wi-Fi et le versionner dans le repo.
+3. **Corriger le test pré-existant `GUIDE_BYTES > 3000`** dans `MuseAudioSettingsTests.ProgressiveDisclosure_...` (les tests `MuseFaceFramingTests|MuseProtocolAndClientTests` passent à **55/55**).
+4. **Nettoyer le worktree local `C:/Users/mathias/Work/Projects/personal_bot`** (encore sur l'ancien `main` `02d14e5` à cause de fichiers locaux non commités) quand prêt.
+5. **Migration Velopack sur la Dell** : lancer une fois `P:\MuseMaj\Setup.exe` puis repointer `MuseTablet.lnk` vers `%LOCALAPPDATA%\MuseTablet\MuseTablet.exe`.
+6. **Mesures finales Pod Nest v2** : confirmer les cotes exactes du Mini UPS (`B0HNS3CTXL`) avant impression (le Lazy Susan réel est déjà validé dans `hardware/cad/POD_NEST_V2_GUIDE.md`).
+7. **Évolutions futures suivies en issues GitHub** : notamment `#47` (*Reconnaissance du locuteur par empreinte vocale locale ONNX*), mode danse, histoires interactives, compagnon Minecraft/Hytale.
 
 ---
 

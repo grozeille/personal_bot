@@ -35,7 +35,9 @@
   - *« Pause »*, *« Suivant »*, *« Baisse le volume »* → `spotify.control`
   - *« Ajoute cette playlist aux favoris »* / *« Quelles sont mes playlists ? »* / *« Supprime cette playlist »* → `spotify.add_favorite_playlist`, `spotify.list_favorite_playlists`, `spotify.remove_favorite_playlist`
 - **Interface tactile (overlay `WebView2`)** :
-  - **Onglets** : playlists favorites locales (`KPOP`, `Mayssam`, etc.) + onglet **`Histoires`** (*Histoire Enfant* + bouton *Histoire au hasard*).
+  - **Onglets** : **`Récent`** (affiché en premier, historique persistant max 100 entrées paginé par 12 cartes), playlists favorites locales (`KPOP`, `Mayssam`, etc.) + onglet **`Histoires`** (triées par écoute récente en premier + bouton *Histoire au hasard*).
+  - **Accès rapide** : bouton icône note de musique (`♫`) à côté des jeux sur l'écran EVE (ouvre le lecteur si connecté, sinon Paramètres → Spotify).
+  - **Fluidité** : `position_ms` transmis uniquement pour les histoires/podcasts (les musiques démarrent à `0` pour éviter le gel de buffering DRM après 2 s), et `player.getVolume()` throttlé à 1×/10 s.
   - **Grille visuelle** : grandes vignettes carrées (~150×150 px) avec **pagination infinie au scroll** sur les histoires et sur les playlists.
   - **Mode plein écran automatique** : bascule avec fondu fluide au bout de **30 s** pendant la lecture (ou au clic sur la pochette), affichant la pochette en grand et les contrôles essentiels ; retour par clic sur la pochette ou `← Voir les playlists & histoires`.
   - **Volume** : boutons `🔉` / `%` / `🔊` (pas de 8 %), niveau persisté dans `spotify.json` (synchronisé avec la voix) pour rester équilibré face à la voix de Patate.
@@ -52,8 +54,10 @@
 
 ## 3. Mini-apps interactives, navigation Web enfant & médias
 
-- **Mini-apps Web (`ui.show_html`, `ui.save_app`, `ui.list_apps`, `ui.open_app`, `ui.get_logs`)** :
-  - Patate peut générer, sauvegarder et rouvrir des mini-jeux/apps HTML interactives dans `WebView2`, avec résolution transparente des assets `sandbox://` et `/media/raw/` via le proxy `musefs.musetablet.local`.
+- **Mini-apps Web (`ui.show_html`, `ui.save_app`, `ui.list_apps`, `ui.open_app`, `ui.reload_app`, `ui.set_app_thumbnail`, `ui.get_logs`, `webapp.call_action`, `webapp.get_state`)** :
+  - Patate peut générer, sauvegarder, recharger sans cache HTML (`ui.reload_app`), personnaliser la vignette (`ui.set_app_thumbnail`) et rouvrir des mini-jeux/apps HTML interactives dans `WebView2`, avec résolution transparente des assets `sandbox://` et `/media/raw/` via le proxy `musefs.musetablet.local`.
+  - **Pont vocal générique** : n'importe quelle WebApp peut déclarer ses actions (`window.patate.registerActions`) et recevoir des commandes vocales via `webapp.call_action` (spec : [docs/webapps/spec-pont-vocal-webapp.md](webapps/spec-pont-vocal-webapp.md)).
+  - **Humeur & sécurité moteurs** : après avoir gagné à `feed_patate` ou `patate_runner`, Patate reste heureux (`Happy`) pendant **10 min**. Quand la tablette est débranchée (`PowerLineStatus.Offline`), les commandes moteurs/servos sont automatiquement bloquées.
   - Après ouverture d'une mini-app, Muse peut appeler `ui.get_logs` pour lire les erreurs console JS et se corriger.
 - **Navigation Web sécurisée (`ui.open_url`)** :
   - Permet d'ouvrir un site Web adapté (ex. mini-jeu en ligne) avec bouton **Retour** dans la barre supérieure.

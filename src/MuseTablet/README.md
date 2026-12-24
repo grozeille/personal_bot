@@ -2,7 +2,7 @@
 
 Client autonome C#/.NET 8 (`win-x86`, single-file, **zéro Python sur la tablette**) implémentant nativement le protocole open-source [`facebookincubator/muse-gadget-sdk`](https://github.com/facebookincubator/muse-gadget-sdk) pour transformer une **Dell Venue 8 Pro** (Windows 10 32 bits, Intel Atom, 2 Go RAM) en compagnon vocal et tactile **Meta Muse** utilisant directement votre compte Muse personnel.
 
-> Ce sous-projet est indépendant de `src/TabletApp/` et `src/LocalVoiceServer/` (aucune modification dans ces dossiers).
+> Projet 100 % autonome (les anciens modules `TabletApp`, `LocalVoiceServer`, `CharmAvatarServer` et `TtsBench` ont été retirés de `main` et archivés sur la branche **`old_version`**).
 >
 > **Documentation complémentaire** :
 > - [Architecture, décisions d'implantation (ADR) et suivi](../../docs/muse-tablet-architecture-et-suivi.md)
@@ -24,8 +24,8 @@ Client autonome C#/.NET 8 (`win-x86`, single-file, **zéro Python sur la tablett
   - **Spotify lecture seule** (`MuseSpotifyClient.cs`) : OAuth PKCE embarqué dans WebView2, API 2026 `/items`, onglet *Histoires*, pagination infinie, mode plein écran 30 s avec fondu, timer histoire 30 min, ducking conversationnel auto, volume persisté, playlists favorites locales.
   - **Navigation enfant & mini-apps** (`MuseWebAppOverlay.cs`, `MuseUrlSafetyFilter.cs`) : WebView2 préchauffé, proxy `musefs.musetablet.local`, filtre child-safe + blocage streaming vidéo, diagnostic `ui.get_logs`.
   - **Impression, Cast, Google TV, Routines & Inbox** : `MuseImagePrinter.cs` (couleur & coloriage N&B), `MuseChromecastClient.cs` (Cast v2 natif), `MuseAndroidTvAdbClient.cs` (ADB TCP/RSA pur .NET), `MuseRoutineStore.cs` (`schedule` / `tv_youtube`), `MuseInboxStore.cs`, `MuseHeadController.cs`.
-- **Interface, capteurs & OTA** (`UI/`, `Muse/MuseUpdater.cs`) :
-  - Visage EVE SkiaSharp à FPS adaptatif (`MuseCanvasRenderer.cs`), jeu de Uno natif, retour auto au visage (10 min apps/Spotify en pause, 30 min images épinglées/Uno), panneau **Paramètres 4 onglets** (`Audio`, `STT`, `Routines`, `Spotify` — `MuseSettingsPanel.cs`), capteurs WinRT (`MuseTabletSensors.cs`), mises à jour OTA Velopack (`P:\MuseMaj`).
+- **Interface, capteurs & OTA** (`UI/`, `EveFace/`, `Skills/`, `Vision/`, `Uno/`, `Assets/`, `Muse/MuseUpdater.cs`) :
+  - Visage EVE SkiaSharp à FPS adaptatif (`MuseCanvasRenderer.cs`, expressions dans `EveFace/` dont `Kawaii`, icône `.exe` `Assets/app.ico`), jeu de Uno natif (`Uno/`), bouton Spotify `♫` + onglet `Récent` paginé, pont vocal générique WebApp (`webapp.call_action` / `webapp.get_state`), garde batterie pour les servos (`MuseHeadController.cs`), humeur heureuse 10 min après repas/caca, retour auto au visage (10 min apps/Spotify en pause, 30 min images épinglées/Uno), panneau **Paramètres 4 onglets** (`Audio`, `STT`, `Routines`, `Spotify` — `MuseSettingsPanel.cs`), capteurs WinRT (`MuseTabletSensors.cs`), mises à jour OTA Velopack (`P:\MuseMaj`).
 
 ---
 

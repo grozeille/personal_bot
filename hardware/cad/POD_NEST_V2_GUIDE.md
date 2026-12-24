@@ -106,6 +106,7 @@ Rendus HTML sauvegardés dans le repo (`hardware/cad/renders/`) :
 - [ ] Vérifier le stock de visserie (`M2,5`, `M3`, `M4`, vis `1/4"-20`, fil `18–20 AWG`, patins silicone `Ø 16 mm`).
 
 ### Phase 2 — Mesures au pied à coulisse & Ajustement final CAO *(avant d’imprimer !)*
+- [x] Mesurer le **Lazy Susan 4"** reçu : **`94,7 × 94,7 × 8,0 mm`** (vs `95,0 × 95,0 × 8,0 mm` prévus → OK), ouverture centrale **`Ø 54,2 mm`** (vs `Ø 54,0 mm` → OK), trous de coin **`Ø ~3,9 mm`** à **`3,6 mm`** du bord → entraxe **`83,6 mm`** (dans la plage oblongue `74..86 mm` ; vis **M3 + rondelles** directes ou M4 après léger réalésage Ø 4,2 mm).
 - [ ] Mesurer les **2 mini HP GELRHONR** : diamètre exact (estimé `40,0 mm`), **épaisseur réelle** (estimée `22,0 mm`), et position de sortie des câbles → ajuster `SPK_D` / `SPK_DEPTH` dans `generate_nest_pod.py`.
 - [ ] Mesurer le **mini UPS `B0HNS3CTXL`** : dimensions réelles (`98 × 28 × 28 mm` annoncés) et position des ports entrée/sortie → ajouter **4 butées d’angle en L** au fond + **2 colonnettes de maintien sous le couvercle** (avec `+0,5 à +1 mm` de jeu pour ne pas écraser la batterie).
 - [ ] Vérifier le **connecteur DC `B07JMY5XXT`** (trou arrière prévu à `Ø 11,2 mm`, ou passage câble simple si embase bornier non filetée) et confirmer **WAGO vs DAOKAI** (si DAOKAI : mesurer l’entraxe de ses trous de montage).
