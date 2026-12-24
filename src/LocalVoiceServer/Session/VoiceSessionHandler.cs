@@ -25,7 +25,7 @@ public sealed class VoiceSessionHandler
 
     private const string ToolCallReminderSuffix =
         "\n\n[RÈGLE OUTILS]\n" +
-        "Quand une demande nécessite un outil (run_calibration, end_conversation, pause_conversation, take_photo, play_fart, get_datetime, get_location, get_weather, uno_new_game, uno_set_players, uno_play_turn, uno_undo_turn, uno_end_game, etc.), tu DOIS émettre l'appel d'outil (tool_calls) dans CETTE MÊME réponse (ne te contente jamais de dire que tu le fais sans appeler l'outil).";
+        "Quand une demande nécessite un outil (run_calibration, end_conversation, pause_conversation, take_photo, play_fart, get_datetime, get_location, get_weather, uno_new_game, uno_set_players, uno_play_turn, uno_undo_turn, uno_end_game, etc.), tu DOIS émettre l'appel d'outil (tool_calls) dans CETTE MÊME réponse (ne te contente jamais de dire que tu le fais sans appeler l'outil). Tout texte écrit dans ta réponse (y compris avec set_emotion ou play_gesture) est lu directement à voix haute à l'enfant : n'écris JAMAIS de note interne, de réflexion ou de commentaire sur tes outils (ex. « Je mets une émotion joyeuse... »), écris uniquement ta vraie réplique parlée.";
 
     private const string IgnoreInstructionSuffix =
         "\n\n[RÈGLE DE FILTRAGE PIÈCE ANIMÉE]\n" +
@@ -65,6 +65,7 @@ public sealed class VoiceSessionHandler
     private readonly ILogger<VoiceSessionHandler> _logger;
     private readonly SessionSpeakerGuard _speakerGuard;
     private readonly ISessionAudioEnhancer? _enhancer;
+    private readonly ToolAckAudioCache _ackCache;
     private SessionRecorder? _recorder;
 
     private readonly SemaphoreSlim _sendLock = new(1, 1);
@@ -94,7 +95,8 @@ public sealed class VoiceSessionHandler
         VoiceServerConfig config,
         ILogger<VoiceSessionHandler> logger,
         ISpeakerEmbeddingExtractor? speakerExtractor = null,
-        ISessionAudioEnhancer? enhancer = null)
+        ISessionAudioEnhancer? enhancer = null,
+        ToolAckAudioCache? ackCache = null)
     {
         _vad = vad;
         _stt = stt;
@@ -104,6 +106,7 @@ public sealed class VoiceSessionHandler
         _logger = logger;
         _speakerGuard = new SessionSpeakerGuard(speakerExtractor, config.SpeakerLock);
         _enhancer = enhancer;
+        _ackCache = ackCache ?? new ToolAckAudioCache();
     }
 
     public async Task RunAsync(WebSocket socket, CancellationToken ct)
@@ -430,7 +433,8 @@ public sealed class VoiceSessionHandler
             double durSec = pcm16k.Length / 32000.0;
             double rms = PcmAudio.ComputeRms(pcm16k);
 
-            SpeakerDecision spk = _speakerGuard.Evaluate(pcm16k, rms);
+            bool voxLockActive = _enhancer is { IsVoxLockActive: true };
+            SpeakerDecision spk = _speakerGuard.Evaluate(pcm16k, rms, voxLockActive);
             if (spk.Kind == SpeakerDecisionKind.RejectedTooFar)
             {
                 string? rejFile = _recorder?.SaveUtterance(pcm16k, "rej-far");
@@ -474,6 +478,7 @@ public sealed class VoiceSessionHandler
                 return;
             }
 
+            bool shouldActivateVoxLock = false;
             if (spk.Kind == SpeakerDecisionKind.CheckHandoffOnly)
             {
                 if (!_speakerGuard.MatchesHandoffKeyword(transcript))
@@ -494,17 +499,28 @@ public sealed class VoiceSessionHandler
             {
                 _logger.LogInformation("SpeakerLock : voix du locuteur verrouillée (RMS réf={Rms:F0}).", rms);
                 _recorder?.LogEvent("speaker_locked", new { file = uttFile, rms = Math.Round(rms) });
-                if (_enhancer is not null && _enhancer.TryActivateVoxLock(pcm16k))
-                {
-                    _recorder?.LogEvent("voxlock_activated", new { file = uttFile, durSec = Math.Round(durSec, 2) });
-                }
+                shouldActivateVoxLock = _enhancer is { IsVoxLockActive: false };
             }
-            else if (_enhancer is { IsVoxLockActive: false } && _enhancer.TryActivateVoxLock(pcm16k))
+            else if (_enhancer is { IsVoxLockActive: false })
             {
-                _recorder?.LogEvent("voxlock_activated", new { file = uttFile, durSec = Math.Round(durSec, 2) });
+                shouldActivateVoxLock = true;
             }
 
+            // Envoie inputTranscription immédiatement (déclenche le halo de réflexion côté tablette)
+            // et lance l'initialisation ONNX de VoxLock (~1,9 s) en arrière-plan pour 0 ms de latence sur le 1er tour.
             await SendJsonAsync(socket, LiveProtocolCodec.BuildInputTranscription(transcript), ct).ConfigureAwait(false);
+            if (shouldActivateVoxLock && _enhancer is { } enhancerToActivate)
+            {
+                string? capturedUttFile = uttFile;
+                double capturedDurSec = durSec;
+                _ = Task.Run(() =>
+                {
+                    if (enhancerToActivate.TryActivateVoxLock(pcm16k))
+                    {
+                        _recorder?.LogEvent("voxlock_activated", new { file = capturedUttFile, durSec = Math.Round(capturedDurSec, 2) });
+                    }
+                });
+            }
             await RunLlmAndSpeakLockedAsync(socket, transcript, isAudioTurn: true, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -694,7 +710,10 @@ public sealed class VoiceSessionHandler
         bool pendingUnoAction = false;
         string lastUnoToolResult = "";
         int unoActionRetries = 0;
+        Task? pendingAckTask = null;
 
+        try
+        {
         for (int round = 0; round < maxRounds; round++)
         {
             ct.ThrowIfCancellationRequested();
@@ -764,6 +783,8 @@ public sealed class VoiceSessionHandler
                     continue;
                 }
                 _history.Add(new LlmMessage("assistant", reply.Text));
+                await AwaitPendingAckAsync(pendingAckTask).ConfigureAwait(false);
+                pendingAckTask = null;
                 await SpeakAndFinishTurnAsync(socket, reply.Text, ct).ConfigureAwait(false);
                 turnCompletedSent = true;
                 break;
@@ -773,12 +794,18 @@ public sealed class VoiceSessionHandler
             bool hasTerminal = reply.ToolCalls.Any(t => TerminalTools.Contains(t.Name));
             bool allFireAndForget = reply.ToolCalls.All(t =>
                 FireAndForgetTools.Contains(t.Name) || _nonBlockingTools.Contains(t.Name));
+            // Meta (Muse Spark) émet souvent une courte note d'intention dans content lors d'un tool_call
+            // (ex. « Je mets une émotion joyeuse... ») et attend le Round 2 pour formuler la vraie réplique.
+            bool allowFireAndForgetShortcut = allFireAndForget
+                && !reply.ProviderUsed.StartsWith("meta:", StringComparison.OrdinalIgnoreCase);
 
             // Si le modèle dit au revoir + appelle end_conversation, on envoie la voix AVANT
             // le toolCall car TabletApp coupe la session juste après avoir acquitté end_conversation.
             bool spokenBeforeTools = false;
             if (hasTerminal && !hasSilent && !string.IsNullOrWhiteSpace(reply.Text))
             {
+                await AwaitPendingAckAsync(pendingAckTask).ConfigureAwait(false);
+                pendingAckTask = null;
                 await SpeakAudioAndTranscriptAsync(socket, reply.Text, ct).ConfigureAwait(false);
                 spokenBeforeTools = true;
             }
@@ -787,8 +814,40 @@ public sealed class VoiceSessionHandler
             // émis avec un appel d'outil (sinon un LLM local répète son brouillon même si l'outil échoue).
             // On n'insère la paire assistant(tool_calls) + tool qu'une fois les réponses reçues pour éviter
             // qu'un barge-in ou une erreur ne laisse un tool_call orphelin rejeté en 400 par l'API OpenAI/Meta.
-            string assistantHistoryText = (spokenBeforeTools || allFireAndForget) ? reply.Text : "";
-            List<ClientToolResponse> responses = await ExecuteClientToolsAsync(socket, reply.ToolCalls, ct).ConfigureAwait(false);
+            string assistantHistoryText = (spokenBeforeTools || allowFireAndForgetShortcut) ? reply.Text : "";
+            ToolExecutionPlan toolPlan = (!hasSilent && !hasTerminal && !spokenBeforeTools)
+                ? ToolForegroundPolicy.Plan(reply.ToolCalls)
+                : ToolExecutionPlan.Immediate;
+
+            // Si un accusé vocal est déjà en cache mémoire, on pousse ses chunks PCM (~2 ms) juste avant
+            // le toolCall : la tablette lance immédiatement la lecture NAudio en fond pendant que l'outil
+            // lent (ex. take_photo) s'exécute. En cas de cache froid, on envoie le toolCall sans attendre
+            // et on synthétise+stream le filler en parallèle pour ne jamais ralentir l'outil client.
+            bool ackSentBeforeTool = false;
+            if (toolPlan.Mode == ToolExecutionMode.ForegroundWithAck
+                && !string.IsNullOrWhiteSpace(toolPlan.AckPhrase)
+                && _ackCache.TryGetCached(_tts, toolPlan.AckPhrase, _voiceName, out byte[] cachedAckPcm))
+            {
+                await AwaitPendingAckAsync(pendingAckTask).ConfigureAwait(false);
+                pendingAckTask = null;
+                await SendAckPcmAsync(socket, cachedAckPcm, toolPlan.PrimaryToolName!, toolPlan.AckPhrase, fromCache: true, ct).ConfigureAwait(false);
+                ackSentBeforeTool = true;
+            }
+
+            Task? coldAckTask = null;
+            List<ClientToolResponse> responses = await ExecuteClientToolsAsync(
+                socket,
+                reply.ToolCalls,
+                onToolCallSent: (!ackSentBeforeTool
+                    && toolPlan.Mode == ToolExecutionMode.ForegroundWithAck
+                    && !string.IsNullOrWhiteSpace(toolPlan.AckPhrase))
+                    ? () =>
+                    {
+                        coldAckTask = SendSlowToolAckAsync(socket, toolPlan, pendingAckTask, ct);
+                        pendingAckTask = coldAckTask;
+                    }
+                    : null,
+                ct).ConfigureAwait(false);
             foreach (LlmToolCall tc in reply.ToolCalls)
             {
                 if (string.Equals(tc.Name, "uno_end_game", StringComparison.OrdinalIgnoreCase))
@@ -821,6 +880,8 @@ public sealed class VoiceSessionHandler
                 if (spokenLine.Length > 0)
                 {
                     _history.Add(new LlmMessage("assistant", spokenLine));
+                    await AwaitPendingAckAsync(pendingAckTask).ConfigureAwait(false);
+                    pendingAckTask = null;
                     await SpeakAndFinishTurnAsync(socket, spokenLine, ct).ConfigureAwait(false);
                     turnCompletedSent = true;
                     break;
@@ -869,8 +930,10 @@ public sealed class VoiceSessionHandler
                 break;
             }
 
-            if (allFireAndForget && !string.IsNullOrWhiteSpace(reply.Text))
+            if (allowFireAndForgetShortcut && !string.IsNullOrWhiteSpace(reply.Text))
             {
+                await AwaitPendingAckAsync(pendingAckTask).ConfigureAwait(false);
+                pendingAckTask = null;
                 if (!spokenBeforeTools)
                 {
                     await SpeakAndFinishTurnAsync(socket, reply.Text, ct).ConfigureAwait(false);
@@ -886,13 +949,80 @@ public sealed class VoiceSessionHandler
 
         if (!turnCompletedSent)
         {
+            await AwaitPendingAckAsync(pendingAckTask).ConfigureAwait(false);
+            pendingAckTask = null;
             await TrySendJsonAsync(socket, LiveProtocolCodec.BuildTurnComplete(), ct).ConfigureAwait(false);
+        }
+        }
+        finally
+        {
+            await AwaitPendingAckAsync(pendingAckTask).ConfigureAwait(false);
+        }
+    }
+
+    private async Task SendSlowToolAckAsync(
+        WebSocket socket,
+        ToolExecutionPlan plan,
+        Task? previousAckTask,
+        CancellationToken ct)
+    {
+        try
+        {
+            await AwaitPendingAckAsync(previousAckTask).ConfigureAwait(false);
+            if (ct.IsCancellationRequested || string.IsNullOrWhiteSpace(plan.AckPhrase))
+            {
+                return;
+            }
+            byte[] pcm24k = await _ackCache.GetOrSynthesizeAsync(_tts, plan.AckPhrase, _voiceName, ct).ConfigureAwait(false);
+            if (pcm24k.Length == 0 || ct.IsCancellationRequested)
+            {
+                return;
+            }
+            await SendAckPcmAsync(socket, pcm24k, plan.PrimaryToolName ?? "tool", plan.AckPhrase, fromCache: false, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Accusé vocal d'attente ignoré pour {Tool}.", plan.PrimaryToolName);
+        }
+    }
+
+    private async Task SendAckPcmAsync(
+        WebSocket socket,
+        byte[] pcm24k,
+        string toolName,
+        string phrase,
+        bool fromCache,
+        CancellationToken ct)
+    {
+        int chunkSize = Math.Max(1920, _config.Tts.ChunkSizeBytes) & ~1;
+        await SendPcmInChunksAsync(socket, pcm24k, chunkSize, ct).ConfigureAwait(false);
+        _logger.LogInformation("Accusé vocal outil lent ({Tool}, cache={Cache}) : '{Phrase}' ({Bytes} o, {Dur:F1} s).",
+            toolName, fromCache, phrase, pcm24k.Length, pcm24k.Length / 48000.0);
+    }
+
+    private static async Task AwaitPendingAckAsync(Task? ackTask)
+    {
+        if (ackTask is null)
+        {
+            return;
+        }
+        try
+        {
+            await ackTask.ConfigureAwait(false);
+        }
+        catch
+        {
+            // L'erreur ou annulation du filler ne doit jamais perturber le tour principal.
         }
     }
 
     private async Task<List<ClientToolResponse>> ExecuteClientToolsAsync(
         WebSocket socket,
         IReadOnlyList<LlmToolCall> calls,
+        Action? onToolCallSent,
         CancellationToken ct)
     {
         var waiters = new List<(LlmToolCall Call, TaskCompletionSource<ClientToolResponse> Tcs)>(calls.Count);
@@ -904,6 +1034,7 @@ public sealed class VoiceSessionHandler
         }
 
         await SendJsonAsync(socket, LiveProtocolCodec.BuildToolCall(calls), ct).ConfigureAwait(false);
+        onToolCallSent?.Invoke();
 
         var results = new List<ClientToolResponse>(calls.Count);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);

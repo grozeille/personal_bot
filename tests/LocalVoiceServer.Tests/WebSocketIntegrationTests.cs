@@ -130,9 +130,17 @@ public sealed class WebSocketIntegrationTests
         }
         """);
 
-        // Serveur envoie set_emotion -> client acquitte -> serveur envoie audio + transcript + turnComplete
-        string emoCall = await ReceiveTextAsync(ws);
-        Assert.Contains("\"set_emotion\"", emoCall);
+        // Serveur envoie set_emotion (après éventuels chunks d'accusé vocal take_photo) -> client acquitte -> audio + transcript + turnComplete
+        string? emoCall = null;
+        for (int i = 0; i < 6 && emoCall is null; i++)
+        {
+            string msg = await ReceiveTextAsync(ws);
+            if (msg.Contains("\"set_emotion\""))
+            {
+                emoCall = msg;
+            }
+        }
+        Assert.NotNull(emoCall);
         await SendTextAsync(ws, """
         { "toolResponse": { "functionResponses": [{ "id": "tc_emo", "name": "set_emotion", "response": { "result": "ok" } }] } }
         """);
@@ -790,6 +798,209 @@ public sealed class WebSocketIntegrationTests
         Assert.Equal(new[] { false, true, false, false }, seenPendingImages);
     }
 
+    [Fact]
+    public void ToolForegroundPolicy_ClassifiesSlowAndFastToolsCleanly()
+    {
+        ToolExecutionPlan photo = ToolForegroundPolicy.Plan(new[]
+        {
+            new LlmToolCall("c1", "take_photo", new Dictionary<string, object?>()),
+        });
+        Assert.Equal(ToolExecutionMode.ForegroundWithAck, photo.Mode);
+        Assert.Equal("take_photo", photo.PrimaryToolName);
+        Assert.Equal("Attends, je regarde !", photo.AckPhrase);
+
+        ToolExecutionPlan wiki = ToolForegroundPolicy.Plan(new[]
+        {
+            new LlmToolCall("c2", "search_wikipedia", new Dictionary<string, object?> { ["query"] = "Mars" }),
+        });
+        Assert.Equal(ToolExecutionMode.ForegroundWithAck, wiki.Mode);
+        Assert.Equal("Je regarde ça !", wiki.AckPhrase);
+
+        ToolExecutionPlan mixed = ToolForegroundPolicy.Plan(new[]
+        {
+            new LlmToolCall("c3", "set_emotion", new Dictionary<string, object?> { ["emotion"] = "curious" }),
+            new LlmToolCall("c4", "get_weather", new Dictionary<string, object?>()),
+        });
+        Assert.Equal(ToolExecutionMode.ForegroundWithAck, mixed.Mode);
+        Assert.Equal("get_weather", mixed.PrimaryToolName);
+
+        ToolExecutionPlan fast = ToolForegroundPolicy.Plan(new[]
+        {
+            new LlmToolCall("c5", "set_emotion", new Dictionary<string, object?> { ["emotion"] = "happy" }),
+            new LlmToolCall("c6", "uno_play_turn", new Dictionary<string, object?>()),
+        });
+        Assert.Equal(ToolExecutionMode.ForegroundImmediate, fast.Mode);
+        Assert.Null(fast.AckPhrase);
+    }
+
+    [Fact]
+    public async Task ToolAckAudioCache_SynthesizesOnceAndServesFromMemoryCache()
+    {
+        var cache = new ToolAckAudioCache();
+        int ttsCalls = 0;
+        var tts = new CallbackTts((text, _) =>
+        {
+            Interlocked.Increment(ref ttsCalls);
+            return Task.FromResult(new byte[2400]);
+        });
+
+        byte[] first = await cache.GetOrSynthesizeAsync(tts, "Attends, je regarde !", "Sadaltager", CancellationToken.None);
+        byte[] second = await cache.GetOrSynthesizeAsync(tts, "Attends, je regarde !", "Puck", CancellationToken.None);
+
+        Assert.Equal(2400, first.Length);
+        Assert.Same(first, second);
+        Assert.Equal(1, ttsCalls);
+        Assert.True(cache.TryGetCached(tts, "Attends, je regarde !", null, out byte[] cached));
+        Assert.Same(first, cached);
+    }
+
+    [Fact]
+    public async Task SlowTool_TakePhoto_StreamsAckAudioWhileToolRuns_DoesNotPolluteHistory_AndCachesOnSecondCall()
+    {
+        var ackPcm = Enumerable.Repeat((byte)0x5A, 2400).ToArray();
+        var finalPcm = Enumerable.Repeat((byte)0x3C, 2400).ToArray();
+        var ttsTexts = new List<string>();
+        var tts = new CallbackTts((text, _) =>
+        {
+            lock (ttsTexts)
+            {
+                ttsTexts.Add(text);
+            }
+            return Task.FromResult(text.Contains("Attends") ? ackPcm : finalPcm);
+        });
+
+        int llmCall = 0;
+        var historiesSeen = new List<IReadOnlyList<LlmMessage>>();
+        var llm = new FakeLlm((req, _) =>
+        {
+            llmCall++;
+            historiesSeen.Add(req.Messages.ToList());
+            return llmCall switch
+            {
+                1 => Task.FromResult(new LlmResponse(
+                    "",
+                    new[] { new LlmToolCall("p1", "take_photo", new Dictionary<string, object?> { ["camera"] = "front" }) },
+                    "meta")),
+                2 => Task.FromResult(new LlmResponse("Je vois un dino vert !", Array.Empty<LlmToolCall>(), "ollama")),
+                3 => Task.FromResult(new LlmResponse(
+                    "",
+                    new[] { new LlmToolCall("p2", "take_photo", new Dictionary<string, object?> { ["camera"] = "front" }) },
+                    "meta")),
+                _ => Task.FromResult(new LlmResponse("Et maintenant un chat !", Array.Empty<LlmToolCall>(), "ollama")),
+            };
+        });
+
+        await using var host = await TestVoiceHost.StartAsync(new FakeStt(null), llm, tts, allowBargeIn: false);
+        using var ws = new ClientWebSocket();
+        await ws.ConnectAsync(new Uri(host.WsUrl + "/ws"), CancellationToken.None);
+
+        await SendTextAsync(ws, """
+            {"setup":{"generationConfig":{"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Sadaltager"}}}},"systemInstruction":{"parts":[{"text":"Tu es Patate."}]},"tools":[{"functionDeclarations":[{"name":"take_photo","description":"Photo"}]}]}}
+            """);
+        Assert.Contains("setupComplete", await ReceiveTextAsync(ws));
+
+        // --- Appel 1 (cache froid) : toolCall part tout de suite, puis l'audio d'attente arrive PENDANT que la photo se prend ---
+        await SendTextAsync(ws, """{"clientContent":{"turns":[{"role":"user","parts":[{"text":"Regarde ça"}]}],"turnComplete":true}}""");
+
+        string firstMsg = await ReceiveTextAsync(ws);
+        Assert.Contains("\"take_photo\"", firstMsg);
+
+        // Avant même d'envoyer toolResponse (simulation d'un take_photo lent), l'audio d'attente doit arriver sans turnComplete !
+        string ackMsg = await ReceiveTextAsync(ws);
+        Assert.Contains("audio/pcm;rate=24000", ackMsg);
+        Assert.Contains(Convert.ToBase64String(ackPcm), ackMsg);
+        Assert.DoesNotContain("\"turnComplete\":true", ackMsg);
+        Assert.DoesNotContain("\"outputTranscription\"", ackMsg);
+
+        string jpegB64 = Convert.ToBase64String(new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 });
+        await SendTextAsync(ws, $$$"""
+            {"toolResponse":{"functionResponses":[{"id":"p1","name":"take_photo","response":{"result":"Voici la photo."},"parts":[{"inlineData":{"mimeType":"image/jpeg","data":"{{{jpegB64}}}"}}]}]}}
+            """);
+
+        List<string> turn1Final = await ReceiveUntilTurnCompleteAsync(ws);
+        Assert.Contains(turn1Final, m => m.Contains(Convert.ToBase64String(finalPcm)));
+        Assert.Contains(turn1Final, m => m.Contains("\"outputTranscription\"") && m.Contains("Je vois un dino vert !"));
+        Assert.Contains(turn1Final, m => m.Contains("\"turnComplete\":true"));
+
+        // Le filler ne doit JAMAIS polluer _history.
+        Assert.All(historiesSeen[1], m => Assert.DoesNotContain("Attends, je regarde", m.Content));
+
+        // --- Appel 2 (cache chaud) : le PCM d'attente part instantanément depuis le cache (0 appel TTS supplémentaire), suivi du toolCall ---
+        await SendTextAsync(ws, """{"clientContent":{"turns":[{"role":"user","parts":[{"text":"Et là ?"}]}],"turnComplete":true}}""");
+
+        string cachedAckMsg = await ReceiveTextAsync(ws);
+        Assert.Contains("audio/pcm;rate=24000", cachedAckMsg);
+        Assert.Contains(Convert.ToBase64String(ackPcm), cachedAckMsg);
+        Assert.DoesNotContain("\"turnComplete\":true", cachedAckMsg);
+
+        string secondToolMsg = await ReceiveTextAsync(ws);
+        Assert.Contains("\"take_photo\"", secondToolMsg);
+
+        await SendTextAsync(ws, $$$"""
+            {"toolResponse":{"functionResponses":[{"id":"p2","name":"take_photo","response":{"result":"Voici la photo."},"parts":[{"inlineData":{"mimeType":"image/jpeg","data":"{{{jpegB64}}}"}}]}]}}
+            """);
+
+        List<string> turn2Final = await ReceiveUntilTurnCompleteAsync(ws);
+        Assert.Contains(turn2Final, m => m.Contains("Et maintenant un chat !"));
+        Assert.Contains(turn2Final, m => m.Contains("\"turnComplete\":true"));
+
+        // Le filler n'a été synthétisé qu'UNE SEULE FOIS (cache mémoire réutilisé au 2e appel).
+        Assert.Equal(1, ttsTexts.Count(t => t.Contains("Attends, je regarde")));
+    }
+
+    [Fact]
+    public async Task SlowTool_SearchWikipedia_AckStreamsDuringToolAndRespectsHalfDuplex()
+    {
+        var ackPcm = Enumerable.Repeat((byte)0x42, 2400).ToArray();
+        var finalPcm = Enumerable.Repeat((byte)0x19, 2400).ToArray();
+        var tts = new CallbackTts((text, _) =>
+            Task.FromResult(text.Contains("Je regarde ça") ? ackPcm : finalPcm));
+
+        int llmCall = 0;
+        var llm = new FakeLlm((req, _) =>
+        {
+            llmCall++;
+            return llmCall == 1
+                ? Task.FromResult(new LlmResponse(
+                    "",
+                    new[] { new LlmToolCall("w1", "search_wikipedia", new Dictionary<string, object?> { ["query"] = "Mars" }) },
+                    "meta"))
+                : Task.FromResult(new LlmResponse("Mars est la planète rouge !", Array.Empty<LlmToolCall>(), "meta"));
+        });
+
+        await using var host = await TestVoiceHost.StartAsync(new FakeStt("bruit"), llm, tts, allowBargeIn: false);
+        using var ws = new ClientWebSocket();
+        await ws.ConnectAsync(new Uri(host.WsUrl + "/ws"), CancellationToken.None);
+
+        await SendTextAsync(ws, """
+            {"setup":{"generationConfig":{"speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Sadaltager"}}}},"systemInstruction":{"parts":[{"text":"Tu es Patate."}]},"tools":[{"functionDeclarations":[{"name":"search_wikipedia","description":"Wiki"}]}]}}
+            """);
+        Assert.Contains("setupComplete", await ReceiveTextAsync(ws));
+
+        await SendTextAsync(ws, """{"clientContent":{"turns":[{"role":"user","parts":[{"text":"C'est quoi Mars ?"}]}],"turnComplete":true}}""");
+
+        string toolMsg = await ReceiveTextAsync(ws);
+        Assert.Contains("\"search_wikipedia\"", toolMsg);
+
+        // L'accusé vocal arrive pendant l'attente de Wikipédia.
+        string ackMsg = await ReceiveTextAsync(ws);
+        Assert.Contains(Convert.ToBase64String(ackPcm), ackMsg);
+        Assert.DoesNotContain("\"turnComplete\":true", ackMsg);
+
+        // En half-duplex (AllowBargeIn=false), de l'audio micro reçu pendant l'outil lent ne doit PAS couper le tour.
+        byte[] loud = VadAndAudioTests.MakeSinePcm16(16000, 100);
+        await SendTextAsync(ws, BuildAudioMsg(loud));
+
+        await SendTextAsync(ws, """
+            {"toolResponse":{"functionResponses":[{"id":"w1","name":"search_wikipedia","response":{"result":"Mars est la quatrième planète du Système solaire."}}]}}
+            """);
+
+        List<string> rest = await ReceiveUntilTurnCompleteAsync(ws);
+        Assert.DoesNotContain(rest, m => m.Contains("\"interrupted\":true"));
+        Assert.Contains(rest, m => m.Contains("\"outputTranscription\"") && m.Contains("Mars est la plan"));
+        Assert.Contains(rest, m => m.Contains("\"turnComplete\":true"));
+    }
+
     private static string BuildAudioMsg(byte[] pcm16k) => JsonSerializer.Serialize(new
     {
         realtimeInput = new
@@ -923,6 +1134,14 @@ public sealed class WebSocketIntegrationTests
         public FakeTts(byte[] pcm) => _pcm = pcm;
         public string Name => "fake-tts";
         public Task<byte[]> SynthesizePcm24kAsync(string text, string? voiceHint, CancellationToken ct) => Task.FromResult(_pcm);
+    }
+
+    private sealed class CallbackTts : ITtsEngine
+    {
+        private readonly Func<string, string?, Task<byte[]>> _fn;
+        public CallbackTts(Func<string, string?, Task<byte[]>> fn) => _fn = fn;
+        public string Name => "callback-tts";
+        public Task<byte[]> SynthesizePcm24kAsync(string text, string? voiceHint, CancellationToken ct) => _fn(text, voiceHint);
     }
 
     private sealed class FakeStreamingTts : IStreamingTtsEngine

@@ -373,6 +373,10 @@ internal sealed class LiveSession
                 {
                     _lastSpeech = DateTime.UtcNow;
                 }
+                if (!_speaking)
+                {
+                    _events.OnGlow(TabletApp.UI.VoiceGlow.Thinking);
+                }
                 _events.OnHeardTranscript(heard);
                 Recorder?.NoteHeard(heard);
             }
@@ -403,6 +407,10 @@ internal sealed class LiveSession
                 {
                     _lastModelActivity = DateTime.UtcNow;
                     ResetTurnTracking();
+                }
+                if (!_speaking)
+                {
+                    _events.OnGlow(TabletApp.UI.VoiceGlow.Thinking);
                 }
             }
             bool endByTool = false;

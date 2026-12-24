@@ -23,7 +23,7 @@ flowchart LR
 
 | Classe | Fichier | Mode | Usage & particularités |
 | :--- | :--- | :--- | :--- |
-| `QwenRustTtsEngine` | [`QwenRustTtsEngine.cs`](../../src/LocalVoiceServer/Tts/QwenRustTtsEngine.cs) | Streaming binaire (`IStreamingTtsEngine`) + warmup (`IWarmupTtsEngine`) | Pilote `tts-server.exe` (`qwen3-tts-candle`, Rust CUDA, 0 Python). Voix `aiden`, langue `french`. Démarre automatiquement le binaire au lancement du serveur et préchauffe les noyaux CUDA avec `"ok"`. |
+| `QwenRustTtsEngine` | [`QwenRustTtsEngine.cs`](../../src/LocalVoiceServer/Tts/QwenRustTtsEngine.cs) | Streaming binaire (`IStreamingTtsEngine`) + warmup (`IWarmupTtsEngine`) | Pilote `tts-server.exe` (`qwen3-tts-candle`, Rust CUDA, 0 Python). Voix `dylan`, langue `french`. Démarre automatiquement le binaire au lancement du serveur et préchauffe les noyaux CUDA avec `"ok"`. |
 | `PiperTtsEngine` | [`PiperTtsEngine.cs`](../../src/LocalVoiceServer/Tts/PiperTtsEngine.cs) | Batch CPU (`ITtsEngine`) | Lance `piper.exe --model fr_FR-siwis-medium.onnx --output-raw`, lit `stdout` et `stderr` en parallèle (`Task.WhenAll`, 0 deadlock) et rééchantillonne `22050 → 24000 Hz`. ~1,2 s par phrase. |
 | `FallbackTtsEngine` | [`TtsFactory.cs`](../../src/LocalVoiceServer/Tts/TtsFactory.cs) | Décorateur streaming + batch | Si le moteur principal échoue avant le 1ᵉʳ octet audio, bascule sur le fallback pendant **120 s** de cooldown. |
 | `GeminiTtsEngine` | [`GeminiTtsEngine.cs`](../../src/LocalVoiceServer/Tts/GeminiTtsEngine.cs) | Cloud REST | Option cloud (`gemini-3.8-flash-lite-tts`, voix `Puck`). |
@@ -54,3 +54,4 @@ Exposé dans [`Program.cs`](../../src/LocalVoiceServer/Program.cs#L335-L348) :
 - **Serveur** : `VoiceSessionHandler.CleanForTts()` retire les émojis et symboles décoratifs (`🃏`, `😮`, `🎶`) avant synthèse, tout en gardant le texte complet pour la transcription.
 - **Tablette** : [`RobotVoice.cs`](../../src/TabletApp/AI/RobotVoice.cs) et [`NAudioVoice.cs`](../../src/TabletApp/AI/NAudioVoice.cs) appliquent le filtre voix robot (`Voice:RobotFilter = true`, `Voice:PitchSemitones = 1` dans [`src/TabletApp/appsettings.json`](../../src/TabletApp/appsettings.json)).
 - **Half-duplex (`Vad:AllowBargeIn = false`)** : pendant qu'un tour est actif côté serveur, les chunks micro entrants sont ignorés et `_vad.Reset()` / `_enhancer.Reset()` sont appelés pour éviter que Patate n'entende sa propre voix.
+- **Cache audio des fillers outils lents (`ToolAckAudioCache`)** : au démarrage (après préchauffage de `QwenRustTtsEngine`), les très courtes phrases d'attente (`take_photo`, `search_wikipedia`, `get_weather`, `get_location`) sont pré-synthétisées en PCM 24 kHz en mémoire afin d'être envoyées instantanément (&lt; 5 ms) sans contention GPU pendant les outils lents.

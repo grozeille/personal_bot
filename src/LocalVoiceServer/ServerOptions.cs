@@ -132,7 +132,7 @@ public sealed class QwenRustTtsOptions
     public string ModelPath { get; set; } = "";
     public string Url { get; set; } = "http://127.0.0.1:5051";
     public bool AutoStart { get; set; } = true;
-    public string Voice { get; set; } = "aiden";
+    public string Voice { get; set; } = "dylan";
     public string Language { get; set; } = "french";
     /// <summary>cuda | cpu | auto</summary>
     public string Device { get; set; } = "cuda";

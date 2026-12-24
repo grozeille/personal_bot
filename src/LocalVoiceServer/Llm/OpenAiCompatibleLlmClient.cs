@@ -49,7 +49,7 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
 
     public async Task<LlmResponse> CompleteAsync(LlmRequest request, CancellationToken ct)
     {
-        string payload = BuildRequestJson(_model, request, _think, _reasoningEffort, _allowImages);
+        string payload = BuildRequestJson(_model, request, _think, _reasoningEffort, _allowImages, _providerLabel);
         string url = $"{_baseUrl}/chat/completions";
         using var req = new HttpRequestMessage(HttpMethod.Post, url)
         {
@@ -72,7 +72,8 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
         LlmRequest request,
         bool think,
         string? reasoningEffort,
-        bool allowImages)
+        bool allowImages,
+        string? providerLabel = null)
     {
         var messages = new List<object>();
         if (!string.IsNullOrWhiteSpace(request.SystemPrompt))
@@ -156,9 +157,14 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
             root["tools"] = request.Tools.Select(OllamaLlmClient.ConvertToolToOllama).ToArray();
         }
 
-        if (think && !string.IsNullOrWhiteSpace(reasoningEffort))
+        string? effectiveEffort = !string.IsNullOrWhiteSpace(reasoningEffort)
+            ? reasoningEffort.Trim()
+            : (!think && string.Equals(providerLabel, "meta", StringComparison.OrdinalIgnoreCase)
+                ? "minimal"
+                : null);
+        if (!string.IsNullOrWhiteSpace(effectiveEffort))
         {
-            root["reasoning_effort"] = reasoningEffort;
+            root["reasoning_effort"] = effectiveEffort;
         }
 
         return JsonSerializer.Serialize(root);
@@ -280,10 +286,24 @@ public sealed class OpenAiCompatibleLlmClient : ILlmClient
                 var sb = new StringBuilder();
                 foreach (JsonElement part in contentEl.EnumerateArray())
                 {
-                    if (part.TryGetProperty("text", out JsonElement textEl)
-                        && textEl.ValueKind == JsonValueKind.String)
+                    // Ignorer les blocs de raisonnement interne (ex. type="thinking" / "reasoning").
+                    if (part.TryGetProperty("type", out JsonElement typeEl)
+                        && typeEl.ValueKind == JsonValueKind.String
+                        && typeEl.GetString() is { Length: > 0 } partType
+                        && !string.Equals(partType, "text", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(partType, "output_text", StringComparison.OrdinalIgnoreCase))
                     {
-                        sb.Append(textEl.GetString());
+                        continue;
+                    }
+                    if (part.TryGetProperty("text", out JsonElement textEl)
+                        && textEl.ValueKind == JsonValueKind.String
+                        && textEl.GetString() is { Length: > 0 } chunk)
+                    {
+                        if (sb.Length > 0 && !char.IsWhiteSpace(sb[^1]) && !char.IsWhiteSpace(chunk[0]))
+                        {
+                            sb.Append(' ');
+                        }
+                        sb.Append(chunk);
                     }
                 }
                 rawText = sb.ToString();

@@ -273,6 +273,67 @@ public sealed class SpeakerAndRecordingTests
         }
     }
 
+    [Fact]
+    public void SessionSpeakerGuard_AppliesShortUtteranceAndVoxLockToleranceWithoutBreakingRejection()
+    {
+        float[] aliceRaw = SherpaSpeakerEmbeddingExtractor.NormalizeL2(new float[] { 1f, 0f, 0f, 0f })!;
+        // Simule la même voix après VoxLock sur une question courte (~1,2 s) : similarité ~0,26
+        float[] aliceVox = SherpaSpeakerEmbeddingExtractor.NormalizeL2(new float[] { 0.26f, 0.9656f, 0f, 0f })!;
+        // Autre personne orthogonale : similarité 0,0
+        float[] bob = SherpaSpeakerEmbeddingExtractor.NormalizeL2(new float[] { 0f, 0f, 1f, 0f })!;
+
+        float[] nextEmb = aliceRaw;
+        var guard = new SessionSpeakerGuard(new DelegateExtractor(_ => nextEmb), new SpeakerLockOptions
+        {
+            Enabled = true,
+            SimilarityThreshold = 0.28f,
+            ShortUtteranceThreshold = 0.20f,
+            MinEnrollDurationSec = 0.6,
+            RelativeProximityRatio = 0.35,
+            MaxRelativeProximityFloorRms = 1100.0,
+            AllowWakeWordHandoff = true,
+            HandoffKeyword = "patate",
+            HandoffMinRms = 1000.0,
+        });
+
+        byte[] shortUtt = new byte[(int)(1.2 * 32000)]; // 1,2 s (< 1,8 s)
+        SpeakerDecision d1 = guard.Evaluate(shortUtt, utteranceRms: 2800, voxLockActive: false);
+        Assert.Equal(SpeakerDecisionKind.Accept, d1.Kind);
+        Assert.True(guard.CommitSpeaker(d1.Embedding, utteranceRms: 2800));
+
+        // Même voix traitée par VoxLock (sim ~0,26) : acceptée et consolide l'empreinte
+        nextEmb = aliceVox;
+        SpeakerDecision d2 = guard.Evaluate(shortUtt, utteranceRms: 2400, voxLockActive: true);
+        Assert.Equal(SpeakerDecisionKind.Matched, d2.Kind);
+
+        // Autre voix (sim = 0,0) : toujours bloquée (CheckHandoffOnly) même avec VoxLock actif
+        nextEmb = bob;
+        SpeakerDecision d3 = guard.Evaluate(shortUtt, utteranceRms: 2400, voxLockActive: true);
+        Assert.Equal(SpeakerDecisionKind.CheckHandoffOnly, d3.Kind);
+    }
+
+    [Fact]
+    public void OpenAiCompatibleLlmClient_SkipsThinkingPartsInArrayContent()
+    {
+        var client = new LocalVoiceServer.Llm.OpenAiCompatibleLlmClient(
+            new HttpClient(), "http://127.0.0.1:1", "k", "muse-spark");
+        const string json = """
+        {
+          "choices": [{
+            "message": {
+              "role": "assistant",
+              "content": [
+                { "type": "thinking", "text": "Je mets une émotion joyeuse et je réponds vite." },
+                { "type": "text", "text": "Salut ! Ça va super bien !" }
+              ]
+            }
+          }]
+        }
+        """;
+        var resp = client.ParseResponse(json);
+        Assert.Equal("Salut ! Ça va super bien !", resp.Text);
+    }
+
     private sealed class DelegateTurnDetector : ITurnCompletionDetector
     {
         private readonly Func<byte[], float> _fn;

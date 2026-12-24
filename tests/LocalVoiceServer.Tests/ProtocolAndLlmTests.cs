@@ -372,6 +372,17 @@ public sealed class ProtocolAndLlmTests
         Assert.DoesNotContain("call_orphan", json);
         Assert.DoesNotContain("call_unanswered", json);
         Assert.Contains("call_ok", json);
+
+        // Sur Meta avec think=false, reasoning_effort="minimal" est envoyé automatiquement
+        // afin d'éviter le raisonnement long par défaut (2-24 s) de Muse Spark.
+        string metaFastJson = OpenAiCompatibleLlmClient.BuildRequestJson(
+            "muse-spark-1.3-contributor",
+            new LlmRequest("SYS", new[] { new LlmMessage("user", "Salut") }, Array.Empty<ToolDeclaration>()),
+            think: false,
+            reasoningEffort: null,
+            allowImages: false,
+            providerLabel: "meta");
+        Assert.Contains("\"reasoning_effort\":\"minimal\"", metaFastJson);
     }
 
     [Fact]

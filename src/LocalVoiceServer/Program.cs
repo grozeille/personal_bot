@@ -279,6 +279,7 @@ public static class VoiceServerHost
             LlmFactory.Create(config.Llm, config.GeminiApiKey, config.MetaApiKey, sp.GetRequiredService<HttpClient>(), sp.GetService<ILoggerFactory>()));
         services.AddSingleton<ITtsEngine>(sp =>
             TtsFactory.Create(config.Tts, config.GeminiApiKey, sp.GetRequiredService<HttpClient>(), sp.GetService<ILoggerFactory>()));
+        services.AddSingleton<ToolAckAudioCache>();
         services.AddTransient<VoiceSessionHandler>();
     }
 
@@ -286,9 +287,27 @@ public static class VoiceServerHost
     {
         app.Lifetime.ApplicationStarted.Register(() =>
         {
-            if (app.Services.GetService<ITtsEngine>() is IWarmupTtsEngine warmup)
+            ITtsEngine? tts = app.Services.GetService<ITtsEngine>();
+            if (tts is IWarmupTtsEngine warmup)
             {
                 warmup.StartWarmupInBackground();
+                ToolAckAudioCache? ackCache = app.Services.GetService<ToolAckAudioCache>();
+                ILogger? ackLogger = app.Services.GetService<ILoggerFactory>()?.CreateLogger<ToolAckAudioCache>();
+                if (ackCache is not null)
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            // Laisse le démarrage/préchauffage du serveur TTS s'initier avant de pré-cacher les fillers.
+                            await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                            await ackCache.PrewarmDefaultPhrasesAsync(tts, voiceHint: null, ackLogger, app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                    });
+                }
             }
         });
 

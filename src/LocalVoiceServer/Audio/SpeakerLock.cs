@@ -196,6 +196,7 @@ public sealed class SessionSpeakerGuard
     private readonly object _sync = new();
     private float[]? _lockedEmbedding;
     private double _referenceRms;
+    private int _enrollCount;
 
     public SessionSpeakerGuard(ISpeakerEmbeddingExtractor? extractor, SpeakerLockOptions options)
     {
@@ -227,7 +228,7 @@ public sealed class SessionSpeakerGuard
         }
     }
 
-    public SpeakerDecision Evaluate(byte[] pcm16k, double utteranceRms)
+    public SpeakerDecision Evaluate(byte[] pcm16k, double utteranceRms, bool voxLockActive = false)
     {
         if (!IsEnabled)
         {
@@ -275,9 +276,17 @@ public sealed class SessionSpeakerGuard
         }
 
         float sim = SherpaSpeakerEmbeddingExtractor.CosineSimilarity(emb, locked);
-        float threshold = durationSec < 0.7
+        // Un énoncé court (< 1,8 s pré-roll inclus, soit ~1 s de parole utile) a un embedding
+        // CAM++ plus bruité : on applique le seuil court. De plus, lorsque VoxLock est déjà actif
+        // en amont, le spectre est modifié (baisse typique de 0,03-0,06 sur la même voix) alors que
+        // VoxLock atténue déjà les autres locuteurs : on applique une tolérance de 0,06.
+        float threshold = durationSec < 1.8
             ? Math.Clamp(_options.ShortUtteranceThreshold, 0.1f, _options.SimilarityThreshold)
             : Math.Clamp(_options.SimilarityThreshold, 0.1f, 0.95f);
+        if (voxLockActive)
+        {
+            threshold = Math.Max(0.14f, threshold - 0.06f);
+        }
 
         if (sim >= threshold)
         {
@@ -314,24 +323,33 @@ public sealed class SessionSpeakerGuard
                 }
                 _lockedEmbedding = embedding;
                 _referenceRms = utteranceRms;
+                _enrollCount = 1;
                 return true;
             }
 
-            // Mise à jour douce (EMA) uniquement sur les correspondances solides pour suivre la voix sans dériver.
+            // Mise à jour douce (EMA) pour stabiliser le centroïde du locuteur :
+            // plus réactive sur les 3 premiers tours (pour consolider un 1er énoncé court
+            // et s'adapter au domaine VoxLock), puis très douce ensuite.
             if (embedding is not null && embedding.Length == _lockedEmbedding.Length)
             {
                 float sim = SherpaSpeakerEmbeddingExtractor.CosineSimilarity(embedding, _lockedEmbedding);
-                if (sim >= _options.SimilarityThreshold + 0.08f)
+                float minBlendSim = _enrollCount < 3
+                    ? Math.Max(0.14f, _options.ShortUtteranceThreshold - 0.06f)
+                    : _options.SimilarityThreshold;
+                if (sim >= minBlendSim)
                 {
+                    float alpha = _enrollCount < 3 ? 0.35f : 0.15f;
+                    float keep = 1f - alpha;
                     float[] blended = new float[_lockedEmbedding.Length];
                     for (int i = 0; i < blended.Length; i++)
                     {
-                        blended[i] = _lockedEmbedding[i] * 0.85f + embedding[i] * 0.15f;
+                        blended[i] = _lockedEmbedding[i] * keep + embedding[i] * alpha;
                     }
                     float[]? norm = SherpaSpeakerEmbeddingExtractor.NormalizeL2(blended);
                     if (norm is not null)
                     {
                         _lockedEmbedding = norm;
+                        _enrollCount++;
                     }
                 }
             }

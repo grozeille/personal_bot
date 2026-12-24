@@ -179,7 +179,7 @@ public sealed class QwenRustTtsEngine : IStreamingTtsEngine, IWarmupTtsEngine, I
         }
         await EnsureServerReadyAsync(ct).ConfigureAwait(false);
 
-        string voice = string.IsNullOrWhiteSpace(_options.Voice) ? "aiden" : _options.Voice.Trim();
+        string voice = string.IsNullOrWhiteSpace(_options.Voice) ? "dylan" : _options.Voice.Trim();
         string language = string.IsNullOrWhiteSpace(_options.Language) ? "french" : _options.Language.Trim();
         string payload = JsonSerializer.Serialize(new
         {

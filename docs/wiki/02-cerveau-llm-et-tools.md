@@ -1,6 +1,6 @@
 # 02 — Cerveau, LLM & Cycle des Tools
 
-> **En 10 secondes** : [`VoiceSessionHandler.cs`](../../src/LocalVoiceServer/Session/VoiceSessionHandler.cs) orchestre chaque session WebSocket : il gère l'historique, route les tours texte vers **Meta (`muse-spark-1.3-contributor`)** et les tours avec photo vers **Ollama local (`gemma4:12b`)**, fait tourner la boucle de **function calling** jusqu'à `MaxToolRounds = 6` avec la tablette, et filtre les phrases hors-sujet via `[IGNORE]`.
+> **En 10 secondes** : [`VoiceSessionHandler.cs`](../../src/LocalVoiceServer/Session/VoiceSessionHandler.cs) orchestre chaque session WebSocket : il gère l'historique, route les tours texte vers **Meta (`muse-spark-1.3-contributor`)** et les tours avec photo vers **Ollama local (`gemma3:4b`)**, fait tourner la boucle de **function calling** jusqu'à `MaxToolRounds = 6` avec la tablette (avec accusé vocal instantané en cache pour les outils lents via [`ToolForegroundPolicy.cs`](../../src/LocalVoiceServer/Session/ToolForegroundPolicy.cs)), et filtre les phrases hors-sujet via `[IGNORE]`.
 
 ---
 
@@ -10,7 +10,7 @@
 flowchart LR
     VSH["VoiceSessionHandler"] --> VR["VisionRoutingLlmClient"]
     VR -->|"Tour sans image (images historiques retirées)"| TEXT["OpenAiCompatibleLlmClient (Meta: muse-spark-1.3-contributor)"]
-    VR -->|"Tour courant avec JPEG (take_photo ou vidéo)"| VIS["OllamaLlmClient (Ollama local: gemma4:12b, think=false)"]
+    VR -->|"Tour courant avec JPEG (take_photo ou vidéo)"| VIS["OllamaLlmClient (Ollama local: gemma3:4b, think=false)"]
     TEXT -.->|"Optionnel: HybridLlmClient"| FB["Fallback Gemini / Ollama"]
 ```
 
@@ -62,6 +62,11 @@ sequenceDiagram
 - **Outils terminaux (`end_conversation`, `pause_conversation`)** : si le LLM dit « Au revoir ! » + appelle `end_conversation`, le serveur joue l'audio **avant** d'envoyer le `toolCall`, sinon la tablette coupe la session avant de recevoir la voix.
 - **Garde-fous déterministes (`run_calibration`, `uno_end_game`)** : `ShouldForceCalibrationToolCall()` et `ShouldForceEndUnoToolCall()` déclenchent automatiquement l'outil manquant si le LLM acquiesce en texte seul sans émettre le `tool_call` (ex. « On va arrêter de jouer » pendant une partie Uno en cours → appelle `uno_end_game` pour ranger les cartes et réafficher le visage tout en prononçant la réponse du LLM).
 - **Silence intelligent (`[IGNORE]`)** : si `Llm:AllowIgnoreResponse = true`, le prompt autorise le LLM à répondre exactement `[IGNORE]` quand une phrase audio ne s'adresse manifestement pas au robot ; le tour est alors retiré de `_history` et le robot reste silencieux.
+- **Pattern Foreground / Background léger (accusé vocal outils lents)** : [`ToolForegroundPolicy.cs`](../../src/LocalVoiceServer/Session/ToolForegroundPolicy.cs) classe les outils (`ForegroundImmediate`, `ForegroundWithAck`, et `BackgroundAsync` réservé pour de futures tâches de fond). Pour les outils lents (`take_photo` → *« Attends, je regarde ! »*, `search_wikipedia` → *« Je regarde ça ! »*, `get_weather` → *« Je regarde la météo ! »*, `get_location` → *« Je regarde où on est ! »*), `ToolAckAudioCache` pré-synthétise et met en cache le PCM 24 kHz en mémoire :
+  - **Cache chaud** : pousse les chunks PCM (~2 ms) juste avant `toolCall` pour que la tablette joue l'accusé via NAudio pendant que l'outil s'exécute.
+  - **Cache froid** : envoie `toolCall` sans attendre et synthétise/stream l'accusé en parallèle, puis attend la fin de l'envoi avant de prononcer la réponse finale.
+  - Le filler n'est **jamais** ajouté à `_history`, n'émet ni `outputTranscription` ni `turnComplete`, et respecte le mode half-duplex (`AllowBargeIn = false`) ainsi que l'annulation (`CancellationToken`).
+- **Purge d'images sur erreur vision** : si `OllamaLlmClient` échoue sur un tour vision, `ClearPendingImagesFromHistory()` retire les images en attente et rebascule immédiatement sur le LLM texte pour éviter toute boucle d'erreur sur les tours suivants.
 
 ---
 
