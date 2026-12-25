@@ -324,6 +324,15 @@ def build_piece2_plateau_bras() -> bd.Part:
                             align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
                             mode=bd.Mode.SUBTRACT)
 
+        # Empreinte hexagonale M4 noyée côté poche servo (X ∈ [-27,6 ; -24,2], prof. 3,4 mm) :
+        # accepte au choix une tête de vis M4×16 hex (tige métal fixe + écrou frein dehors)
+        # ou un écrou M4 prisonnier (vis M4×12 par dehors) — 0,0 mm de dépassement sur le MG996R !
+        # Pointes en haut/bas (+Z/-Z, rotation=30°) -> toit pointu 60° imprimable sans support.
+        with bd.BuildSketch(bd.Plane.YZ.offset(TILT_POCKET_BACK_X + 0.2)):
+            with bd.Locations((TILT_Y, tilt_cz)):
+                bd.RegularPolygon(radius=7.25 / 2.0, side_count=6, major_radius=False, rotation=30)
+        bd.extrude(amount=-3.6, mode=bd.Mode.SUBTRACT)
+
         # 4 trous pilotes M3 sur la bride +X du berceau Tilt (prof. 12 mm -> 4 mm plein avant le canal câble)
         for sy in (-1, 1):
             for sz in (-1, 1):

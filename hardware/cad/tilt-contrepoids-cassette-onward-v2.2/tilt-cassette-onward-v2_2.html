@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8">
+<title>Patate Tilt — Contrepoids Monobloc Onward (v2.2)</title>
+<style>
+body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:transparent;color:var(--foreground,#e5e7eb);font-size:13px;line-height:1.45}
+.img-wrap{border-radius:8px;overflow:hidden;border:1px solid var(--border,#2e3440);background:#0e1117}
+.img-wrap img{display:block;width:100%;height:auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;margin-top:10px}
+.card{background:var(--card,#1c2128);border:1px solid var(--border,#2e3440);border-radius:8px;padding:12px 14px}
+.card h3{margin:0 0 6px;font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted-foreground,#9aa4b2)}
+.kpi{display:flex;gap:8px;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid var(--border,#2e3440)}
+.kpi>div{flex:1}.lbl{font-size:10px;text-transform:uppercase;color:var(--muted-foreground,#9aa4b2)}
+.val{font-size:14px;font-weight:700;font-family:ui-monospace,monospace}
+.ok{color:#4ade80}.sky{color:#38bdf8}.yel{color:#facc15}
+ul{margin:0;padding-left:16px}li{margin:2px 0}
+.note{margin-top:10px;padding:9px 12px;border-radius:8px;background:var(--card,#1c2128);border:1px solid var(--border,#2e3440);color:var(--muted-foreground,#9aa4b2);font-size:12px}
+code{font-family:ui-monospace,monospace;font-size:11.5px;background:#272e3a;padding:1px 4px;border-radius:4px}
+</style></head><body>
+<div class="img-wrap"><img src="cad_tilt_cassette_onward_v2_2.png" alt="Patate Tilt contrepoids monobloc Onward v2.2"></div>
+<div class="grid">
+<div class="card"><h3>Architecture Monobloc</h3>
+<div class="kpi"><div><div class="lbl">Pièces 3D</div><div class="val ok">2 pièces</div></div>
+<div><div class="lbl">Visserie</div><div class="val ok">2× M4×20</div></div>
+<div><div class="lbl">Centre / axe</div><div class="val sky">94 mm</div></div></div>
+<ul><li><code>piece3_contrepoids_monobloc</code> : plaque Ulanzi + bras alignés + cassette fusionnée</li>
+<li><code>cassette_couvercle</code> : couvercle arrière à jupe de centrage (2,5 mm)</li>
+<li>Logement <code>77,6 × 23,0 × 39,2 mm</code> : 3–4 plaques Onward nominales (place pour 6)</li>
+<li>Montage direct par le haut sur pièce 2 + MG996R (vérifié <code>0,00 mm³</code>)</li></ul></div>
+<div class="card"><h3>Équilibrage &amp; Calibration</h3>
+<ul><li>Couple avant (Dell 395 g + Ulanzi ~75 g + avant pièce 3) ≈ <code>2,8 kg·cm</code></li>
+<li>Tare arrière monobloc + couvercle + 2× M4 ≈ <code>0,60 kg·cm</code></li>
+<li><strong>3 plaques Onward</strong> (~195 g à 94 mm) : <strong>≈ <code>2,43 kg·cm</code></strong> (léger résiduel nez bas ~0,37 kg·cm = idéal !)</li>
+<li><strong>4 plaques Onward</strong> (~260 g) : <code>3,04 kg·cm</code> (si micro/accessoires ajoutés)</li>
+<li>Réglage fin par rondelles acier + mousse EVA derrière la pile</li></ul></div>
+<div class="card"><h3>Impression 3D (PETG conseillé)</h3>
+<ul><li><code>piece3_contrepoids_monobloc.stl</code> : à plat sur face avant (<code>Z=0</code>), pentes ≤ 42° — <strong>supports plateau uniquement</strong> sous le pont central 55 mm (0 support dans la cavité)</li>
+<li><code>cassette_couvercle.stl</code> : retourné à plat (<code>Z=0</code>) — <strong>0 support</strong></li>
+<li>4 périmètres, remplissage 30–35 % gyroïde</li>
+<li><strong>0 insert laiton</strong> : 2 logements d'écrous prisonniers M4 intégrés dans les parois de 9 mm</li></ul></div>
+<div class="card"><h3>Vérifications CAD (OpenCASCADE)</h3>
+<div class="kpi"><div><div class="lbl">Collisions</div><div class="val ok">0.00 mm³</div></div>
+<div><div class="lbl">Course Tilt</div><div class="val ok">−66°..+45°</div></div>
+<div><div class="lbl">Jeu min p2</div><div class="val yel">+4.0 mm</div></div></div>
+<ul><li>Perçages d'axe Tilt (25T + 4×M3 + pivot M4) vérifiés libres (<code>0,00 mm³</code>)</li>
+<li>Montage vertical par le haut sur pièce 2 + MG996R vérifié (<code>0,00 mm³</code>)</li>
+<li>Collisions internes (3 à 6 plaques + mousse + couvercle + vis M4) : <code>0,00 mm³</code></li>
+<li>Course complète <code>−66°..+45°</code> contre pièce 2 &amp; MG996R : <code>0,00 mm³</code></li></ul></div>
+</div>
+<div class="note"><strong>Quincaillerie minimale :</strong> 4 plaques Onward (RONA 35056163 — 3 utilisées + 1 de réserve), <strong>2× vis M4×20 + 2× écrous frein M4</strong>, mousse EVA ~10 mm découpée à <code>76 × 38 mm</code>.</div>
+</body></html>

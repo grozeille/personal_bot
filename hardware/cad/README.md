@@ -44,7 +44,7 @@ Conçu pour être vissé à plat sur la planche en bois lourde à côté de la P
 - **Lazy Susan (haut et bas)** : 8 × vis **M4** (12–16 mm) + écrous frein + rondelles
 - **Servos Pan & Tilt** : 8 × vis **M3** auto-taraudeuses / machine (dans les trous pilotes Ø2,9 mm)
 - **Palonniers ronds alu 25T** : 8 × vis **M3** (12 mm) + rondelles éventuelles (pour ne jamais soulever le Lazy Susan)
-- **Double appui gauche du Tilt** : 1 × vis **M4** (20 mm) + écrou frein
+- **Double appui gauche du Tilt** : 1 × vis **M4×16 tête hexagonale** (noyée dans l'empreinte hex `3,4 mm` côté poche servo de `piece2` → zéro interférence MG996R) + rondelle + écrou frein M4 à l'extérieur *(ou écrou M4 prisonnier noyé + vis M4×12 par l'extérieur)*
 - **Ulanzi ST-29 sur pièce 3** : 1 × vis photo standard **`1/4"-20`** (~12–15 mm) + fine rondelle caoutchouc anti-rotation
 - **Boîtier électronique (base & couvercle)** : 2 × vis **M2,5** (Pi 1 B Rev 2) + 4 × vis **M2,5** (PCA9685) + 4 × vis **M3** (8–12 mm, fermeture du couvercle) + 4 × vis à bois Ø4–4,5 mm (pattes externes)
 
