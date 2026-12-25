@@ -1457,10 +1457,10 @@ public sealed class MuseProtocolAndClientTests
         Assert.Equal(true, mRes!["ok"]);
         Assert.Equal(2, sentLines.Count);
         Assert.Contains("\"yaw\":-15", sentLines[1]);
-        // head.move pitch=10 est un décalage depuis le repos actif +20 -> envoyé 30.
-        Assert.Contains("\"pitch\":30", sentLines[1]);
+        // head.move pitch=10 est un décalage depuis le repos actif -45 -> envoyé -35.
+        Assert.Contains("\"pitch\":-35", sentLines[1]);
 
-        // Gestes : pitch et yaw relatifs à la dernière pose (ici yaw=-15, pitch=30 après head.move).
+        // Gestes : pitch et yaw relatifs à la dernière pose (ici yaw=-15, pitch=-35 après head.move).
         static double[] SentPitches(string line)
         {
             using JsonDocument sent = JsonDocument.Parse(line);
@@ -1477,7 +1477,7 @@ public sealed class MuseProtocolAndClientTests
         using JsonDocument nParams = JsonDocument.Parse("""{"gesture":"nod_yes"}""");
         var nRes = await tools.TryExecuteAsync("head.gesture", nParams.RootElement, CancellationToken.None);
         Assert.Equal(true, nRes!["ok"]);
-        Assert.Equal(new[] { 30.0, 10.0, 30.0, 10.0, 30.0 }, SentPitches(sentLines[^1]));
+        Assert.Equal(new[] { -35.0, -55.0, -35.0, -55.0, -35.0 }, SentPitches(sentLines[^1]));
         Assert.Equal(new[] { -15.0, -15.0, -15.0, -15.0, -15.0 }, SentYaws(sentLines[^1]));
 
         // head.move avec yaw seul ne doit pas inclure "pitch" (préserve le Tilt courant).
@@ -1487,7 +1487,7 @@ public sealed class MuseProtocolAndClientTests
         Assert.Contains("\"yaw\":-25", sentLines[^1]);
         Assert.DoesNotContain("\"pitch\"", sentLines[^1]);
 
-        // sleep réinitialise l'ancre et termine à (yaw 0, pitch 0), wake_up au repos actif +20.
+        // sleep réinitialise l'ancre et termine à (yaw 0, pitch 0), wake_up au repos actif -45.
         using JsonDocument sParams = JsonDocument.Parse("""{"gesture":"sleep"}""");
         var sRes = await tools.TryExecuteAsync("head.gesture", sParams.RootElement, CancellationToken.None);
         Assert.Equal(true, sRes!["ok"]);
@@ -1497,7 +1497,7 @@ public sealed class MuseProtocolAndClientTests
         using JsonDocument wParams = JsonDocument.Parse("""{"gesture":"wake_up"}""");
         var wRes = await tools.TryExecuteAsync("head.gesture", wParams.RootElement, CancellationToken.None);
         Assert.Equal(true, wRes!["ok"]);
-        Assert.Equal(20.0, SentPitches(sentLines[^1])[^1]);
+        Assert.Equal(-45.0, SentPitches(sentLines[^1])[^1]);
 
         // Webapp interactive ouverte : la tête ne doit pas bouger (garde-fou tools).
         int sentBeforeWebApp = sentLines.Count;
@@ -1896,6 +1896,26 @@ public sealed class MuseProtocolAndClientTests
         Assert.True(MuseTablet.UI.MuseCanvasRenderer.TryResolveExpression("kawaii", out var kawaiiExpr));
         Assert.Equal(TabletApp.UI.RobotExpression.Kawaii, kawaiiExpr);
         Assert.True(TabletApp.UI.FacePainter.Blinks(TabletApp.UI.RobotExpression.Kawaii));
+        Assert.True(MuseTablet.UI.MuseCanvasRenderer.TryResolveExpression("père noël", out var santaExpr));
+        Assert.Equal(TabletApp.UI.RobotExpression.Santa, santaExpr);
+        Assert.True(TabletApp.UI.FacePainter.Blinks(TabletApp.UI.RobotExpression.Santa));
+        Assert.Equal(TabletApp.UI.RobotExpression.Neutral, TabletApp.UI.ExpressionController.DefaultFor(new DateTime(2026, 12, 23)));
+        Assert.Equal(TabletApp.UI.RobotExpression.Santa, TabletApp.UI.ExpressionController.DefaultFor(new DateTime(2026, 12, 24)));
+        Assert.Equal(TabletApp.UI.RobotExpression.Santa, TabletApp.UI.ExpressionController.DefaultFor(new DateTime(2026, 12, 25)));
+        Assert.Equal(TabletApp.UI.RobotExpression.Neutral, TabletApp.UI.ExpressionController.DefaultFor(new DateTime(2026, 12, 26)));
+
+        var santaLayers = TabletApp.UI.SvgFaceLoader.For(TabletApp.UI.RobotExpression.Santa);
+        Assert.NotNull(santaLayers.Hat);
+        Assert.NotNull(santaLayers.Beard);
+        Assert.NotNull(santaLayers.DarkMouthSpeaking);
+        using (var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 550)))
+        {
+            TabletApp.UI.FacePainter.DrawFace(surface.Canvas, 800, 550, 1.0, 0.0, 0.0, 0.0, 0.0,
+                TabletApp.UI.RobotExpression.Santa, TabletApp.UI.RobotExpression.Santa, 1.0, enableGlow: false);
+            TabletApp.UI.FacePainter.DrawFace(surface.Canvas, 800, 550, 1.0, 0.0, 0.0, 0.0, 0.0,
+                TabletApp.UI.RobotExpression.Santa, TabletApp.UI.RobotExpression.Santa, 1.0,
+                new TabletApp.UI.MouthOverride(TabletApp.UI.RobotExpression.Laugh, 0.9), enableGlow: false);
+        }
     }
 
     [Fact]

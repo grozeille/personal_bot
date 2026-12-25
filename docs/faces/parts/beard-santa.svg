@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 550" width="800" height="550">
+  <title>beard-santa — barbe pleine bouffante en V arrondi (variante B)</title>
+  <g id="mouth-beard" fill="#8EDCE9">
+    <ellipse cx="400" cy="422" rx="134" ry="64"/>
+    <ellipse cx="246" cy="376" rx="46" ry="28"/>
+    <ellipse cx="318" cy="366" rx="58" ry="30"/>
+    <ellipse cx="400" cy="364" rx="46" ry="26"/>
+    <ellipse cx="482" cy="366" rx="58" ry="30"/>
+    <ellipse cx="554" cy="376" rx="46" ry="28"/>
+    <ellipse cx="268" cy="424" rx="48" ry="36"/>
+    <ellipse cx="532" cy="424" rx="48" ry="36"/>
+    <ellipse cx="328" cy="466" rx="56" ry="40"/>
+    <ellipse cx="472" cy="466" rx="56" ry="40"/>
+    <ellipse cx="400" cy="492" rx="58" ry="44"/>
+  </g>
+</svg>

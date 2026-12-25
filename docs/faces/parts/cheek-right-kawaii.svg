@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 550" width="800" height="550">
-  <title>cheek-right-kawaii — joue du visage kawaii, calque séparé des yeux (ne cligne pas)</title>
+  <title>cheek-right-kawaii — joue horizontale centrée sous l'œil droit (ne cligne pas)</title>
   <g id="eyes">
-    <ellipse cx="612" cy="304" rx="56" ry="32" fill="#8EDCE9" opacity="0.45" transform="rotate(10 612 304)"/>
+    <ellipse cx="552" cy="328" rx="34" ry="16" fill="#8EDCE9" opacity="0.45"/>
   </g>
 </svg>

@@ -107,6 +107,11 @@ internal static class FacePainter
             SvgFaceLoader.PartLayer? busyMouth = mouthOverride is null && expression == RobotExpression.Busy
                 ? SvgFaceLoader.BusyMouth(timeSeconds)
                 : null;
+            bool santaSpeaking = expression == RobotExpression.Santa
+                && mouthOverride?.Expression == RobotExpression.Laugh
+                && face.DarkMouthSpeaking is not null;
+            bool isSanta = expression == RobotExpression.Santa && face.Hat is not null && face.Beard is not null;
+
             // Kawaii qui parle : le ω reste fixe (non aplati), seule la langue
             // suit l'ouverture vocale — le forçage "parole" (Laugh) ne remplace
             // donc pas la bouche kawaii, il anime seulement sa langue.
@@ -115,20 +120,62 @@ internal static class FacePainter
                 && face.Tongue is not null;
             SKPicture mouthPic = kawaiiSpeaking
                 ? face.Mouth
-                : mouthOverride is null
-                    ? busyMouth?.Picture ?? face.Mouth
-                    : SvgFaceLoader.For(mouthOverride.Expression).Mouth;
+                : santaSpeaking
+                    ? face.DarkMouthSpeaking!.Picture
+                    : mouthOverride is null
+                        ? busyMouth?.Picture ?? face.Mouth
+                        : isSanta
+                            ? face.Mouth
+                            : SvgFaceLoader.For(mouthOverride.Expression).Mouth;
             float mouthSY = kawaiiSpeaking ? 1f : (float)(mouthOverride?.Openness ?? 1.0);
-            RobotExpression mouthExpr = kawaiiSpeaking ? expression : mouthOverride?.Expression ?? expression;
+            RobotExpression mouthExpr = (kawaiiSpeaking || santaSpeaking || isSanta) ? expression : mouthOverride?.Expression ?? expression;
             float mouthPivotY = kawaiiSpeaking
                 ? face.MouthPivotY
-                : mouthOverride is null
-                    ? busyMouth?.PivotY ?? face.MouthPivotY
-                    : SvgFaceLoader.For(mouthOverride.Expression).MouthPivotY;
+                : santaSpeaking
+                    ? face.DarkMouthSpeaking!.PivotY
+                    : mouthOverride is null
+                        ? busyMouth?.PivotY ?? face.MouthPivotY
+                        : isSanta
+                            ? face.MouthPivotY
+                            : SvgFaceLoader.For(mouthOverride.Expression).MouthPivotY;
+
+            // Pour Santa, la bouche est noire (#000) : on la dessine SANS glowPaint sinon le flou noir bave.
+            SKPaint? mouthGlow = isSanta ? null : glowPaint;
 
             float prevGaze = LooksAround(previous) ? 1f : 0f;
             float nextGaze = LooksAround(expression) ? 1f : 0f;
             float mouthNextGaze = LooksAround(mouthExpr) ? 1f : 0f;
+            const float hatParallax = 0.35f;
+
+            // Bonnet et barbe Père Noël : dessinés en fond (ne clignent ni ne se déforment pas).
+            // La barbe suit exactement le parallaxe de la bouche (0.55) pour que la découpe noire
+            // reste toujours parfaitement centrée dessus ; le bonnet suit à 0.35 pour l'effet 3D.
+            if (isSanta)
+            {
+                float santaScale = settled || previous == RobotExpression.Santa ? 1f : (float)Smooth(progress);
+                if (santaScale > 0.01f)
+                {
+                    DrawInstance(canvas, face.Hat!.Picture, ox, oy, scale,
+                        ex * hatParallax * nextGaze, ey * hatParallax * nextGaze,
+                        santaScale, santaScale, FaceCenterX, face.Hat.PivotY, glowPaint);
+                    DrawInstance(canvas, face.Beard!.Picture, ox, oy, scale,
+                        ex * mouthParallax * mouthNextGaze, ey * mouthParallax * mouthNextGaze,
+                        santaScale, santaScale, FaceCenterX, face.Beard.PivotY, glowPaint);
+                }
+            }
+            else if (old?.Hat is not null && old.Beard is not null && !settled && progress < 0.5)
+            {
+                float santaScale = (float)(1 - Smooth(progress * 2));
+                if (santaScale > 0.01f)
+                {
+                    DrawInstance(canvas, old.Hat.Picture, ox, oy, scale,
+                        ex * hatParallax * prevGaze, ey * hatParallax * prevGaze,
+                        santaScale, santaScale, FaceCenterX, old.Hat.PivotY, glowPaint);
+                    DrawInstance(canvas, old.Beard.Picture, ox, oy, scale,
+                        ex * mouthParallax * prevGaze, ey * mouthParallax * prevGaze,
+                        santaScale, santaScale, FaceCenterX, old.Beard.PivotY, glowPaint);
+                }
+            }
 
             // Langue kawaii (sous le ω) : pleine au repos, animée par la voix
             // en parole, masquée pendant bâillement/réveil (forçages Sleep/Shocked).
@@ -162,7 +209,7 @@ internal static class FacePainter
                 ex * mouthParallax * mouthNextGaze, ey * mouthParallax * mouthNextGaze,
                 ex * mouthParallax * prevGaze, ey * mouthParallax * prevGaze,
                 1f, mouthSY, FaceCenterX, mouthPivotY,
-                old?.MouthPivotY ?? mouthPivotY, progress, glowPaint);
+                old?.MouthPivotY ?? mouthPivotY, progress, mouthGlow);
             DrawMorphPart(canvas, face.EyesLeft, old?.EyesLeft,
                 settled || SvgFaceLoader.PartsMatch(FacePart.LeftEye, previous, expression),
                 ox, oy, scale,
@@ -244,6 +291,7 @@ internal static class FacePainter
         RobotExpression.Neutral => true,
         RobotExpression.Happy => true,
         RobotExpression.Kawaii => true,
+        RobotExpression.Santa => true,
         _ => false,
     };
 

@@ -24,6 +24,8 @@ internal enum RobotExpression
     Busy,
     /// <summary>Kawaii : formes inspirées de l'image de référence, dessinées dans le format EVE (cyan sur noir).</summary>
     Kawaii,
+    /// <summary>Père Noël : bonnet + barbe en ovales pleins (#8EDCE9) et bouche découpée en noir (défaut les 24–25 décembre).</summary>
+    Santa,
 }
 
 /// <summary>
@@ -76,6 +78,12 @@ internal sealed class ExpressionController
             (now - _transitionStartedAt).TotalMilliseconds / TransitionDuration.TotalMilliseconds);
     }
 
+    internal static bool IsChristmasSeason(DateTime localNow) =>
+        localNow.Month == 12 && (localNow.Day == 24 || localNow.Day == 25);
+
+    internal static RobotExpression DefaultFor(DateTime localNow) =>
+        IsChristmasSeason(localNow) ? RobotExpression.Santa : RobotExpression.Neutral;
+
     internal static bool TryParse(string emotion, out RobotExpression expression)
     {
         RobotExpression? parsed = emotion.Trim().ToLowerInvariant() switch
@@ -95,6 +103,7 @@ internal sealed class ExpressionController
             "confirm" or "question" => RobotExpression.Confirm,
             "busy" => RobotExpression.Busy,
             "kawaii" => RobotExpression.Kawaii,
+            "santa" or "christmas" or "xmas" or "noel" or "noël" or "pere_noel" or "pere-noel" or "pere noel" or "père noël" => RobotExpression.Santa,
             _ => null,
         };
         if (parsed is null)

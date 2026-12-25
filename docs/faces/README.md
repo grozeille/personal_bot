@@ -63,7 +63,16 @@ ce qui saute la transition entre elles.
 | eye-left-round | 14 | 14 |
 | eye-left-kawaii-round | kawaii (23 déc.) | kawaii |
 | eye-right-kawaii-round | kawaii (23 déc.) | kawaii |
+| cheek-left-kawaii | kawaii (joue séparée, ne cligne pas) | kawaii |
+| cheek-right-kawaii | kawaii (joue séparée, ne cligne pas) | kawaii |
 | mouth-kawaii-cat | kawaii (23 déc.) | kawaii |
+| mouth-kawaii-tongue | kawaii (langue animée par la voix) | kawaii |
+| hat-santa | santa (25 déc., bonnet + pli noir + pompon 4 lobes) | santa |
+| beard-santa | santa (25 déc., barbe pleine en ovales variante B) | santa |
+| eye-left-santa | santa (25 déc.) | santa |
+| eye-right-santa | santa (25 déc.) | santa |
+| mouth-santa-smile | santa (25 déc., sourire noir découpé) | santa |
+| mouth-santa-open | santa (25 déc., bouche en D noire en parole) | santa |
 | eye-right-oval | 01 (absorbe le décalage de 5 et 11) | 1, 5, 11 |
 | eye-right-big-oval | 12 | 12 |
 | eye-right-x | 02 | 2 |

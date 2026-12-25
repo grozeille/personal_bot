@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 550" width="800" height="550">
-  <title>mouth-kawaii-tongue — langue du visage kawaii, animée par la voix (utilisée par kawaii)</title>
+  <title>mouth-kawaii-tongue — langue du visage kawaii, ajustée au ω (animée par la voix)</title>
   <g id="mouth">
-    <path d="M 352 360 L 448 360 Q 460 360 458 378 A 54 46 0 0 1 342 378 Q 340 360 352 360 Z" fill="#8EDCE9" opacity="0.55" stroke="#8EDCE9" stroke-width="10"/>
+    <path d="M 358 358 L 442 358 Q 452 358 450 374 A 50 42 0 0 1 350 374 Q 348 358 358 358 Z" fill="#8EDCE9" opacity="0.55" stroke="#8EDCE9" stroke-width="10"/>
   </g>
 </svg>

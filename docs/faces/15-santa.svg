@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 550" width="800" height="550">
+  <title>santa — Patate Père Noël (bonnet propre + barbe variante B + bouche noire)</title>
+  <rect x="10" y="10" width="780" height="530" rx="30" fill="#000000" stroke="#FFFFFF" stroke-width="5"/>
+  <g id="eyes-hat">
+    <path d="M 134 242 C 150 212, 158 178, 166 144 C 182 76, 232 28, 326 24 C 424 20, 514 66, 566 132 L 532 162 C 442 136, 358 140, 278 164 C 242 178, 208 214, 170 256 Z"
+          fill="#8EDCE9" stroke="none"/>
+    <path d="M 244 184 C 254 150, 258 118, 250 96"
+          fill="none" stroke="#000000" stroke-width="11" stroke-linecap="round"/>
+    <path d="M 122 232 C 96 224, 82 252, 98 272 C 82 292, 98 320, 126 312 C 142 332, 174 324, 176 298 C 200 288, 200 256, 176 244 C 172 220, 140 214, 122 232 Z"
+          fill="#8EDCE9" stroke="#000000" stroke-width="12" stroke-linejoin="round"/>
+    <path d="M 218 190 C 208 164, 236 144, 264 152 C 282 126, 326 120, 352 138 C 382 114, 434 114, 464 134 C 496 118, 540 124, 560 148 C 590 140, 616 162, 606 188 C 614 210, 588 228, 562 218 C 538 232, 496 228, 472 212 C 442 226, 392 226, 360 210 C 328 224, 282 222, 258 206 C 232 218, 210 206, 218 190 Z"
+          fill="#8EDCE9" stroke="#000000" stroke-width="12" stroke-linejoin="round"/>
+  </g>
+  <g id="eyes" fill="#8EDCE9">
+    <ellipse cx="246" cy="276" rx="32" ry="46"/>
+    <ellipse cx="552" cy="276" rx="32" ry="46"/>
+  </g>
+  <g id="mouth-beard" fill="#8EDCE9">
+    <ellipse cx="400" cy="422" rx="134" ry="64"/>
+    <ellipse cx="246" cy="376" rx="46" ry="28"/>
+    <ellipse cx="318" cy="366" rx="58" ry="30"/>
+    <ellipse cx="400" cy="364" rx="46" ry="26"/>
+    <ellipse cx="482" cy="366" rx="58" ry="30"/>
+    <ellipse cx="554" cy="376" rx="46" ry="28"/>
+    <ellipse cx="268" cy="424" rx="48" ry="36"/>
+    <ellipse cx="532" cy="424" rx="48" ry="36"/>
+    <ellipse cx="328" cy="466" rx="56" ry="40"/>
+    <ellipse cx="472" cy="466" rx="56" ry="40"/>
+    <ellipse cx="400" cy="492" rx="58" ry="44"/>
+  </g>
+  <g id="mouth">
+    <path d="M 352 404 Q 400 442 448 404" fill="none" stroke="#000000" stroke-width="20" stroke-linecap="round"/>
+  </g>
+</svg>

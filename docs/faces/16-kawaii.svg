@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 550" width="800" height="550">
+  <title>kawaii — yeux ronds gros reflets, joues alignées sous les yeux, ω net et langue animée</title>
+  <rect x="10" y="10" width="780" height="530" rx="30" fill="#000000" stroke="#FFFFFF" stroke-width="5"/>
+  <g id="mouth-tongue">
+    <path d="M 358 358 L 442 358 Q 452 358 450 374 A 50 42 0 0 1 350 374 Q 348 358 358 358 Z" fill="#8EDCE9" opacity="0.55" stroke="#8EDCE9" stroke-width="10"/>
+  </g>
+  <g id="mouth">
+    <path d="M 332 329 A 34 34 0 0 0 400 329 A 34 34 0 0 0 468 329" fill="none" stroke="#8EDCE9" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g id="eyes">
+    <circle cx="246" cy="252" r="50" fill="#8EDCE9"/>
+    <circle cx="229" cy="235" r="17" fill="#FFFFFF" opacity="0.95"/>
+    <circle cx="263" cy="270" r="8" fill="#FFFFFF" opacity="0.85"/>
+    <circle cx="552" cy="252" r="50" fill="#8EDCE9"/>
+    <circle cx="535" cy="235" r="17" fill="#FFFFFF" opacity="0.95"/>
+    <circle cx="569" cy="270" r="8" fill="#FFFFFF" opacity="0.85"/>
+  </g>
+  <g id="eyes-cheeks">
+    <ellipse cx="246" cy="328" rx="34" ry="16" fill="#8EDCE9" opacity="0.45"/>
+    <ellipse cx="552" cy="328" rx="34" ry="16" fill="#8EDCE9" opacity="0.45"/>
+  </g>
+</svg>

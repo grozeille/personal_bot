@@ -56,7 +56,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     private double _calmY;
     private bool _wasConcentrated;
     private TimeSpan _emotionOverrideUntil = TimeSpan.Zero;
-    private RobotExpression _lastAutomaticExpr = RobotExpression.Neutral;
+    private RobotExpression _lastAutomaticExpr = ExpressionController.DefaultFor(DateTime.Now);
     private TimeSpan _captionSetAt = TimeSpan.Zero;
     private string _captionText = "";
 
@@ -331,7 +331,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
             _emotionOverrideUntil = TimeSpan.Zero;
             _sleep.WakeUp(now);
             _idle.NotifyActivity(now);
-            _expression.SetExpression(RobotExpression.Neutral, now);
+            _expression.SetExpression(ExpressionController.DefaultFor(DateTime.Now), now);
         }
     }
 
@@ -451,7 +451,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
                     MuseCallState.Working => RobotExpression.Thinking,
                     MuseCallState.Connecting => RobotExpression.Thinking,
                     MuseCallState.Error => RobotExpression.Shocked,
-                    _ => DateTime.UtcNow < HappyUntilUtc ? RobotExpression.Happy : RobotExpression.Neutral,
+                    _ => DateTime.UtcNow < HappyUntilUtc ? RobotExpression.Happy : ExpressionController.DefaultFor(DateTime.Now),
                 };
             if (desired != _lastAutomaticExpr || (_expression.Current != desired && _sleep.IsAwake && _expression.Current != RobotExpression.Tired))
             {

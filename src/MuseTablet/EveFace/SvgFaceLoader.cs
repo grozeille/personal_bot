@@ -34,6 +34,7 @@ internal static class SvgFaceLoader
         ArcDown,
         Round,
         KawaiiRound,
+        Santa,
     }
 
     internal enum MouthVariant
@@ -47,6 +48,7 @@ internal static class SvgFaceLoader
         Dot,
         Ellipsis,
         KawaiiCat,
+        SantaSmile,
     }
 
     // Composition de chaque émotion : (œil gauche, œil droit, bouche).
@@ -68,6 +70,7 @@ internal static class SvgFaceLoader
         [RobotExpression.Confirm] = (EyeVariant.XSmall, EyeVariant.Check, MouthVariant.Dot),
         [RobotExpression.Busy] = (EyeVariant.Round, EyeVariant.Round, MouthVariant.Ellipsis),
         [RobotExpression.Kawaii] = (EyeVariant.KawaiiRound, EyeVariant.KawaiiRound, MouthVariant.KawaiiCat),
+        [RobotExpression.Santa] = (EyeVariant.Santa, EyeVariant.Santa, MouthVariant.SantaSmile),
     };
 
     private static string EyeFile(string side, EyeVariant variant) => variant switch
@@ -85,6 +88,7 @@ internal static class SvgFaceLoader
         EyeVariant.ArcDown => $"eye-{side}-arc-down.svg",
         EyeVariant.Round => $"eye-{side}-round.svg",
         EyeVariant.KawaiiRound => $"eye-{side}-kawaii-round.svg",
+        EyeVariant.Santa => $"eye-{side}-santa.svg",
         _ => throw new ArgumentOutOfRangeException(nameof(variant)),
     };
 
@@ -99,6 +103,7 @@ internal static class SvgFaceLoader
         MouthVariant.Dot => "mouth-dot.svg",
         MouthVariant.Ellipsis => "mouth-ellipsis-3.svg",
         MouthVariant.KawaiiCat => "mouth-kawaii-cat.svg",
+        MouthVariant.SantaSmile => "mouth-santa-smile.svg",
         _ => throw new ArgumentOutOfRangeException(nameof(variant)),
     };
 
@@ -119,6 +124,12 @@ internal static class SvgFaceLoader
         public PartLayer? RightCheek;
         /// <summary>Langue séparée du ω (kawaii) : animée par la voix, le ω reste fixe.</summary>
         public PartLayer? Tongue;
+        /// <summary>Bonnet Père Noël (fixes, ne clignent pas).</summary>
+        public PartLayer? Hat;
+        /// <summary>Barbe pleine en ovales (Père Noël, dessinée sous la bouche noire).</summary>
+        public PartLayer? Beard;
+        /// <summary>Bouche noire ouverte en D (Père Noël qui parle/rit).</summary>
+        public PartLayer? DarkMouthSpeaking;
         public SKPicture EyesLeft => Left.Picture;
         public SKPicture EyesRight => Right.Picture;
         public SKPicture Mouth => MouthPart.Picture;
@@ -311,7 +322,9 @@ internal static class SvgFaceLoader
         var composition = Composition[expression];
         PartLayer left = Part(EyeFile("left", composition.Left), "eyes");
         PartLayer right = Part(EyeFile("right", composition.Right), "eyes");
-        PartLayer mouth = Part(MouthFile(composition.Mouth), "mouth");
+        PartLayer mouth = composition.Mouth == MouthVariant.SantaSmile
+            ? Part(MouthFile(composition.Mouth), "mouth", fixedPivotY: 416f)
+            : Part(MouthFile(composition.Mouth), "mouth");
         if (left.PivotY is < 150 or > 400 || right.PivotY is < 150 or > 400
             || mouth.PivotY is < 250 or > 500 || mouth.PivotY <= Math.Max(left.PivotY, right.PivotY))
         {
@@ -326,10 +339,16 @@ internal static class SvgFaceLoader
             layers.RightCheek = Part("cheek-right-kawaii.svg", "eyes");
             layers.Tongue = Part("mouth-kawaii-tongue.svg", "mouth");
         }
+        else if (expression == RobotExpression.Santa)
+        {
+            layers.Hat = Part("hat-santa.svg", "eyes");
+            layers.Beard = Part("beard-santa.svg", "mouth");
+            layers.DarkMouthSpeaking = Part("mouth-santa-open.svg", "mouth", fixedPivotY: 412f);
+        }
         return layers;
     }
 
-    private static PartLayer Part(string file, string layer)
+    private static PartLayer Part(string file, string layer, float? fixedPivotY = null)
     {
         if (Parts.TryGetValue(file, out PartLayer? part))
         {
@@ -342,7 +361,7 @@ internal static class SvgFaceLoader
         var doc = XDocument.Load(stream);
         GuardGroups(doc, file);
         var svg = LoadGroups(doc, layer, file);
-        float pivotY = CentroidY(svg.Picture!, file, layer);
+        float pivotY = fixedPivotY ?? CentroidY(svg.Picture!, file, layer);
         part = new PartLayer { Svg = svg, PivotY = pivotY };
         Parts[file] = part;
         return part;

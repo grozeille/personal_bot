@@ -1952,13 +1952,13 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["face.set_expression"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Change the animated EVE face expression on the user's MuseTablet screen. Call this naturally during replies to match your mood (happy, laugh, love, kawaii, wink, thinking, shocked, mean, dizzy, tired, sleep, dead, busy, neutral).",
+                        ["description"] = "Change the animated EVE face expression on the user's MuseTablet screen. Call this naturally during replies to match your mood (happy, laugh, love, kawaii, santa, wink, thinking, shocked, mean, dizzy, tired, sleep, dead, busy, neutral).",
                         ["required"] = new Dictionary<string, object?>
                         {
                             ["emotion"] = new Dictionary<string, object?>
                             {
                                 ["type"] = "string",
-                                ["description"] = "Target expression name: neutral, happy, laugh, love, kawaii, wink, thinking, shocked, mean, dizzy, tired, sleep, dead, busy.",
+                                ["description"] = "Target expression name: neutral, happy, laugh, love, kawaii, santa, wink, thinking, shocked, mean, dizzy, tired, sleep, dead, busy.",
                             },
                         },
                         ["optional"] = new Dictionary<string, object?>(),

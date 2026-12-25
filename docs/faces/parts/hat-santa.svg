@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 550" width="800" height="550">
+  <title>hat-santa — bonnet propre (silhouette unique, seul pli noir interne + séparation fourrure &amp; pompon)</title>
+  <g id="eyes-hat">
+    <!-- Silhouette unique et fluide du bonnet + queue retombante (zéro coupure/triangle) -->
+    <path d="M 134 242
+             C 150 212, 158 178, 166 144
+             C 182 76, 232 28, 326 24
+             C 424 20, 514 66, 566 132
+             L 532 162
+             C 442 136, 358 140, 278 164
+             C 242 178, 208 214, 170 256 Z"
+          fill="#8EDCE9" stroke="none"/>
+    <!-- Seul pli interne discret (comme sur le modèle) -->
+    <path d="M 244 184 C 254 150, 258 118, 250 96"
+          fill="none" stroke="#000000" stroke-width="11" stroke-linecap="round"/>
+    <!-- Pompon à 4 lobes avec séparation noire nette -->
+    <path d="M 122 232 C 96 224, 82 252, 98 272 C 82 292, 98 320, 126 312 C 142 332, 174 324, 176 298 C 200 288, 200 256, 176 244 C 172 220, 140 214, 122 232 Z"
+          fill="#8EDCE9" stroke="#000000" stroke-width="12" stroke-linejoin="round"/>
+    <!-- Bandeau nuageux avec séparation noire nette uniquement contre le bonnet -->
+    <path d="M 218 190 C 208 164, 236 144, 264 152 C 282 126, 326 120, 352 138 C 382 114, 434 114, 464 134 C 496 118, 540 124, 560 148 C 590 140, 616 162, 606 188 C 614 210, 588 228, 562 218 C 538 232, 496 228, 472 212 C 442 226, 392 226, 360 210 C 328 224, 282 222, 258 206 C 232 218, 210 206, 218 190 Z"
+          fill="#8EDCE9" stroke="#000000" stroke-width="12" stroke-linejoin="round"/>
+  </g>
+</svg>
