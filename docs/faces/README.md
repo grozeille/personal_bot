@@ -36,6 +36,8 @@
 | 12-shocked.svg | yeux dilatés, bouche en O |
 | 13-confirm.svg | œil gauche X (annuler/rester), œil droit coche (confirmer/quitter), bouche point |
 | 14-busy.svg | yeux ronds, bouche `...` animée (occupé : analyse en cours) |
+| 15-santa.svg | Père Noël : bonnet (silhouette fluide, pli noir, pompon 4 lobes), barbe pleine variante B, bouche noire découpée (défaut les 24–25 décembre) |
+| 16-kawaii.svg | kawaii : yeux ronds à gros reflets, joues fixes alignées sous les yeux, bouche `ω` nette en arcs et langue animée par la voix |
 
 Ces fichiers ne sont plus lus par l'application : ils restent la référence
 visuelle d'auteur. Le rendu utilise la bibliothèque de parties ci-dessous.
