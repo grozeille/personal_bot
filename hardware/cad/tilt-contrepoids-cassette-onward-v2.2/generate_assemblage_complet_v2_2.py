@@ -1,24 +1,15 @@
-"""Assemblage complet Patate v2.2 MONOBLOC pour FreeCAD.
+"""Assemblage complet Patate v2.2 MONOBLOC (chargement par le haut) pour FreeCAD.
 
 v1   : montage sans impression 3D (équerres métal).
 v2   : Pod Nest imprimé 3D (generate_nest_pod.py).
-v2.2 : v2 + contrepoids monobloc à plaques Onward (ce dossier).
-
-Ce script compose l'assemblage COMPLET :
-  - Pod v2 (base, couvercle, électronique de référence, Lazy Susan, servos Pan & Tilt)
-  - Pièce 2 + pièce 3 monobloc contrepoids + couvercle arrière
-  - 3 plaques Onward nominales (place pour 6) + mousse EVA + 2× M4×20
-  - Gabarits pince Ulanzi ST-29 et tablette Dell Venue 8 Pro
+v2.2 : v2 + contrepoids monobloc à plaques Onward ouverture par le haut (ce dossier).
 
 Sorties dans `out/` :
   - assemblage_complet_v2_2.step  (à ouvrir dans FreeCAD)
-  - assemblage_complet_v2_2.png   (rendu de contrôle)
+  - assemblage_complet_v2_2.png   (rendu Z-buffer 2× haute précision)
 
 Usage :
     python generate_assemblage_complet_v2_2.py [--pitch 15]
-
-Repère monde : Z=0 dessus de table, +Y avant/écran, comme generate_nest_pod.
-Pitch positif = tête relevée. Défaut : repos +15°.
 """
 
 from __future__ import annotations
@@ -62,12 +53,10 @@ def build_complete(pitch: float = 15.0):
     """Retourne (assemblage STEP, pièces pour le rendu de contrôle, checks)."""
     z_ls_top = pod.Z_LS_TOP
 
-    # --- Pod v2 : base, couvercle, électronique et mécanique de référence
     base = labelled(pod.build_pod_base(), "pod_nest_base")
     lid = labelled(pod.build_pod_lid(), "pod_nest_couvercle")
     dummies = {d.label: d for d in pod.build_dummies()}
 
-    # --- Tête v2 : pièce 2 + servo Tilt (stator, ne tangue pas)
     piece2 = labelled(
         ptm.build_piece2_plateau_bras().translate((0, 0, z_ls_top)),
         "piece2_plateau_bras",
@@ -79,7 +68,6 @@ def build_complete(pitch: float = 15.0):
         "ref_MG996R_tilt",
     )
 
-    # --- Rotor Tilt v2.2 MONOBLOC : pièce 3 monobloc + couvercle + plaques + visserie + tablette
     def rotor(part, label: str):
         return labelled(cw.rotate_pitch(part, pitch).translate((0, 0, z_ls_top)), label)
 
@@ -147,7 +135,7 @@ def build_complete(pitch: float = 15.0):
         (cassette_lid, "#ef4444", 1.0),
         (clamp, "#64748b", 1.0),
         (tablet, "#334155", 1.0),
-    ] + [(h, "#cbd5e1", 1.0) for h in hw]
+    ] + [(h, "#e2e8f0", 1.0) for h in hw]
     return assembly, render_items, checks
 
 
@@ -169,7 +157,6 @@ def main() -> None:
     if any_fail:
         raise SystemExit("Collision détectée dans l'assemblage complet !")
 
-    # Contrôle balayage Yaw ±90° / Pitch -66°..+45° vs Pod & antenne Wi-Fi
     z_ls_top = pod.Z_LS_TOP
     dummies = {d.label: d for d in pod.build_dummies()}
     wifi = dummies["ref_wifi_dongle_antenne"]
@@ -203,18 +190,18 @@ def main() -> None:
     fig, axes = plt.subplots(1, 2, figsize=(15, 7))
     fig.patch.set_facecolor("#0e1117")
     for ax in axes.flat:
-        ax.set_facecolor("#151a22")
+        ax.set_facecolor("#131820")
     cw.draw(
-        axes[0], render_items, azim=-52, elev=16,
-        title=f"Patate v2.2 MONOBLOC — pitch {args.pitch:+.0f}° (centre 94 mm)",
+        axes[0], render_items, azim=-52, elev=16, width=900, height=700,
+        title=f"Patate v2.2 MONOBLOC — pitch {args.pitch:+.0f}° (ouverture par le haut)",
     )
     cw.draw(
-        axes[1], render_items, azim=90, elev=0,
+        axes[1], render_items, azim=90, elev=0, width=900, height=700,
         title="Profil latéral (dégagement large au-dessus du pod et du Wi-Fi)",
     )
     fig.suptitle(
-        "Assemblage complet v2.2 MONOBLOC : Pod Nest v2 + pièce 3 contrepoids Onward",
-        fontsize=14, fontweight="bold", color="#f3f4f6",
+        "Assemblage complet v2.2 MONOBLOC : Pod Nest v2 + contrepoids chargement par le haut (Z-buffer 2×)",
+        fontsize=13.5, fontweight="bold", color="#f3f4f6",
     )
     fig.tight_layout(rect=[0, 0, 1, 0.94])
     png_path = OUT / "assemblage_complet_v2_2.png"
