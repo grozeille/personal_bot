@@ -14,7 +14,7 @@ Exemples :
 
 Convention du serveur actuel :
     pitch +20° = tête relevée (repos actif), pitch négatif = tête baissée ;
-    limites serveur : yaw ±90°, pitch -45°..+45° ;
+    limites serveur : yaw ±90°, pitch -66°..+45° (contact table -69° + marge 3°) ;
     Pan = canal PCA9685 1, Tilt = canal 2, 1500 µs au centre, ~11,11 µs/°.
 
 Sécurité calibration :
@@ -48,7 +48,8 @@ US_PER_DEG = 2000.0 / 180.0
 FRAME_US = 20000.0
 
 SERVER_YAW_MIN, SERVER_YAW_MAX = -90.0, 90.0
-SERVER_PITCH_MIN, SERVER_PITCH_MAX = -45.0, 45.0
+SERVER_PITCH_MIN, SERVER_PITCH_MAX = -66.0, 45.0
+SERVO_PITCH_MIN, SERVO_PITCH_MAX = -90.0, 90.0
 STEP_CHOICES = (0.5, 1.0, 2.0, 5.0)
 
 
@@ -93,14 +94,23 @@ class Calibration:
 class ServoClient:
     """Client TCP PiServoServer, ou simulateur en --dry-run."""
 
-    def __init__(self, host: str, port: int, dry_run: bool = False):
+    def __init__(self, host: str, port: int, dry_run: bool = False,
+                 pitch_min: float = SERVER_PITCH_MIN,
+                 pitch_max: float = SERVER_PITCH_MAX):
         self.host = host
         self.port = port
         self.dry_run = dry_run
+        self.pitch_min = pitch_min
+        self.pitch_max = pitch_max
+        self.server_pitch_min = SERVER_PITCH_MIN
+        self.server_pitch_max = SERVER_PITCH_MAX
         self.sock: socket.socket | None = None
         self.file = None
         self.state = {"yaw": 0.0, "pitch": 20.0, "roll": 0.0}
-        if not dry_run:
+        if dry_run:
+            self.server_pitch_min = pitch_min
+            self.server_pitch_max = pitch_max
+        else:
             self.sock = socket.create_connection((host, port), timeout=5.0)
             self.sock.settimeout(5.0)
             self.file = self.sock.makefile("rwb", buffering=0)
@@ -118,8 +128,10 @@ class ServoClient:
                                            SERVER_YAW_MIN, SERVER_YAW_MAX)
             if "pitch" in payload:
                 self.state["pitch"] = clamp(float(payload["pitch"]),
-                                             SERVER_PITCH_MIN, SERVER_PITCH_MAX)
-            return {"ok": True, "state": dict(self.state)}
+                                             self.pitch_min, self.pitch_max)
+            return {"ok": True, "state": dict(self.state),
+                    "limits": {"pitch_min": self.server_pitch_min,
+                               "pitch_max": self.server_pitch_max}}
         assert self.file is not None
         self.file.write((json.dumps(payload) + "\n").encode("utf-8"))
         line = self.file.readline()
@@ -137,7 +149,12 @@ class ServoClient:
         return response
 
     def ping(self) -> dict:
-        return self._request({"ping": 1})["state"]
+        resp = self._request({"ping": 1})
+        limits = resp.get("limits")
+        if isinstance(limits, dict):
+            self.server_pitch_min = float(limits.get("pitch_min", self.server_pitch_min))
+            self.server_pitch_max = float(limits.get("pitch_max", self.server_pitch_max))
+        return resp["state"]
 
     def move(self, yaw: float, pitch: float) -> dict:
         return self._request({"yaw": round(yaw, 2), "pitch": round(pitch, 2)})["state"]
@@ -215,7 +232,9 @@ class KeyReader:
 
 
 # ------------------------------------------------------------------ affichage
-def render(cal: Calibration, args: argparse.Namespace, clear: bool) -> None:
+def render(cal: Calibration, args: argparse.Namespace, clear: bool,
+           server_pitch_min: float = SERVER_PITCH_MIN,
+           server_pitch_max: float = SERVER_PITCH_MAX) -> None:
     if clear:
         print("\033[2J\033[H", end="")
     recommended = cal.recommended_pitch_min()
@@ -230,7 +249,7 @@ def render(cal: Calibration, args: argparse.Namespace, clear: bool) -> None:
           "   (+ = tête relevée, - = baissée)")
     print(f"  Limites programme : yaw {args.yaw_min:g}..{args.yaw_max:g}°, "
           f"pitch {args.pitch_min:g}..{args.pitch_max:g}° "
-          f"(serveur : pitch {SERVER_PITCH_MIN:g}..{SERVER_PITCH_MAX:g}°)")
+          f"(serveur : pitch {server_pitch_min:g}..{server_pitch_max:g}°)")
     if recommended is None:
         print("  Contact table : aucun marquage pour l'instant")
     else:
@@ -244,7 +263,7 @@ def render(cal: Calibration, args: argparse.Namespace, clear: bool) -> None:
     print()
     print("  Flèches : bouger    +/- : pas 0,5/1/2/5°    [ ] : marge")
     print("  Espace : marquer le contact + reculer de la marge")
-    print("  M : marquer sans reculer    R : repos (0,+20)    C : centre (0,0)")
+    print("  M : marquer sans reculer    R : repos (0,-45)    C : centre (0,0)")
     print("  Q / Échap : quitter sans bouger")
     sys.stdout.flush()
 
@@ -313,13 +332,14 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    args.pitch_min = clamp(args.pitch_min, SERVER_PITCH_MIN, SERVER_PITCH_MAX)
-    args.pitch_max = clamp(args.pitch_max, SERVER_PITCH_MIN, SERVER_PITCH_MAX)
+    args.pitch_min = clamp(args.pitch_min, SERVO_PITCH_MIN, SERVO_PITCH_MAX)
+    args.pitch_max = clamp(args.pitch_max, SERVO_PITCH_MIN, SERVO_PITCH_MAX)
     args.yaw_min = clamp(args.yaw_min, SERVER_YAW_MIN, SERVER_YAW_MAX)
     args.yaw_max = clamp(args.yaw_max, SERVER_YAW_MIN, SERVER_YAW_MAX)
 
     try:
-        client = ServoClient(args.host, args.port, dry_run=args.dry_run)
+        client = ServoClient(args.host, args.port, dry_run=args.dry_run,
+                             pitch_min=args.pitch_min, pitch_max=args.pitch_max)
         state = client.ping()
     except (OSError, ConnectionError, RuntimeError, json.JSONDecodeError) as exc:
         print(f"Impossible de joindre PiServoServer sur {args.host}:{args.port} : {exc}",
@@ -347,7 +367,7 @@ def main() -> int:
         cal.last_event = event
 
     try:
-        render(cal, args, clear)
+        render(cal, args, clear, client.server_pitch_min, client.server_pitch_max)
         while True:
             key = reader.read_key()
             now = time.monotonic()
@@ -359,7 +379,7 @@ def main() -> int:
                 if (now - last_move_at) * 1000.0 < args.rate_ms:
                     cal.last_event = ("Répétition de touche ignorée "
                                       "(anti-emballement, relâche la flèche).")
-                    render(cal, args, clear)
+                    render(cal, args, clear, client.server_pitch_min, client.server_pitch_max)
                     continue
                 last_move_at = now
                 dyaw = dpitch = 0.0
@@ -408,7 +428,7 @@ def main() -> int:
                         f"(yaw {mark.yaw:+.2f}°), sans recul. "
                         f"Limite recommandée : {recommended:+.2f}°. Sauvé dans {path}.")
             elif key == "r":
-                send(0.0, 20.0, "Retour au repos actif : yaw 0°, pitch +20°.")
+                send(0.0, -45.0, "Retour au repos actif : yaw 0°, pitch -45°.")
                 last_move_at = time.monotonic()
             elif key == "c":
                 send(0.0, 0.0, "Centre : yaw 0°, pitch 0°.")
@@ -418,7 +438,7 @@ def main() -> int:
                                   "automatiquement de la marge.")
             else:
                 cal.last_event = f"Touche ignorée : {key!r}."
-            render(cal, args, clear)
+            render(cal, args, clear, client.server_pitch_min, client.server_pitch_max)
     except KeyboardInterrupt:
         pass
     finally:

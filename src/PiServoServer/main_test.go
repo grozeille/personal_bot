@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-func TestAxisLimitsPan90Tilt45(t *testing.T) {
+func TestAxisLimitsPan90Tilt66_45(t *testing.T) {
 	if got := clamp("yaw", 120); got != 90 {
 		t.Fatalf("yaw clamp = %v, want 90", got)
 	}
@@ -16,8 +16,8 @@ func TestAxisLimitsPan90Tilt45(t *testing.T) {
 	if got := clamp("pitch", 200); got != 45 {
 		t.Fatalf("pitch clamp = %v, want 45", got)
 	}
-	if got := clamp("pitch", -200); got != -45 {
-		t.Fatalf("pitch clamp = %v, want -45", got)
+	if got := clamp("pitch", -200); got != -66 {
+		t.Fatalf("pitch clamp = %v, want -66", got)
 	}
 }
 
@@ -109,7 +109,7 @@ func TestPulseConversionCentreEtLimites(t *testing.T) {
 }
 
 // Éveillée, la tête conserve sa pose Pan+Tilt indéfiniment (aucun retour auto).
-// En sommeil uniquement, après 3 min sans commande, retour à (Pan 0°, Tilt 0°).
+// En sommeil uniquement, après 3 min sans commande, retour vers la pose sommeil (0°, -66°).
 func TestIdleKeepsPoseWhileAwake_AndReturnsToZeroOnlyWhenSleeping(t *testing.T) {
 	now := time.Now()
 	awake := &motionState{
@@ -136,60 +136,74 @@ func TestIdleKeepsPoseWhileAwake_AndReturnsToZeroOnlyWhenSleeping(t *testing.T) 
 		t.Fatalf("setSleepMode(false) alors que déjà éveillée: target=%+v, want {Yaw:-35 Pitch:12}", awake.target)
 	}
 
-	// Passage en sommeil : retour immédiat à (0, 0, 0), et checkIdle y ramène après 4 min.
+	// Passage en sommeil : descente vers (0, -66, 0), et checkIdle y ramène après 4 min.
+	wantSleep := pose{Yaw: 0, Pitch: sleepTargetPitch(), Roll: 0}
 	awake.setSleepMode(true, now)
-	if !awake.sleepMode || awake.target != (pose{Yaw: 0, Pitch: 0, Roll: 0}) {
-		t.Fatalf("sleep=true: target=%+v, want {0 0 0}", awake.target)
+	if !awake.sleepMode || awake.target != wantSleep {
+		t.Fatalf("sleep=true: target=%+v, want %+v", awake.target, wantSleep)
 	}
 	awake.target = pose{Yaw: 40, Pitch: 25}
 	awake.track = []keyframe{{t: 0, pose: pose{Yaw: 40, Pitch: 25}}}
 	awake.lastCmd = now.Add(-4 * time.Minute)
 	if !awake.checkIdle(now) {
-		t.Fatalf("checkIdle en sommeil après 4 min: retour à 0°/0° non déclenché")
+		t.Fatalf("checkIdle en sommeil après 4 min: retour sommeil non déclenché")
 	}
-	if awake.target != (pose{Yaw: 0, Pitch: 0, Roll: 0}) || len(awake.track) != 0 {
-		t.Fatalf("après idle sommeil: target=%+v track=%d, want 0/0 sans piste", awake.target, len(awake.track))
+	if awake.target != wantSleep || len(awake.track) != 0 {
+		t.Fatalf("après idle sommeil: target=%+v track=%d, want %+v sans piste", awake.target, len(awake.track), wantSleep)
 	}
 	if awake.checkIdle(now) {
 		t.Fatalf("second checkIdle immédiat: ne doit pas redéclencher")
 	}
 
-	// Réveil depuis le sommeil : relève le Pitch à +20° en préservant le Yaw.
+	// Réveil depuis le sommeil : replace le Pitch à restPose.Pitch (-45°) en préservant le Yaw.
 	awake.setSleepMode(false, now)
 	if awake.sleepMode || awake.target != (pose{Yaw: 0, Pitch: restPose.Pitch, Roll: 0}) {
-		t.Fatalf("sleep=false (yaw=0): target=%+v, want {0 20 0}", awake.target)
+		t.Fatalf("sleep=false (yaw=0): target=%+v, want {0 %v 0}", awake.target, restPose.Pitch)
 	}
 	awake.setSleepMode(true, now)
 	awake.target = pose{Yaw: -25, Pitch: 0}
 	awake.setSleepMode(false, now)
 	if awake.sleepMode || awake.target != (pose{Yaw: -25, Pitch: restPose.Pitch, Roll: 0}) {
-		t.Fatalf("sleep=false (yaw=-25): target=%+v, want {-25 20 0}", awake.target)
+		t.Fatalf("sleep=false (yaw=-25): target=%+v, want {-25 %v 0}", awake.target, restPose.Pitch)
 	}
 }
 
-// Mode sommeil : le repos devient (0°, 0°) et le réveil relève le pitch à +20°
-// tout en préservant le yaw courant.
+// Mode sommeil : descente à la borne basse (-66°), pause d'inertie puis FULL_OFF,
+// et réveil doux depuis -69° vers -45° en préservant le yaw courant.
 func TestSleepModeRestPose(t *testing.T) {
 	now := time.Now()
+	wantSleep := pose{Yaw: 0, Pitch: sleepTargetPitch(), Roll: 0}
 	m := &motionState{current: restPose, target: pose{Yaw: 18, Pitch: 28}, lastCmd: now}
 
 	m.setSleepMode(true, now)
-	if !m.sleepMode || m.target != (pose{Yaw: 0, Pitch: 0, Roll: 0}) {
-		t.Fatalf("sleep=true: target=%+v, want 0/0/0", m.target)
+	if !m.sleepMode || m.target != wantSleep {
+		t.Fatalf("sleep=true: target=%+v, want %+v", m.target, wantSleep)
 	}
-	// En sommeil, une pose manuelle puis 3 min d'inactivité ramènent à (0°, 0°).
-	m.target = pose{Yaw: 40, Pitch: 25}
-	m.lastCmd = now.Add(-4 * time.Minute)
-	if !m.checkIdle(now) {
-		t.Fatalf("checkIdle en sommeil: retour non déclenché")
+	// En déplacement : pas de coupure PWM prématurée.
+	if m.maybeRelaxLocked(now) {
+		t.Fatalf("maybeRelaxLocked ne doit pas couper tant que la cible n'est pas atteinte")
 	}
-	if m.target != (pose{Yaw: 0, Pitch: 0, Roll: 0}) {
-		t.Fatalf("repos sommeil=%+v, want 0/0/0", m.target)
+	// Arrivé sur la cible : démarre la pause d'inertie, pas encore coupé à +500 ms.
+	m.current = wantSleep
+	if m.maybeRelaxLocked(now) {
+		t.Fatalf("maybeRelaxLocked ne doit pas couper dès l'arrivée")
+	}
+	if m.maybeRelaxLocked(now.Add(500 * time.Millisecond)) {
+		t.Fatalf("maybeRelaxLocked ne doit pas couper avant sleepSettleDelay")
+	}
+	if !m.maybeRelaxLocked(now.Add(sleepSettleDelay + 10*time.Millisecond)) || !m.relaxed {
+		t.Fatalf("maybeRelaxLocked doit couper le PWM après sleepSettleDelay")
+	}
+	// Une fois relâchée, checkIdle ne redéclenche rien.
+	m.lastCmd = now.Add(-10 * time.Minute)
+	if m.checkIdle(now) {
+		t.Fatalf("checkIdle ne doit pas redéclencher quand relaxed=true")
 	}
 
+	// Réveil : désactive relaxed, part de -69° (contact réel) vers restPose (-45°).
 	m.setSleepMode(false, now)
-	if m.sleepMode || m.target != restPose {
-		t.Fatalf("sleep=false: target=%+v, want repos actif %+v", m.target, restPose)
+	if m.sleepMode || m.relaxed || m.current.Pitch != sleepSettledPitchDeg || m.target != restPose {
+		t.Fatalf("sleep=false: sleep=%v relaxed=%v current=%+v target=%+v", m.sleepMode, m.relaxed, m.current, m.target)
 	}
 }
 
@@ -251,7 +265,7 @@ func TestPrependLeadInFromOffsetPose(t *testing.T) {
 	}
 }
 
-// Rotations complètes +max -> -max -> +max sur chaque axe (Yaw ±90°, Pitch ±45°, Roll ±30°) :
+// Rotations complètes +max -> -max -> +max sur chaque axe (Yaw ±90°, Pitch -66°..+45°, Roll ±30°) :
 // zéro dépassement des limites, jerk strictement borné, pas de claquement final (> 0,5°).
 func TestFullSweepMaxToMinMaxAllAxes(t *testing.T) {
 	dt := tickInterval.Seconds()

@@ -30,10 +30,11 @@ type keyframe struct {
 type limits struct{ Min, Max float64 }
 
 // Limites de sécurité du cou réel :
-// Pan (gauche/droite) ±90°, Tilt (haut/bas) ±45°, Roll ±30° (aucun servo de roll affecté pour l'instant).
+// Pan (gauche/droite) ±90°, Tilt (haut/bas) -66°..+45° (contact table mesuré à -69° + 3° de marge),
+// Roll ±30° (aucun servo de roll affecté pour l'instant).
 var axisLimits = map[string]limits{
 	"yaw":   {-90, 90},
-	"pitch": {-45, 45},
+	"pitch": {-66, 45},
 	"roll":  {-30, 30},
 }
 
@@ -88,15 +89,21 @@ const (
 	trackRollAccel   = 440.0 // °/s²
 	trackRollJerk    = 2400.0
 	trackSpringOmega = 20.0  // rad/s (ζ = 1 : amortissement critique, 0 dépassement)
-	frameUs         = 20000.0               // 20 ms par frame à 50 Hz (standard des servos analogiques)
+	frameUs         = 20000.0                // 20 ms par frame à 50 Hz (standard des servos analogiques)
 	pcaAddr         = 0x40
-	idleRestTimeout = 3 * time.Minute // en sommeil uniquement : sans commande pendant ce délai -> retour à 0°/0°
+	idleRestTimeout = 3 * time.Minute        // en sommeil uniquement : sans commande pendant ce délai -> retour à la pose sommeil
+	sleepSettleDelay = 600 * time.Millisecond // pause à la pose basse avant coupure PWM (absorbe l'inertie)
+	sleepSettledPitchDeg = -69.0             // angle réel mesuré au contact table après coupure PWM
 )
 
 // restPose est la posture de repos actif au démarrage / réveil : Pan 0° (face devant),
-// Tilt +20° (tête relevée, Patate regarde vers le haut). Une fois éveillée, Patate
-// conserve ensuite sa dernière pose Pan+Tilt jusqu'au sommeil ({"sleep":true} -> 0°/0°).
-var restPose = pose{Yaw: 0, Pitch: 20, Roll: 0}
+// Tilt -45°. Une fois éveillée, Patate conserve ensuite sa dernière pose Pan+Tilt jusqu'au sommeil ({"sleep":true}).
+var restPose = pose{Yaw: 0, Pitch: -45, Roll: 0}
+
+// sleepTargetPitch est la cible basse atteinte avant la pause puis la coupure PWM (FULL_OFF) en mode sommeil.
+func sleepTargetPitch() float64 {
+	return clamp("pitch", axisLimits["pitch"].Min)
+}
 
 func stateJSON(yaw, pitch, roll float64) string {
 	return fmt.Sprintf(`{"yaw": %.1f, "pitch": %.1f, "roll": %.1f}`, yaw, pitch, roll)
@@ -116,8 +123,10 @@ type motionState struct {
 	target     pose
 	track      []keyframe
 	trackStart time.Time
-	lastCmd    time.Time // dernière pose/piste/commande reçue (le ping ne compte pas)
-	sleepMode  bool      // true = Patate endormie : le repos est pitch 0° au lieu de +20°
+	lastCmd        time.Time // dernière pose/piste/commande reçue (le ping ne compte pas)
+	sleepMode      bool      // true = Patate endormie : descente à la limite basse, pause puis coupure PWM (FULL_OFF)
+	sleepArrivedAt time.Time // instant où la pose sommeil a été atteinte (démarrage du délai avant FULL_OFF)
+	relaxed        bool      // true = PWM coupé (moteurs relâchés sur la table)
 }
 
 var motion = &motionState{current: restPose, target: restPose}
@@ -128,9 +137,27 @@ func snapshotTarget() pose {
 	return motion.target
 }
 
+func snapshotStatus() (pose, bool) {
+	motion.mu.Lock()
+	defer motion.mu.Unlock()
+	return motion.target, motion.relaxed
+}
+
+func (m *motionState) wakeFromRelaxLocked() {
+	if !m.relaxed {
+		return
+	}
+	m.current.Pitch = math.Min(m.current.Pitch, sleepSettledPitchDeg)
+	m.velocity = pose{}
+	m.accel = pose{}
+	m.relaxed = false
+}
+
 func setPoseTarget(p pose) {
 	motion.mu.Lock()
 	defer motion.mu.Unlock()
+	motion.wakeFromRelaxLocked()
+	motion.sleepArrivedAt = time.Time{}
 	motion.target = p
 	motion.track = nil
 	motion.lastCmd = time.Now()
@@ -142,6 +169,8 @@ func playTrack(kfs []keyframe) {
 	}
 	motion.mu.Lock()
 	defer motion.mu.Unlock()
+	motion.wakeFromRelaxLocked()
+	motion.sleepArrivedAt = time.Time{}
 	prepared := prependLeadInIfNeeded(motion.current, kfs)
 	motion.track = prepared
 	motion.trackStart = time.Now()
@@ -179,17 +208,18 @@ func prependLeadInIfNeeded(current pose, kfs []keyframe) []keyframe {
 }
 
 // restPoseLocked est la pose de repos selon le mode courant
-// (actif : pitch +20° ; sommeil : pitch 0°, moteur sans effort de maintien relevé).
+// (actif : pitch -45° ; sommeil : limite basse avant coupure PWM).
 func (m *motionState) restPoseLocked() pose {
 	if m.sleepMode {
-		return pose{Yaw: 0, Pitch: 0, Roll: 0}
+		return pose{Yaw: 0, Pitch: sleepTargetPitch(), Roll: 0}
 	}
 	return restPose
 }
 
 // setSleepMode bascule le mode sommeil :
-//   - sleep=true  : retour immédiat à (Pan 0°, Tilt 0°, Roll 0°).
-//   - sleep=false : seulement au réveil depuis le sommeil, relève le Pitch à +20°
+//   - sleep=true  : descente douce vers (Pan 0°, Tilt min = -66°), pause puis FULL_OFF.
+//   - sleep=false : seulement au réveil depuis le sommeil, réactive le PWM depuis -69°
+//                   (si relâché) et replace le Pitch à restPose.Pitch (-45°)
 //                   tout en préservant le Yaw courant (évite d'écraser LookAtSpeaker).
 func (m *motionState) setSleepMode(sleep bool, now time.Time) {
 	m.mu.Lock()
@@ -197,23 +227,51 @@ func (m *motionState) setSleepMode(sleep bool, now time.Time) {
 	wasSleeping := m.sleepMode
 	m.sleepMode = sleep
 	if sleep {
+		if wasSleeping && m.relaxed {
+			return // déjà posée et PWM coupé
+		}
 		m.track = nil
-		m.target = pose{Yaw: 0, Pitch: 0, Roll: 0}
+		m.target = pose{Yaw: 0, Pitch: sleepTargetPitch(), Roll: 0}
+		m.sleepArrivedAt = time.Time{}
 		m.lastCmd = now
 	} else if wasSleeping {
+		m.wakeFromRelaxLocked()
+		m.sleepArrivedAt = time.Time{}
 		m.track = nil
 		m.target.Pitch = restPose.Pitch
 		m.lastCmd = now
 	}
 }
 
-// checkIdle ramène la tête à (0°, 0°) après idleRestTimeout uniquement en mode sommeil.
+// maybeRelaxLocked vérifie si la tête est arrêtée sur la cible sommeil depuis sleepSettleDelay.
+// Retourne true une seule fois lorsque FULL_OFF doit être écrit sur le PCA9685.
+func (m *motionState) maybeRelaxLocked(now time.Time) bool {
+	if !m.sleepMode || m.relaxed || len(m.track) > 0 {
+		m.sleepArrivedAt = time.Time{}
+		return false
+	}
+	if m.current != m.target || m.velocity != (pose{}) {
+		m.sleepArrivedAt = time.Time{}
+		return false
+	}
+	if m.sleepArrivedAt.IsZero() {
+		m.sleepArrivedAt = now
+		return false
+	}
+	if now.Sub(m.sleepArrivedAt) >= sleepSettleDelay {
+		m.relaxed = true
+		return true
+	}
+	return false
+}
+
+// checkIdle ramène la tête vers la pose sommeil après idleRestTimeout uniquement en mode sommeil (et si non relâchée).
 // Éveillée, Patate conserve indéfiniment sa dernière pose Pan+Tilt.
 // Retourne true si le retour vient d'être déclenché.
 func (m *motionState) checkIdle(now time.Time) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.sleepMode {
+	if !m.sleepMode || m.relaxed {
 		return false
 	}
 	if m.lastCmd.IsZero() || now.Sub(m.lastCmd) < idleRestTimeout {
@@ -225,6 +283,7 @@ func (m *motionState) checkIdle(now time.Time) bool {
 	}
 	m.target = rest
 	m.track = nil
+	m.sleepArrivedAt = time.Time{}
 	m.lastCmd = now // éviter de redéclencher en boucle tant qu'on y retourne
 	return true
 }
@@ -279,9 +338,14 @@ func tickLoop() {
 // monte progressivement, puis la décélération ramène à l'arrêt exact sur la
 // cible sans dépassement) et réécrit les impulsions PCA9685 si la pose a changé.
 func stepMotion() {
+	now := time.Now()
 	motion.mu.Lock()
+	if motion.relaxed {
+		motion.mu.Unlock()
+		return
+	}
 	trackActive := len(motion.track) > 0
-	desired := motion.desiredLocked(time.Now())
+	desired := motion.desiredLocked(now)
 	dt := tickInterval.Seconds()
 	var ny, vy, ay, np, vp, ap, nr, vr, ar float64
 	if trackActive {
@@ -300,9 +364,14 @@ func stepMotion() {
 	motion.current = next
 	motion.velocity = pose{Yaw: vy, Pitch: vp, Roll: vr}
 	motion.accel = pose{Yaw: ay, Pitch: ap, Roll: ar}
+	doRelax := motion.maybeRelaxLocked(now)
 	motion.mu.Unlock()
 	if changed {
 		applyPose(next)
+	}
+	if doRelax {
+		relaxPose()
+		log("sommeil : pause %s écoulée -> PWM coupé (FULL_OFF sur Pan/Tilt)", sleepSettleDelay)
 	}
 }
 
@@ -412,6 +481,27 @@ func applyPose(p pose) {
 	// Roll : aucun canal affecté pour l'instant.
 }
 
+func relaxPose() {
+	relaxChannel(panCfg.channel)
+	relaxChannel(tiltCfg.channel)
+}
+
+func relaxChannel(channel int) {
+	if channel < 0 || channel >= len(lastCounts) {
+		return
+	}
+	lastCounts[channel] = -1 // force la réécriture complète PWM au réveil
+	if pca == nil {
+		return
+	}
+	reg := byte(0x06 + 4*channel) // LEDn_ON_L
+	// Bit 4 de LEDn_OFF_H (0x10) = FULL_OFF : coupe totalement le signal PWM (moteur relâché).
+	data := []byte{reg, 0x00, 0x00, 0x00, 0x10}
+	if err := pca.writeBytes(data); err != nil {
+		log("PCA9685 relax canal %d: %v", channel, err)
+	}
+}
+
 func setPulseFor(cfg axisCfg, degrees float64) {
 	if cfg.channel < 0 {
 		return
@@ -502,7 +592,12 @@ func setChannelPulse(channel, counts int) {
 
 func main() {
 	port := flag.Int("port", 9080, "port TCP")
+	pitchMin := flag.Float64("pitch-min", axisLimits["pitch"].Min, "limite basse temporaire du pitch en degrés (-90..45, défaut -66)")
+	pitchMax := flag.Float64("pitch-max", axisLimits["pitch"].Max, "limite haute temporaire du pitch en degrés (-45..90, défaut +45)")
 	flag.Parse()
+	pMin := math.Max(-90, math.Min(45, *pitchMin))
+	pMax := math.Max(pMin, math.Min(90, *pitchMax))
+	axisLimits["pitch"] = limits{Min: pMin, Max: pMax}
 	motion.mu.Lock()
 	motion.lastCmd = time.Now()
 	motion.mu.Unlock()
@@ -514,7 +609,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "listen:", err)
 		os.Exit(1)
 	}
-	log("SERVO prêt sur tcp://%s (Pan ±90°, Tilt ±45°, Ctrl+C pour arrêter)", addr)
+	log("SERVO prêt sur tcp://%s (Pan ±90°, Tilt %.0f°..%+.0f°, Ctrl+C pour arrêter)", addr, pMin, pMax)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -539,6 +634,20 @@ func handle(conn net.Conn) {
 			reply(conn, `{"ok": false, "error": "JSON objet attendu"}`)
 			continue
 		}
+		if _, ok := msg["relax"]; ok {
+			motion.mu.Lock()
+			motion.relaxed = true
+			motion.sleepArrivedAt = time.Time{}
+			motion.track = nil
+			motion.velocity = pose{}
+			motion.accel = pose{}
+			st := motion.target
+			motion.mu.Unlock()
+			relaxPose()
+			log("<- %s : relax (PWM coupé manuellement)", remote)
+			reply(conn, fmt.Sprintf(`{"ok": true, "relaxed": true, "state": %s}`, stateJSON(st.Yaw, st.Pitch, st.Roll)))
+			continue
+		}
 		if rawSleep, ok := msg["sleep"]; ok {
 			sleeping, isBool := rawSleep.(bool)
 			if !isBool {
@@ -546,15 +655,16 @@ func handle(conn net.Conn) {
 				continue
 			}
 			motion.setSleepMode(sleeping, time.Now())
-			st := snapshotTarget()
-			log("<- %s : sleep=%v (repos pitch %.0f°)", remote, sleeping, st.Pitch)
-			reply(conn, fmt.Sprintf(`{"ok": true, "sleep": %t, "state": %s}`, sleeping, stateJSON(st.Yaw, st.Pitch, st.Roll)))
+			st, relaxed := snapshotStatus()
+			log("<- %s : sleep=%v (cible pitch %.0f°, relaxed=%t)", remote, sleeping, st.Pitch, relaxed)
+			reply(conn, fmt.Sprintf(`{"ok": true, "sleep": %t, "relaxed": %t, "state": %s}`, sleeping, relaxed, stateJSON(st.Yaw, st.Pitch, st.Roll)))
 			continue
 		}
 		if _, ok := msg["ping"]; ok {
-			st := snapshotTarget()
+			st, relaxed := snapshotStatus()
+			pl := axisLimits["pitch"]
 			log("<- %s : ping", remote)
-			reply(conn, `{"ok": true, "pong": true, "state": `+stateJSON(st.Yaw, st.Pitch, st.Roll)+`}`)
+			reply(conn, fmt.Sprintf(`{"ok": true, "pong": true, "relaxed": %t, "state": %s, "limits": {"pitch_min": %.1f, "pitch_max": %.1f}}`, relaxed, stateJSON(st.Yaw, st.Pitch, st.Roll), pl.Min, pl.Max))
 			continue
 		}
 		applied := false

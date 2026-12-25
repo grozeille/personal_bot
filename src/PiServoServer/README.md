@@ -12,7 +12,7 @@ via un PCA9685 I2C (`/dev/i2c-1`, adresse 0x40) sous Linux. Hors Linux
 | Axe | Limite | Canal PCA9685 actuel | Calibration mesurée au banc |
 |---|---|---|---|
 | Pan (yaw, gauche/droite) | **±90°** | **1** (MG996R) | 1500 µs = centre, ~11,1 µs/° |
-| Tilt (pitch, haut/bas) | **±45°** | **2** (MG996R temporaire ; RDS3218 à remonter ici) | 1500 µs = centre, ~11,1 µs/° (MG) |
+| Tilt (pitch, haut/bas) | **-66°..+45°** *(contact table à -69° + marge 3°)* | **2** (MG996R temporaire ; RDS3218 à remonter ici) | 1500 µs = centre, ~11,1 µs/° (MG) |
 | Roll | ±30° | aucun (non affecté pour l'instant) | — |
 
 Le RDS3218 (270°, 500–2500 µs, 7,41 µs/°, vérifié au banc) est pour
@@ -20,15 +20,15 @@ l'instant **libre, débranché du PCA9685** (anciennement canal 0). Quand il
 sera remonté en Tilt, affecter `tiltCfg` au canal choisi avec
 `usPerDeg = 2000/270` et le canal correspondant dans `main.go`.
 
-**Maintien de pose & sommeil** : le serveur démarre sur **Pan 0°, Tilt +20°**.
+**Maintien de pose & sommeil** : le serveur démarre sur **Pan 0°, Tilt -45°**.
 Tant que Patate est **éveillée** (`sleepMode = false`), elle **conserve sa
 dernière pose Pan + Tilt indéfiniment** (aucun retour automatique après
 inactivité). Le retour à zéro **(Pan 0°, Tilt 0°**, moteur sans couple de
 maintien relevé) se déclenche uniquement en mode **sommeil** (`{"sleep":true}`
 envoyé par la tablette quand elle s'endort, ou geste `sleep`). En mode sommeil,
 toute pose manuelle finit par revenir à `(0°, 0°)` après 3 minutes sans
-commande. Au réveil (`{"sleep":false}` depuis le sommeil), le Tilt remonte à
-`+20°` tout en préservant le Yaw courant ; un `{"sleep":false}` reçu alors que
+commande. Au réveil (`{"sleep":false}` depuis le sommeil), le Tilt revient à
+`-45°` tout en préservant le Yaw courant ; un `{"sleep":false}` reçu alors que
 Patate est déjà éveillée ne modifie pas sa pose.
 
 ## Mouvement doux
