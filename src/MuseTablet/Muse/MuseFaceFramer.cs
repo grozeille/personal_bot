@@ -69,12 +69,14 @@ internal sealed class MuseFaceFramingController
     private readonly double _stableHoldMs;
     private readonly double _maxFramingMs;
     private readonly bool _stopAfterSweepExhausted;
+    private readonly int _minNoFaceFramesBeforeSweep;
     private readonly DateTime _startedUtc;
     private DateTime _lastCmdUtc = DateTime.MinValue;
     private DateTime _nextTrackCmdUtc = DateTime.MinValue;
     private DateTime _nextSweepCmdUtc = DateTime.MinValue;
     private DateTime? _centeredSinceUtc;
     private int _centeredCount;
+    private int _noFaceCount;
     private int _sweepIdx;
 
     public double CurrentYaw { get; private set; }
@@ -97,7 +99,8 @@ internal sealed class MuseFaceFramingController
         int? minCenteredFrames = null,
         double? stableHoldMs = null,
         double? maxFramingMs = null,
-        bool stopAfterSweepExhausted = false)
+        bool stopAfterSweepExhausted = false,
+        int minNoFaceFramesBeforeSweep = 1)
     {
         _headConnected = headConnected;
         CurrentYaw = Math.Clamp(initialYaw, MinYawDeg, MaxYawDeg);
@@ -113,6 +116,7 @@ internal sealed class MuseFaceFramingController
         _stableHoldMs = stableHoldMs ?? StableHoldMs;
         _maxFramingMs = maxFramingMs ?? MaxFramingMs;
         _stopAfterSweepExhausted = stopAfterSweepExhausted;
+        _minNoFaceFramesBeforeSweep = Math.Max(1, minNoFaceFramesBeforeSweep);
     }
 
     internal static double[] BuildReducedSweepWaypoints(double initialYaw)
@@ -171,6 +175,7 @@ internal sealed class MuseFaceFramingController
 
         if (hasFace)
         {
+            _noFaceCount = 0;
             DetectedFace face = faces[0];
             double targetYNorm = ComputeTargetYNorm(face, frameHeight);
             double errX = (face.TargetX / frameWidth) - TargetXNorm;
@@ -226,6 +231,7 @@ internal sealed class MuseFaceFramingController
                             _lastCmdUtc = nowUtc;
                             _nextTrackCmdUtc = nowUtc.AddMilliseconds(settleDelayMs);
                             _nextSweepCmdUtc = nowUtc.AddMilliseconds(Math.Max(SweepStopHoldMs, settleDelayMs + 250.0));
+                            _noFaceCount = 0;
                         }
                     }
                 }
@@ -235,8 +241,10 @@ internal sealed class MuseFaceFramingController
         {
             _centeredCount = 0;
             _centeredSinceUtc = null;
+            _noFaceCount++;
             if (_headConnected
                 && elapsedMs >= NoFaceSweepDelayMs
+                && _noFaceCount >= _minNoFaceFramesBeforeSweep
                 && _sweepIdx < _sweepWaypoints.Length)
             {
                 bool readyToSweep = _sweepIdx == 0
@@ -259,6 +267,7 @@ internal sealed class MuseFaceFramingController
                     _lastCmdUtc = nowUtc;
                     _nextTrackCmdUtc = nowUtc.AddMilliseconds(CommandCooldownMs);
                     _nextSweepCmdUtc = nowUtc.AddMilliseconds(Math.Max(SweepStopHoldMs, settleDelayMs + 350.0));
+                    _noFaceCount = 0;
                     if (_stopAfterSweepExhausted && _sweepIdx >= _sweepWaypoints.Length)
                     {
                         return new MuseFaceFramingStep(true, false, moveYaw, movePitch, false, settleDelayMs);
@@ -413,7 +422,8 @@ internal static class MuseFaceFramer
                 return new MuseSpeakerLookResult(false, true, initialPose.Yaw, initialPose.Pitch);
             }
 
-            using MuseYuNetFaceDetector detector = MuseYuNetFaceDetector.CreateDefault();
+            // Seuil légèrement plus souple (0.50) pour le suivi de regard local (contre-jour, lunettes, visage légèrement tourné).
+            using MuseYuNetFaceDetector detector = MuseYuNetFaceDetector.CreateDefault(scoreThreshold: 0.50f);
             using var capture = new MediaCapture();
             var settings = new MediaCaptureInitializationSettings
             {
@@ -544,8 +554,9 @@ internal static class MuseFaceFramer
                         centerToleranceY: adjustPitch ? 0.10 : null,
                         minCenteredFrames: 1,
                         stableHoldMs: 0.0,
-                        maxFramingMs: wideSweep ? 9500.0 : 6500.0,
-                        stopAfterSweepExhausted: true);
+                        maxFramingMs: wideSweep ? 11500.0 : 8500.0,
+                        stopAfterSweepExhausted: true,
+                        minNoFaceFramesBeforeSweep: 2);
 
                     var sw = Stopwatch.StartNew();
                     IReadOnlyList<DetectedFace> faces = detector.DetectFromBgra(pixels, w, h);
@@ -586,8 +597,8 @@ internal static class MuseFaceFramer
                         : "";
                     log?.Invoke(string.Format(
                         CultureInfo.InvariantCulture,
-                        "SpeakerLook t={0:F0}ms infer={1}ms faces={2}{3}{4} centered={5} done={6}",
-                        (postInferUtc - startedUtc).TotalMilliseconds, sw.ElapsedMilliseconds, faces.Count, faceInfo, moveInfo, step.FaceFramed, step.ShouldCapture));
+                        "SpeakerLook t={0:F0}ms infer={1}ms luma={2:F0} pitch={3:F1} maxScore={4:F2} faces={5}{6}{7} centered={8} done={9}",
+                        (postInferUtc - startedUtc).TotalMilliseconds, sw.ElapsedMilliseconds, avgLuma, controller.CurrentPitch, detector.LastMaxScore, faces.Count, faceInfo, moveInfo, step.FaceFramed, step.ShouldCapture));
 
                     if (hasMove && !linkedCt.IsCancellationRequested)
                     {
@@ -636,7 +647,7 @@ internal static class MuseFaceFramer
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(linkedCt);
-                timeout.CancelAfter(TimeSpan.FromMilliseconds(wideSweep ? 12500.0 : 9500.0));
+                timeout.CancelAfter(TimeSpan.FromMilliseconds(wideSweep ? 14500.0 : 11500.0));
                 using var reg = timeout.Token.Register(() => tcs.TrySetCanceled(timeout.Token));
                 foundFace = await tcs.Task.ConfigureAwait(false);
             }
@@ -724,7 +735,8 @@ internal static class MuseFaceFramer
                 ? await head.TryPingPoseAsync(ct).ConfigureAwait(false)
                 : new MuseHeadPoseState(false, 0.0, MuseHeadController.ActiveRestPitchDeg, 0.0);
 
-            using MuseYuNetFaceDetector detector = MuseYuNetFaceDetector.CreateDefault();
+            // Seuil légèrement plus souple (0.50) pour le suivi de regard local (contre-jour, lunettes, visage légèrement tourné).
+            using MuseYuNetFaceDetector detector = MuseYuNetFaceDetector.CreateDefault(scoreThreshold: 0.50f);
             using var capture = new MediaCapture();
             var settings = new MediaCaptureInitializationSettings
             {

@@ -57,6 +57,7 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
     public int InputWidth => _inputWidth;
     public int InputHeight => _inputHeight;
     public string InputName => _inputName;
+    public float LastMaxScore { get; private set; }
 
     public MuseYuNetFaceDetector(
         byte[] onnxBytes,
@@ -199,7 +200,9 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
                 outputs[item.Name] = item.AsEnumerable<float>().ToArray();
             }
 
-            return DecodeAndNms(_inputWidth, _inputHeight, scale, srcW, srcH, outputs, _scoreThreshold, _nmsThreshold);
+            IReadOnlyList<DetectedFace> faces = DecodeAndNmsCore(_inputWidth, _inputHeight, scale, srcW, srcH, outputs, _scoreThreshold, _nmsThreshold, out float maxScore);
+            LastMaxScore = maxScore;
+            return faces;
         }
     }
 
@@ -216,8 +219,21 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
         int srcHeight,
         IReadOnlyDictionary<string, float[]> outputs,
         float scoreThreshold = 0.60f,
-        float nmsThreshold = 0.30f)
+        float nmsThreshold = 0.30f) =>
+        DecodeAndNmsCore(inputWidth, inputHeight, scale, srcWidth, srcHeight, outputs, scoreThreshold, nmsThreshold, out _);
+
+    private static IReadOnlyList<DetectedFace> DecodeAndNmsCore(
+        int inputWidth,
+        int inputHeight,
+        float scale,
+        int srcWidth,
+        int srcHeight,
+        IReadOnlyDictionary<string, float[]> outputs,
+        float scoreThreshold,
+        float nmsThreshold,
+        out float maxScore)
     {
+        maxScore = 0f;
         if (scale <= 0f || srcWidth <= 0 || srcHeight <= 0)
         {
             return Array.Empty<DetectedFace>();
@@ -254,6 +270,7 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
                     float clsScore = Math.Clamp(cls[idx], 0f, 1f);
                     float objScore = Math.Clamp(obj[idx], 0f, 1f);
                     float score = MathF.Sqrt(clsScore * objScore);
+                    if (score > maxScore) maxScore = score;
                     if (score < scoreThreshold) continue;
 
                     float cx = (c + bbox[idx * 4 + 0]) * stride;

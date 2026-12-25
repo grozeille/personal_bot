@@ -454,6 +454,22 @@ public class MuseFaceFramingTests
         Assert.Null(os3.MovePitch);
         Assert.Equal(12.0, offsetSweepCtrl.CurrentPitch);
         Assert.True(os3.ShouldCapture);
+
+        // minNoFaceFramesBeforeSweep=2 : une seule frame sans visage ne déclenche PAS encore le balayage.
+        var retryCtrl = new MuseFaceFramingController(
+            headConnected: true,
+            initialYaw: -40.0,
+            initialPitch: -45.0,
+            startedUtc: t0,
+            adjustPitch: false,
+            sweepWaypoints: MuseFaceFramingController.BuildReducedSweepWaypoints(-40.0),
+            maxFramingMs: 8500.0,
+            stopAfterSweepExhausted: true,
+            minNoFaceFramesBeforeSweep: 2);
+        MuseFaceFramingStep r1 = retryCtrl.Update(t0.AddMilliseconds(600), 640, 480, noFaces);
+        Assert.Null(r1.MoveYaw);
+        MuseFaceFramingStep r2 = retryCtrl.Update(t0.AddMilliseconds(1000), 640, 480, noFaces);
+        Assert.Equal(0.0, r2.MoveYaw);
     }
 
     [Fact]
