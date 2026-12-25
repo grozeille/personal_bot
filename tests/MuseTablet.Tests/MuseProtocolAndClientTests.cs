@@ -1487,16 +1487,21 @@ public sealed class MuseProtocolAndClientTests
         Assert.Contains("\"yaw\":-25", sentLines[^1]);
         Assert.DoesNotContain("\"pitch\"", sentLines[^1]);
 
-        // sleep réinitialise l'ancre et termine à (yaw 0, pitch 0), wake_up au repos actif -45.
+        // sleep envoie {"sleep":true} (descente douce -66° puis FULL_OFF), wake_up envoie {"sleep":false} (repos actif -45°).
         using JsonDocument sParams = JsonDocument.Parse("""{"gesture":"sleep"}""");
         var sRes = await tools.TryExecuteAsync("head.gesture", sParams.RootElement, CancellationToken.None);
         Assert.Equal(true, sRes!["ok"]);
-        Assert.Equal(0.0, SentPitches(sentLines[^1])[^1]);
-        Assert.Equal(0.0, SentYaws(sentLines[^1])[^1]);
+        Assert.Equal("{\"sleep\":true}\n", sentLines[^1]);
 
         using JsonDocument wParams = JsonDocument.Parse("""{"gesture":"wake_up"}""");
         var wRes = await tools.TryExecuteAsync("head.gesture", wParams.RootElement, CancellationToken.None);
         Assert.Equal(true, wRes!["ok"]);
+        Assert.Equal("{\"sleep\":false}\n", sentLines[^1]);
+
+        // Vérifie aussi que les pistes sleep / wake_up embarquées ciblent bien -66° et -45° (jamais 0°).
+        await head.SendMovesAsync(sleepGesture.MovesJson, applyAnchorYaw: false, gestureName: sleepGesture.Name);
+        Assert.Equal(-66.0, SentPitches(sentLines[^1])[^1]);
+        await head.SendMovesAsync(wakeGesture.MovesJson, applyAnchorYaw: false, gestureName: wakeGesture.Name);
         Assert.Equal(-45.0, SentPitches(sentLines[^1])[^1]);
 
         // Webapp interactive ouverte : la tête ne doit pas bouger (garde-fou tools).

@@ -3305,13 +3305,30 @@ internal sealed class MuseDeviceTools
             }
         }
 
-        bool resetsAnchor = string.Equals(gesture.Name, "sleep", StringComparison.OrdinalIgnoreCase)
+        bool isSleep = string.Equals(gesture.Name, "sleep", StringComparison.OrdinalIgnoreCase);
+        bool isWakeUp = string.Equals(gesture.Name, "wake_up", StringComparison.OrdinalIgnoreCase);
+        bool resetsAnchor = isSleep
             || string.Equals(gesture.Name, "reset_neutral", StringComparison.OrdinalIgnoreCase);
         if (resetsAnchor)
         {
             _head.ResetGestureAnchor();
         }
-        MuseHeadCommandResult headRes = await _head.SendMovesAsync(gesture.MovesJson, ct, applyAnchorYaw: !resetsAnchor, gestureName: gesture.Name).ConfigureAwait(false);
+        MuseHeadCommandResult headRes;
+        if (isSleep)
+        {
+            // Utilise {"sleep":true} côté contrôleur pour descendre doucement à la butée basse (-66°),
+            // faire la pause anti-inertie puis couper le PWM (FULL_OFF).
+            headRes = await _head.SendSleepModeAsync(true, ct).ConfigureAwait(false);
+        }
+        else if (isWakeUp)
+        {
+            _head.GestureAnchorPitchDeg = MuseHeadController.ActiveRestPitchDeg;
+            headRes = await _head.SendSleepModeAsync(false, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            headRes = await _head.SendMovesAsync(gesture.MovesJson, ct, applyAnchorYaw: !resetsAnchor, gestureName: gesture.Name).ConfigureAwait(false);
+        }
         return Ok(new Dictionary<string, object?>
         {
             ["gesture"] = gesture.Name,

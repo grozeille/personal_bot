@@ -337,7 +337,7 @@ internal sealed class MuseTabletForm : Form
                 }
 
                 // Couplage visage <-> tête motorisée : éveillée, Patate garde sa dernière pose pan+tilt ;
-                // uniquement à l'endormissement (60 min ou « bonne nuit / dors ») -> retour à (0°, 0°).
+                // uniquement à l'endormissement (60 min ou « bonne nuit / dors ») -> descente à -66° puis coupure PWM (FULL_OFF).
                 bool sleepingNow = _renderer.IsSleeping;
                 if (sleepingNow != _headSleepSent)
                 {
@@ -345,6 +345,7 @@ internal sealed class MuseTabletForm : Form
                     bool sentSleeping = sleepingNow;
                     if (sentSleeping)
                     {
+                        MuseFaceFramer.CancelActiveSpeakerLook();
                         ResetConversationFaceLook();
                         ClearPendingSpeakerFace();
                     }
@@ -355,7 +356,7 @@ internal sealed class MuseTabletForm : Form
                         {
                             res = await tools.Head.SendSleepModeAsync(sentSleeping, _appCts.Token).ConfigureAwait(false);
                         }
-                        Ui(() => AppendLog($"Head sleep sync: sleeping(0,0)={sentSleeping} connected={res?.Connected} ({res?.ReplyOrReason})"));
+                        Ui(() => AppendLog($"Head sleep sync: sleeping={sentSleeping} connected={res?.Connected} ({res?.ReplyOrReason})"));
                     });
                 }
 

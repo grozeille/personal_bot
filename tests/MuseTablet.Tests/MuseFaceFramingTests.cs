@@ -344,7 +344,7 @@ public class MuseFaceFramingTests
         Assert.Equal(true, res["ok"]);
         Assert.Equal(0.0, head.GestureAnchorYawDeg);
         Assert.Equal(MuseHeadController.ActiveRestPitchDeg, head.GestureAnchorPitchDeg);
-        Assert.Equal(new[] { 0.0, 0.0, 0.0 }, ReadAxis(sentLines[^1], "yaw"));
+        Assert.Equal("{\"sleep\":true}\n", sentLines[^1]);
 
         head.GestureAnchorYawDeg = -25.0;
         head.GestureAnchorPitchDeg = 8.0;

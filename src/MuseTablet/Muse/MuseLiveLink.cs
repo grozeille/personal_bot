@@ -237,7 +237,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         }
         else
         {
-            parts.Add("[Fin/bruit : sur bye bye / au revoir / stop / arrête d'écouter / bonne nuit -> appelle `conversation.stop(silent=false)` et dis « Bye bye ! ». Si bruit / TV / charabia / pas adressé à toi -> appelle `conversation.stop(silent=true)` et réponds exactement [SILENCE].]");
+            parts.Add("[Fin/bruit : sur bye bye / au revoir / stop / arrête d'écouter -> appelle `conversation.stop(silent=false)` et dis « Bye bye ! ». Sur bonne nuit / dors / dodo -> appelle `head.gesture(gesture=\"sleep\")` ET `conversation.stop(silent=false)`, et dis « Bonne nuit ! ». Si bruit / TV / charabia / pas adressé à toi -> appelle `conversation.stop(silent=true)` et réponds exactement [SILENCE].]");
         }
         return string.Join("\n", parts);
     }
@@ -302,8 +302,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`tv.now_playing(device?)`/`launch_show(device, url, platform?, title?)` (Netflix/Crunchyroll)");
         }
 
-        if (HasWordPrefix(words, "boug", "tourn", "pench", "hoch", "secou", "visag", "grimac", "prout", "bruit", "regard")
-            || HasExactWord(words, "tete", "gauche", "droite", "face", "pete", "peter", "pet", "son", "sons"))
+        if (HasWordPrefix(words, "boug", "tourn", "pench", "hoch", "secou", "visag", "grimac", "prout", "bruit", "regard", "dorm", "dodo", "reveill")
+            || HasExactWord(words, "tete", "gauche", "droite", "face", "pete", "peter", "pet", "son", "sons", "dors", "nuit"))
         {
             hints.Add(
                 "`head.look_at_face()` (OBLIGATOIRE pour « regarde-moi » / « tourne-toi vers moi » / « trouve mon visage » : tourne Pan+Tilt vers le visage SANS prendre de photo — n'appelle JAMAIS `camera.capture` pour ça), " +
