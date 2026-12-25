@@ -518,6 +518,82 @@ public sealed class MuseSingControllerTests
     }
 
     [Fact]
+    public void SingHeadDance_TracesExpectedArc_AndRespectsMechanicalLimits()
+    {
+        double step = MuseSingHeadDance.StepMs;
+        double anchorYaw = 10.0;
+        double anchorPitch = 50.0;
+
+        MuseSingHeadPose bl = MuseSingHeadDance.EvaluateArcPose(0, anchorYaw, anchorPitch);
+        MuseSingHeadPose hc1 = MuseSingHeadDance.EvaluateArcPose(step, anchorYaw, anchorPitch);
+        MuseSingHeadPose br = MuseSingHeadDance.EvaluateArcPose(step * 2.0, anchorYaw, anchorPitch);
+        MuseSingHeadPose hc2 = MuseSingHeadDance.EvaluateArcPose(step * 3.0, anchorYaw, anchorPitch);
+        MuseSingHeadPose bl2 = MuseSingHeadDance.EvaluateArcPose(step * 4.0, anchorYaw, anchorPitch);
+
+        // bas-gauche -> haut-centre -> bas-droite -> haut-centre -> bas-gauche
+        Assert.Equal(anchorYaw - MuseSingHeadDance.YawAmplitudeDeg, bl.Yaw);
+        Assert.Equal(anchorPitch - MuseSingHeadDance.PitchAmplitudeDeg, bl.Pitch);
+        Assert.Equal(anchorYaw, hc1.Yaw);
+        Assert.Equal(anchorPitch + MuseSingHeadDance.PitchAmplitudeDeg, hc1.Pitch);
+        Assert.Equal(anchorYaw + MuseSingHeadDance.YawAmplitudeDeg, br.Yaw);
+        Assert.Equal(anchorPitch - MuseSingHeadDance.PitchAmplitudeDeg, br.Pitch);
+        Assert.Equal(anchorYaw, hc2.Yaw);
+        Assert.Equal(anchorPitch + MuseSingHeadDance.PitchAmplitudeDeg, hc2.Pitch);
+        Assert.Equal(bl, bl2);
+
+        // Garde-fou : jamais en dessous de MinDancePitchDeg (+45°), même si ancre basse (+40° ou +24°)
+        MuseSingHeadPose lowSafe = MuseSingHeadDance.ComputeSafeAnchor(currentYaw: 88.0, currentPitch: 24.0);
+        Assert.True(lowSafe.Yaw <= 90.0 - MuseSingHeadDance.YawAmplitudeDeg);
+        Assert.True(lowSafe.Pitch >= MuseSingHeadDance.MinDancePitchDeg + MuseSingHeadDance.PitchAmplitudeDeg);
+        MuseSingHeadPose lowVertex = MuseSingHeadDance.EvaluateArcPose(0, -47.0, 40.0);
+        Assert.True(lowVertex.Pitch >= MuseSingHeadDance.MinDancePitchDeg);
+        Assert.True(lowVertex.Yaw >= -90.0 && lowVertex.Yaw <= 90.0);
+    }
+
+    [Fact]
+    public void SingHeadDance_BuildMovesChunkJson_EndsAtAnchorNearEndOfSong()
+    {
+        string json = MuseSingHeadDance.BuildMovesChunkJson(
+            songPositionMs: 91_000,
+            maxSongPositionMs: 94_200,
+            anchorYaw: 5.0,
+            anchorPitch: 50.0,
+            chunkDurationMs: 120_000);
+
+        using var doc = JsonDocument.Parse(json);
+        Assert.Equal(JsonValueKind.Array, doc.RootElement.ValueKind);
+        int count = doc.RootElement.GetArrayLength();
+        Assert.True(count >= 3);
+        Assert.Equal(0, doc.RootElement[0].GetProperty("t").GetInt32());
+
+        JsonElement last = doc.RootElement[count - 1];
+        Assert.Equal(5.0, last.GetProperty("yaw").GetDouble());
+        Assert.Equal(50.0, last.GetProperty("pitch").GetDouble());
+        Assert.Equal(0, last.GetProperty("roll").GetInt32());
+    }
+
+    [Fact]
+    public async Task HeadController_SendAbsoluteMovesJson_PreservesAbsolutePitchAndRespectsBatteryGuard()
+    {
+        string? sentLine = null;
+        var headPlugged = new MuseHeadController(
+            tcpSender: (_, _, line, _) => { sentLine = line; return Task.FromResult("ok"); },
+            endpointResolver: () => ("127.0.0.1", 9080),
+            isOnExternalPower: () => true);
+
+        MuseHeadCommandResult okRes = await headPlugged.SendAbsoluteMovesJsonAsync("""[{"yaw":-9,"pitch":-49.5,"roll":0,"t":0}]""");
+        Assert.True(okRes.Connected);
+        Assert.Equal("{\"moves\":[{\"yaw\":-9,\"pitch\":-49.5,\"roll\":0,\"t\":0}]}\n", sentLine);
+
+        var headBattery = new MuseHeadController(
+            tcpSender: (_, _, _, _) => Task.FromResult("ok"),
+            endpointResolver: () => ("127.0.0.1", 9080),
+            isOnExternalPower: () => false);
+        MuseHeadCommandResult batRes = await headBattery.SendAbsoluteMovesJsonAsync("""[{"yaw":0,"pitch":-45,"roll":0,"t":0}]""");
+        Assert.False(batRes.Connected);
+    }
+
+    [Fact]
     public void SingController_RejectsStalePreSeekPositionJump()
     {
         var (ctrl, _) = CreateClockedController();

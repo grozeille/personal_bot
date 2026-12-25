@@ -110,6 +110,11 @@ internal sealed class MuseTabletForm : Form
     private volatile MuseLyricsDocument? _activeSingLyrics;
     private volatile MuseMouthTrack? _activeMouthTrack;
     private int _singLyricsFetchInFlight;
+    private bool _singHeadActive;
+    private double _singHeadAnchorYaw;
+    private double _singHeadAnchorPitch = MuseHeadController.ActiveRestPitchDeg;
+    private DateTime _singHeadNextChunkUtc = DateTime.MinValue;
+    private int _singHeadSendInFlight;
     private DateTime _lastSingClockLogUtc = DateTime.MinValue;
     private int _lastSingClockPosMs = -1;
     private bool _lastSingClockPlaying;
@@ -233,12 +238,21 @@ internal sealed class MuseTabletForm : Form
         {
             AppendLog($"Sing buffer started at pos={posMs}ms dur={durMs}ms (lyricsLines={_activeSingLyrics?.Lines.Count ?? 0})");
             _loopbackEnergy.Start();
+            StartSingHeadDance();
             _renderer.StatusText = "La Patate";
             _canvas.Invalidate();
         });
         _singController.StateChanged += st => Ui(() =>
         {
             SyncSingRendererState(st);
+            if (st == MuseSingState.Playing && !_singHeadActive)
+            {
+                StartSingHeadDance();
+            }
+            else if (st is MuseSingState.Paused or MuseSingState.Buffering or MuseSingState.Idle && _singHeadActive)
+            {
+                StopSingHeadDance(returnToAnchor: st != MuseSingState.Idle);
+            }
             AppendLog($"Sing state -> {st}");
         });
         _singController.Stopped += reason => Ui(() =>
@@ -246,6 +260,7 @@ internal sealed class MuseTabletForm : Form
             _webAppOverlay.SetSingClockPoll(false);
             _webAppOverlay.SetSingFullVolume(false);
             _loopbackEnergy.Stop();
+            StopSingHeadDance(returnToAnchor: true);
             ClearSingVisuals();
             SyncSingRendererState(MuseSingState.Idle);
             AppendLog($"Sing stopped ({reason})");
@@ -262,8 +277,9 @@ internal sealed class MuseTabletForm : Form
         _singController.Ended += () => Ui(() =>
         {
             _webAppOverlay.SetSingClockPoll(false);
-            _webAppOverlay.SetSingFullVolume(false);
+            _spotifyDucking.OnSpotifyToolAction("pause");
             _loopbackEnergy.Stop();
+            StopSingHeadDance(returnToAnchor: true);
             ClearSingVisuals();
             SyncSingRendererState(MuseSingState.Idle);
             _renderer.StatusText = "C'était trop bien !";
@@ -273,6 +289,7 @@ internal sealed class MuseTabletForm : Form
                 _webAppOverlay.PauseSpotifyIfOpen();
                 _webAppOverlay.TouchActivity();
             }
+            _webAppOverlay.SetSingFullVolume(false);
             _canvas.Invalidate();
         });
         _webAppOverlay.SpotifyOAuthClosed += () =>
@@ -477,6 +494,7 @@ internal sealed class MuseTabletForm : Form
             else
             {
                 UpdateSingVisuals();
+                TickSingHeadDance();
                 _canvas.Invalidate();
             }
         };
@@ -1640,6 +1658,15 @@ internal sealed class MuseTabletForm : Form
 
         if ((DateTime.UtcNow - _downAt).TotalMilliseconds < 380)
         {
+            if (_renderer.IsSinging && _finishRecordingTcs is not { Task.IsCompleted: false })
+            {
+                if (_speaking)
+                {
+                    InterruptSpeech();
+                }
+                StopSingingAndBackgroundPlayer("tap_stop_face", pauseSpotify: true);
+                return;
+            }
             HandleFaceTap();
         }
     }
@@ -4223,6 +4250,126 @@ internal sealed class MuseTabletForm : Form
         _renderer.SingLyricText = frame.ActiveLyricLine;
     }
 
+    private bool CanRunSingHeadDance() =>
+        !_faceDown && !_renderer.SettingsOpen && !_webAppOverlay.IsOpen && _renderer.UnoTable is null;
+
+    private void StartSingHeadDance()
+    {
+        if (!_singController.IsPlaying || !CanRunSingHeadDance()) return;
+        MuseHeadController? head = _liveLink?.DeviceTools.Head;
+        if (head is null) return;
+        if (_singHeadActive) return;
+
+        _singHeadActive = true;
+        _singHeadNextChunkUtc = DateTime.UtcNow.AddSeconds(MuseSingHeadDance.ChunkResendIntervalSec);
+        if (Interlocked.CompareExchange(ref _singHeadSendInFlight, 1, 0) != 0) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                MuseHeadPoseState pose = await head.TryPingPoseAsync(_appCts.Token).ConfigureAwait(false);
+                if (!pose.Connected)
+                {
+                    AppendLog("Sing head dance skipped (head server unreachable or on battery)");
+                    Ui(() => _singHeadActive = false);
+                    return;
+                }
+                MuseSingHeadPose anchor = MuseSingHeadDance.ComputeSafeAnchor(pose.Yaw, pose.Pitch);
+                _singHeadAnchorYaw = anchor.Yaw;
+                _singHeadAnchorPitch = anchor.Pitch;
+                AppendLog($"Sing head dance started around anchor=(yaw={anchor.Yaw:F1}, pitch={anchor.Pitch:F1})");
+
+                if (!_singController.IsPlaying || !_singHeadActive) return;
+                await SendNextSingHeadChunkAsync(head, pose.Yaw, pose.Pitch).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"Sing head dance start error: {ex.Message}");
+                Ui(() => _singHeadActive = false);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _singHeadSendInFlight, 0);
+            }
+        });
+    }
+
+    private void TickSingHeadDance()
+    {
+        if (!_singHeadActive) return;
+        if (!_singController.IsPlaying || !CanRunSingHeadDance())
+        {
+            StopSingHeadDance(returnToAnchor: true);
+            return;
+        }
+        if (DateTime.UtcNow < _singHeadNextChunkUtc) return;
+        MuseHeadController? head = _liveLink?.DeviceTools.Head;
+        if (head is null) return;
+        if (Interlocked.CompareExchange(ref _singHeadSendInFlight, 1, 0) != 0) return;
+
+        _singHeadNextChunkUtc = DateTime.UtcNow.AddSeconds(MuseSingHeadDance.ChunkResendIntervalSec);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await SendNextSingHeadChunkAsync(head).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"Sing head dance chunk error: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _singHeadSendInFlight, 0);
+            }
+        });
+    }
+
+    private async Task SendNextSingHeadChunkAsync(MuseHeadController head, double? currentYaw = null, double? currentPitch = null)
+    {
+        MuseSingSnapshot snap = _singController.GetSnapshot();
+        if (!snap.IsPlaying) return;
+        double maxMs = snap.DurationMs > 0 ? snap.DurationMs : MuseSingController.TargetTrackDurationSec * 1000.0;
+        string movesJson = MuseSingHeadDance.BuildMovesChunkJson(
+            snap.PositionMs,
+            maxMs,
+            _singHeadAnchorYaw,
+            _singHeadAnchorPitch,
+            MuseSingHeadDance.DefaultChunkDurationMs,
+            currentYaw,
+            currentPitch);
+        MuseHeadCommandResult res = await head.SendAbsoluteMovesJsonAsync(movesJson, _appCts.Token).ConfigureAwait(false);
+        if (!res.Connected)
+        {
+            AppendLog($"Sing head dance stopped ({res.ReplyOrReason})");
+            Ui(() => _singHeadActive = false);
+        }
+    }
+
+    private void StopSingHeadDance(bool returnToAnchor)
+    {
+        if (!_singHeadActive) return;
+        _singHeadActive = false;
+        _singHeadNextChunkUtc = DateTime.MinValue;
+        if (!returnToAnchor) return;
+
+        MuseHeadController? head = _liveLink?.DeviceTools.Head;
+        if (head is null) return;
+        double yaw = _singHeadAnchorYaw;
+        double pitch = _singHeadAnchorPitch;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await head.SendPoseAsync(yaw, pitch, 0.0, _appCts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        });
+    }
+
     private void ClearSingVisuals()
     {
         _renderer.SingMouthOverride = null;
@@ -4255,11 +4402,15 @@ internal sealed class MuseTabletForm : Form
     {
         _singController.Stop(reason);
         _webAppOverlay.SetSingClockPoll(false);
-        _webAppOverlay.SetSingFullVolume(false);
-        if (pauseSpotify && _webAppOverlay.IsSpotifyOpen)
+        if (pauseSpotify)
         {
-            _webAppOverlay.PauseSpotifyIfOpen();
+            _spotifyDucking.OnSpotifyToolAction("pause");
+            if (_webAppOverlay.IsSpotifyOpen)
+            {
+                _webAppOverlay.PauseSpotifyIfOpen();
+            }
         }
+        _webAppOverlay.SetSingFullVolume(false);
         if (_webAppOverlay.IsSpotifyBackground)
         {
             if (closePlayer)
@@ -5026,6 +5177,7 @@ internal sealed class MuseTabletForm : Form
         _webAppOverlay.Dispose();
         InterruptSpeech();
         _frameTimer.Stop();
+        StopSingHeadDance(returnToAnchor: true);
         _loopbackEnergy.Dispose();
         _lyricsStore.Dispose();
         _sensors.Dispose();

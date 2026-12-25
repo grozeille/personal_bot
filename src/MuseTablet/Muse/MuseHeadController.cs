@@ -174,6 +174,16 @@ internal sealed class MuseHeadController
     }
 
     /// <summary>
+    /// Envoie une piste <c>moves</c> déjà exprimée en coordonnées absolues (positif pitch = vers le haut),
+    /// sans réappliquer l'inversion de signe relative de <c>gestures.json</c>.
+    /// </summary>
+    public Task<MuseHeadCommandResult> SendAbsoluteMovesJsonAsync(string movesArrayJson, CancellationToken ct = default)
+    {
+        string line = "{\"moves\":" + movesArrayJson.Trim() + "}\n";
+        return SendLineGracefullyAsync(line, ct);
+    }
+
+    /// <summary>
     /// Convertit une piste de la bibliothèque (pitch relatif au repos actif,
     /// positif = vers l'avant) en pitch absolus du protocole
     /// (positif = vers le haut) : envoyé = anchorPitchDeg − geste.
