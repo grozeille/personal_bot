@@ -17,17 +17,17 @@
       "intent": "Je m'endors : petit salut vers l'avant puis repos pitch 0",
       "moves": [
         { "yaw": 0, "pitch": 0, "roll": 0, "t": 0 },
-        { "yaw": 0, "pitch": 30, "roll": 0, "t": 700 },
-        { "yaw": 0, "pitch": 20, "roll": 0, "t": 1100 }
+        { "yaw": 0, "pitch": 15, "roll": 0, "t": 700 },
+        { "yaw": 0, "pitch": -45, "roll": 0, "t": 1100 }
       ]
     },
     "wake_up": {
       "expression": "happy",
-      "intent": "Je me reveille : du repos (pitch 0) vers le repos actif (pitch +20)",
+      "intent": "Je me reveille : du repos (pitch 0) vers le repos actif (pitch -45)",
       "sound": { "name": "reveil", "at_ms": 0 },
       "moves": [
-        { "yaw": 0, "pitch": 20, "roll": 0, "t": 0 },
-        { "yaw": 0, "pitch": -5, "roll": 0, "t": 400 },
+        { "yaw": 0, "pitch": -45, "roll": 0, "t": 0 },
+        { "yaw": 0, "pitch": -10, "roll": 0, "t": 400 },
         { "yaw": 0, "pitch": 0, "roll": 0, "t": 700 }
       ]
     },

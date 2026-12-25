@@ -53,8 +53,8 @@ internal sealed class MuseFaceFramingController
     public const double MaxNoHeadWaitMs = 1200.0;
     public const double MinYawDeg = -90.0;
     public const double MaxYawDeg = 90.0;
-    public const double MinPitchDeg = -45.0;
-    public const double MaxPitchDeg = 45.0;
+    public const double MinPitchDeg = MuseHeadController.MinPitchDeg;
+    public const double MaxPitchDeg = MuseHeadController.MaxPitchDeg;
 
     private static readonly double[] SweepWaypoints = { -35.0, 35.0, -65.0, 65.0, 0.0 };
 

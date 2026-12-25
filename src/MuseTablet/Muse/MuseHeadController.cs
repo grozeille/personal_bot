@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
@@ -34,14 +35,21 @@ internal sealed class MuseHeadController
     public const int DefaultPort = 9080;
 
     /// <summary>
-    /// Posture de repos actif du cou réel : pitch +20° (tête relevée vers le haut,
-    /// Patate est plus petit que nous). Les gestes de la bibliothèque sont écrits
+    /// Limites de sécurité absolues du Tilt (synchronisées avec PiServoServer).
+    /// Contact table mesuré à -69° + marge de sécurité de 3° → MinPitchDeg = -66°.
+    /// </summary>
+    public const double MinPitchDeg = -66.0;
+    public const double MaxPitchDeg = 45.0;
+
+    /// <summary>
+    /// Posture de repos actif du cou réel : pitch -45° (définie après calibration
+    /// de la pince Ulanzi ST-29). Les gestes de la bibliothèque sont écrits
     /// **relativement à ce repos**, avec un pitch positif = inclinaison vers l'avant
     /// (acquiescement) ; à l'envoi, chaque pitch de geste est donc converti en
-    /// pitch absolu du protocole (positif = vers le haut) : envoyé = 20 − geste.
+    /// pitch absolu du protocole (positif = vers le haut) : envoyé = anchorPitchDeg − geste.
     /// Le yaw et le roll sont transmis tels quels. `head.move` reste absolu.
     /// </summary>
-    public const double ActiveRestPitchDeg = 20.0;
+    public const double ActiveRestPitchDeg = -45.0;
 
     private static readonly Lazy<Dictionary<string, MuseHeadGesture>> EmbeddedGestures = new(LoadEmbeddedGestures);
 
@@ -71,7 +79,7 @@ internal sealed class MuseHeadController
         {
             lock (_anchorLock)
             {
-                _gestureAnchorPitchDeg = double.IsFinite(value) ? Math.Clamp(value, -45.0, 45.0) : ActiveRestPitchDeg;
+                _gestureAnchorPitchDeg = double.IsFinite(value) ? Math.Clamp(value, MinPitchDeg, MaxPitchDeg) : ActiveRestPitchDeg;
             }
         }
     }
@@ -178,7 +186,7 @@ internal sealed class MuseHeadController
             return JsonSerializer.Serialize(movesRoot);
         }
         bool applyYawOffset = double.IsFinite(anchorYawDeg) && Math.Abs(anchorYawDeg) >= 0.1;
-        double basePitch = double.IsFinite(anchorPitchDeg) ? Math.Clamp(anchorPitchDeg, -45.0, 45.0) : ActiveRestPitchDeg;
+        double basePitch = double.IsFinite(anchorPitchDeg) ? Math.Clamp(anchorPitchDeg, MinPitchDeg, MaxPitchDeg) : ActiveRestPitchDeg;
         using var ms = new MemoryStream();
         using (var writer = new Utf8JsonWriter(ms))
         {
@@ -196,7 +204,7 @@ internal sealed class MuseHeadController
                     if (prop.Name == "pitch" && prop.Value.ValueKind == JsonValueKind.Number
                         && prop.Value.TryGetDouble(out double gesturePitch))
                     {
-                        writer.WriteNumber("pitch", Math.Round(Math.Clamp(basePitch - gesturePitch, -45.0, 45.0), 1));
+                        writer.WriteNumber("pitch", Math.Round(Math.Clamp(basePitch - gesturePitch, MinPitchDeg, MaxPitchDeg), 1));
                     }
                     else if (applyYawOffset && prop.Name == "yaw" && prop.Value.ValueKind == JsonValueKind.Number
                         && prop.Value.TryGetDouble(out double gestureYaw))
@@ -231,12 +239,24 @@ internal sealed class MuseHeadController
     }
 
     /// <summary>Signale au serveur Go le mode sommeil du visage : true = retour à
-    /// (Pan 0°, Tilt 0°), false = réveil depuis le sommeil (pitch +20°, yaw préservé).</summary>
+    /// (Pan 0°, Tilt 0°), false = réveil depuis le sommeil (pitch -45°, yaw préservé).</summary>
     public async Task<MuseHeadCommandResult> SendSleepModeAsync(bool sleeping, CancellationToken ct = default)
     {
         if (sleeping) ResetGestureAnchor();
         string line = sleeping ? "{\"sleep\":true}\n" : "{\"sleep\":false}\n";
         return await SendLineGracefullyAsync(line, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Coupe le signal PWM (FULL_OFF) sur les servos côté PiServoServer.</summary>
+    public async Task<MuseHeadCommandResult> SendRelaxAsync(CancellationToken ct = default)
+    {
+        return await SendLineGracefullyAsync("{\"relax\":true}\n", ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Teste la connexion au PiServoServer et retourne la pose + limites éventuelles.</summary>
+    public async Task<MuseHeadCommandResult> PingAsync(CancellationToken ct = default)
+    {
+        return await SendLineGracefullyAsync("{\"ping\":1}\n", ct).ConfigureAwait(false);
     }
 
     /// <summary>Interroge la pose courante via {"ping":1} pour démarrer un cadrage sans à-coup.</summary>
@@ -297,6 +317,60 @@ internal sealed class MuseHeadController
         await stream.WriteAsync(payload, ct).ConfigureAwait(false);
         using var reader = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
         return await reader.ReadLineAsync(ct).ConfigureAwait(false) ?? "";
+    }
+
+    public static string MotionConfigPath => Path.Combine(MuseCredentialStore.DefaultStateDirectory, "motion.json");
+
+    public static bool TryParseHostAndPort(string? raw, out string host, out int port)
+    {
+        host = "";
+        port = DefaultPort;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string s = raw.Trim();
+        if (s.StartsWith("tcp://", StringComparison.OrdinalIgnoreCase)) s = s[6..];
+        else if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) s = s[7..];
+        else if (s.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) s = s[8..];
+        int slash = s.IndexOf('/');
+        if (slash >= 0) s = s[..slash];
+        s = s.Trim();
+        if (s.Length == 0 || s.Any(char.IsWhiteSpace) || s.Any(char.IsControl)) return false;
+
+        int colon = s.LastIndexOf(':');
+        if (colon > 0 && colon == s.IndexOf(':'))
+        {
+            string hPart = s[..colon].Trim();
+            string pPart = s[(colon + 1)..].Trim();
+            if (hPart.Length == 0 || !int.TryParse(pPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedPort)
+                || parsedPort is <= 0 or > 65535)
+            {
+                return false;
+            }
+            host = hPart;
+            port = parsedPort;
+            return true;
+        }
+
+        host = s;
+        port = DefaultPort;
+        return true;
+    }
+
+    public static void SaveMotionConfig(string host, int port = DefaultPort, string? pathOverride = null)
+    {
+        string targetPath = pathOverride ?? MotionConfigPath;
+        string? dir = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string payload = JsonSerializer.Serialize(new
+        {
+            Motion = new
+            {
+                Port = port is > 0 and <= 65535 ? port : DefaultPort,
+                TargetHost = host.Trim(),
+            },
+        });
+        string tmp = targetPath + ".tmp";
+        File.WriteAllText(tmp, payload, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        File.Move(tmp, targetPath, overwrite: true);
     }
 
     internal static (string Host, int Port) ResolveEndpoint()

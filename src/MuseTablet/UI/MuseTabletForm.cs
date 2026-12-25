@@ -1602,6 +1602,30 @@ internal sealed class MuseTabletForm : Form
                 _renderer.SettingsPanel.RevealSpotifyClientId = false;
                 _renderer.SettingsOpen = false;
                 break;
+            case SettingsHitKind.TabHead:
+                _renderer.SettingsPanel.RevealMetaApiKey = false;
+                _renderer.SettingsPanel.RevealSpotifyClientId = false;
+                _renderer.SettingsPanel.ActiveTab = SettingsTab.Head;
+                _renderer.SettingsPanel.SyncHeadState();
+                break;
+            case SettingsHitKind.HeadEdit:
+                EditHeadHostFromDialog();
+                break;
+            case SettingsHitKind.HeadPaste:
+                PasteHeadHostFromClipboard();
+                break;
+            case SettingsHitKind.HeadTest:
+                TestHeadServerInBackground();
+                break;
+            case SettingsHitKind.HeadGoRest:
+                SendHeadQuickActionInBackground("Repos (-45°)", head => head.SendSleepModeAsync(false, _appCts.Token));
+                break;
+            case SettingsHitKind.HeadGoSleep:
+                SendHeadQuickActionInBackground("Dormir (OFF)", head => head.SendSleepModeAsync(true, _appCts.Token));
+                break;
+            case SettingsHitKind.HeadRelax:
+                SendHeadQuickActionInBackground("Couper PWM", head => head.SendRelaxAsync(_appCts.Token));
+                break;
             case SettingsHitKind.TabAudio:
                 _renderer.SettingsPanel.RevealMetaApiKey = false;
                 _renderer.SettingsPanel.RevealSpotifyClientId = false;
@@ -1731,6 +1755,164 @@ internal sealed class MuseTabletForm : Form
                 return;
         }
         _canvas.Invalidate();
+    }
+
+    private void EditHeadHostFromDialog()
+    {
+        (string curHost, int curPort) = MuseHeadController.ResolveEndpoint();
+        using var dlg = new Form
+        {
+            Text = "Adresse IP du Robot Controller",
+            Width = 440,
+            Height = 190,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            TopMost = true,
+            BackColor = Color.FromArgb(20, 26, 40),
+            ForeColor = Color.White,
+        };
+        var label = new Label
+        {
+            Text = "Hôte ou IP (ex. 192.168.0.137 ou 192.168.0.137:9080) :",
+            Left = 18,
+            Top = 16,
+            Width = 390,
+            Height = 24,
+            Font = new Font("Segoe UI", 10f),
+        };
+        var box = new TextBox
+        {
+            Text = curPort == MuseHeadController.DefaultPort ? curHost : $"{curHost}:{curPort}",
+            Left = 18,
+            Top = 48,
+            Width = 388,
+            Font = new Font("Segoe UI", 13f),
+        };
+        var okBtn = new Button
+        {
+            Text = "Enregistrer",
+            DialogResult = DialogResult.OK,
+            Left = 196,
+            Top = 98,
+            Width = 105,
+            Height = 36,
+            BackColor = Color.FromArgb(46, 98, 200),
+            ForeColor = Color.White,
+            FlatStyle = FlatStyle.Flat,
+        };
+        var cancelBtn = new Button
+        {
+            Text = "Annuler",
+            DialogResult = DialogResult.Cancel,
+            Left = 311,
+            Top = 98,
+            Width = 95,
+            Height = 36,
+            BackColor = Color.FromArgb(45, 52, 68),
+            ForeColor = Color.White,
+            FlatStyle = FlatStyle.Flat,
+        };
+        dlg.Controls.AddRange(new Control[] { label, box, okBtn, cancelBtn });
+        dlg.AcceptButton = okBtn;
+        dlg.CancelButton = cancelBtn;
+
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        ApplyHeadEndpoint(box.Text);
+    }
+
+    private void PasteHeadHostFromClipboard()
+    {
+        try
+        {
+            string clip = Clipboard.ContainsText() ? Clipboard.GetText().Trim() : "";
+            if (string.IsNullOrWhiteSpace(clip))
+            {
+                _renderer.SettingsPanel.ShowNotice("Presse-papiers vide");
+                return;
+            }
+            ApplyHeadEndpoint(clip);
+        }
+        catch (Exception ex)
+        {
+            _renderer.SettingsPanel.ShowNotice($"Erreur collage : {ex.Message}");
+        }
+    }
+
+    private void ApplyHeadEndpoint(string raw)
+    {
+        if (!MuseHeadController.TryParseHostAndPort(raw, out string host, out int port))
+        {
+            _renderer.SettingsPanel.ShowNotice("IP / hôte invalide");
+            return;
+        }
+        try
+        {
+            MuseHeadController.SaveMotionConfig(host, port);
+            _renderer.SettingsPanel.SyncHeadState();
+            _renderer.SettingsPanel.HeadTestOk = false;
+            _renderer.SettingsPanel.HeadTestStatus = "Adresse enregistrée — touche « Tester »";
+            _renderer.SettingsPanel.ShowNotice($"Robot Controller : {host}:{port}");
+            AppendLog($"Settings: motion.json -> {host}:{port}");
+        }
+        catch (Exception ex)
+        {
+            _renderer.SettingsPanel.ShowNotice($"Erreur sauvegarde : {ex.Message}");
+        }
+    }
+
+    private void TestHeadServerInBackground()
+    {
+        _renderer.SettingsPanel.SyncHeadState();
+        string endpoint = _renderer.SettingsPanel.HeadEndpointLabel;
+        _renderer.SettingsPanel.HeadTestOk = false;
+        _renderer.SettingsPanel.HeadTestStatus = $"Test de {endpoint}…";
+        _renderer.SettingsPanel.ShowNotice("Test du Robot Controller…");
+        _ = Task.Run(async () =>
+        {
+            MuseHeadController? head = _liveLink?.DeviceTools.Head;
+            if (head is null) return;
+            MuseHeadCommandResult res = await head.PingAsync(_appCts.Token).ConfigureAwait(false);
+            string status;
+            if (res.Connected)
+            {
+                status = $"OK — {res.ReplyOrReason}";
+            }
+            else
+            {
+                status = $"Échec : {res.ReplyOrReason}";
+            }
+            AppendLog($"Settings: head ping {endpoint} connected={res.Connected} ({res.ReplyOrReason})");
+            Ui(() =>
+            {
+                _renderer.SettingsPanel.HeadTestOk = res.Connected;
+                _renderer.SettingsPanel.HeadTestStatus = status;
+                _renderer.SettingsPanel.ShowNotice(res.Connected ? "Robot Controller OK" : "Robot Controller inaccessible");
+                if (_renderer.SettingsOpen) _canvas.Invalidate();
+            });
+        });
+    }
+
+    private void SendHeadQuickActionInBackground(string label, Func<MuseHeadController, Task<MuseHeadCommandResult>> action)
+    {
+        _renderer.SettingsPanel.ShowNotice($"{label}…");
+        _ = Task.Run(async () =>
+        {
+            MuseHeadController? head = _liveLink?.DeviceTools.Head;
+            if (head is null) return;
+            MuseHeadCommandResult res = await action(head).ConfigureAwait(false);
+            AppendLog($"Settings: head action {label} connected={res.Connected} ({res.ReplyOrReason})");
+            Ui(() =>
+            {
+                _renderer.SettingsPanel.HeadTestOk = res.Connected;
+                _renderer.SettingsPanel.HeadTestStatus = res.Connected
+                    ? $"{label} OK — {res.ReplyOrReason}"
+                    : $"{label} échec : {res.ReplyOrReason}";
+                _renderer.SettingsPanel.ShowNotice(res.Connected ? $"{label} envoyé" : res.ReplyOrReason);
+                if (_renderer.SettingsOpen) _canvas.Invalidate();
+            });
+        });
     }
 
     private void PasteLocalSttIpFromClipboard()

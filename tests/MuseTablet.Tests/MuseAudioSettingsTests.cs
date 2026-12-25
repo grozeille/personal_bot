@@ -1939,6 +1939,52 @@ public sealed class MuseAudioSettingsTests
         }
     }
 
+    [Fact]
+    public void HeadSettingsTab_ParseSaveAndHitTest()
+    {
+        Assert.True(MuseHeadController.TryParseHostAndPort("192.168.0.137", out string h1, out int p1));
+        Assert.Equal("192.168.0.137", h1);
+        Assert.Equal(9080, p1);
+
+        Assert.True(MuseHeadController.TryParseHostAndPort("tcp://raspberrypi.local:9123/", out string h2, out int p2));
+        Assert.Equal("raspberrypi.local", h2);
+        Assert.Equal(9123, p2);
+
+        Assert.False(MuseHeadController.TryParseHostAndPort("", out _, out _));
+        Assert.False(MuseHeadController.TryParseHostAndPort("192.168.0.1:99999", out _, out _));
+        Assert.False(MuseHeadController.TryParseHostAndPort("bad host", out _, out _));
+
+        string dir = NewTempDir();
+        try
+        {
+            string path = Path.Combine(dir, "motion.json");
+            MuseHeadController.SaveMotionConfig("192.168.0.137", 9080, path);
+            string json = File.ReadAllText(path);
+            Assert.Contains("\"TargetHost\":\"192.168.0.137\"", json, StringComparison.Ordinal);
+            Assert.Contains("\"Port\":9080", json, StringComparison.Ordinal);
+        }
+        finally
+        {
+            DeleteTempDir(dir);
+        }
+
+        const int W = 1024;
+        const int H = 720;
+        using var panel = new MuseSettingsPanel();
+        SKRect headTab = MuseSettingsPanel.TabRect(W, SettingsTab.Head);
+        Assert.Equal(SettingsHitKind.TabHead, panel.HitTest(headTab.MidX, headTab.MidY, W, H).Kind);
+        panel.ActiveTab = SettingsTab.Head;
+        Assert.Equal(SettingsHitKind.HeadEdit, panel.HitTest(MuseSettingsPanel.HeadEditRect(W).MidX, MuseSettingsPanel.HeadEditRect(W).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.HeadPaste, panel.HitTest(MuseSettingsPanel.HeadPasteRect(W).MidX, MuseSettingsPanel.HeadPasteRect(W).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.HeadTest, panel.HitTest(MuseSettingsPanel.HeadTestRect(W).MidX, MuseSettingsPanel.HeadTestRect(W).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.HeadGoRest, panel.HitTest(MuseSettingsPanel.HeadActionButtonRect(W, 0).MidX, MuseSettingsPanel.HeadActionButtonRect(W, 0).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.HeadGoSleep, panel.HitTest(MuseSettingsPanel.HeadActionButtonRect(W, 1).MidX, MuseSettingsPanel.HeadActionButtonRect(W, 1).MidY, W, H).Kind);
+        Assert.Equal(SettingsHitKind.HeadRelax, panel.HitTest(MuseSettingsPanel.HeadActionButtonRect(W, 2).MidX, MuseSettingsPanel.HeadActionButtonRect(W, 2).MidY, W, H).Kind);
+
+        using var surface = SKSurface.Create(new SKImageInfo(W, H));
+        panel.Draw(surface.Canvas, W, H);
+    }
+
     private static string NewTempDir() =>
         Path.Combine(Path.GetTempPath(), "musetablet-audio-" + Guid.NewGuid().ToString("N"));
 

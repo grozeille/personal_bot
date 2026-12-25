@@ -313,7 +313,7 @@ public class MuseFaceFramingTests
         Assert.True(MuseHeadController.TryGetGesture("nod_yes", out MuseHeadGesture nod));
         await head.SendMovesAsync(nod.MovesJson);
         Assert.Equal(new[] { -35.0, -35.0, -35.0, -35.0, -35.0 }, ReadAxis(sentLines[^1], "yaw"));
-        Assert.Equal(new[] { 20.0, 0.0, 20.0, 0.0, 20.0 }, ReadAxis(sentLines[^1], "pitch"));
+        Assert.Equal(new[] { -45.0, -65.0, -45.0, -65.0, -45.0 }, ReadAxis(sentLines[^1], "pitch"));
 
         Assert.True(MuseHeadController.TryGetGesture("shake_no", out MuseHeadGesture shake));
         await head.SendMovesAsync(shake.MovesJson);

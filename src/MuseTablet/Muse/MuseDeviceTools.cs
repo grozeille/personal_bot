@@ -3314,7 +3314,7 @@ internal sealed class MuseDeviceTools
             };
         }
 
-        // Pitch de head.move = décalage vertical DEPUIS le repos actif (+20°).
+        // Pitch de head.move = décalage vertical DEPUIS le repos actif (-45°).
         // Si pitch est omis, on envoie null pour conserver le Tilt courant sur le Pi.
         // (Le retour sommeil 0°/0° se commande via le geste sleep.)
         double? sentPitch = pitch.HasValue ? MuseHeadController.ActiveRestPitchDeg + pitch.Value : null;

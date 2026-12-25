@@ -10,6 +10,7 @@ internal enum SettingsTab
     Stt = 1,
     Routines = 2,
     Spotify = 3,
+    Head = 4,
 }
 
 internal enum SettingsHitKind
@@ -51,6 +52,13 @@ internal enum SettingsHitKind
     SpotifyOpenPlayer,
     SpotifyPlayFavorite,
     SpotifyDeleteFavorite,
+    TabHead,
+    HeadEdit,
+    HeadPaste,
+    HeadTest,
+    HeadGoRest,
+    HeadGoSleep,
+    HeadRelax,
 }
 
 internal readonly record struct SettingsHit(SettingsHitKind Kind, int DeviceNumber, string? TargetId = null);
@@ -165,6 +173,17 @@ internal sealed class MuseSettingsPanel : IDisposable
     public IReadOnlyList<MuseSpotifyFavoritePlaylist> SpotifyFavoritePlaylists { get; private set; } = Array.Empty<MuseSpotifyFavoritePlaylist>();
     public string SpotifyStatusLine { get; set; } = $"Redirect URI : {MuseSpotifyClient.RedirectUri}";
 
+    // État Tête / PiServoServer (synchronisé depuis motion.json)
+    public string HeadEndpointLabel { get; private set; } = "127.0.0.1:9080";
+    public string HeadTestStatus { get; set; } = "Touche « Tester » pour vérifier la connexion au Robot Controller";
+    public bool HeadTestOk { get; set; }
+
+    public void SyncHeadState()
+    {
+        (string host, int port) = MuseHeadController.ResolveEndpoint();
+        HeadEndpointLabel = $"{host}:{port}";
+    }
+
     public void SyncSpotifyState(MuseSpotifyClient? spotify)
     {
         if (spotify is null) return;
@@ -197,6 +216,7 @@ internal sealed class MuseSettingsPanel : IDisposable
         MicFallback = MuseAudioSelection.IsMicFallbackActive();
         SyncSttState();
         SyncSpotifyState(spotify);
+        SyncHeadState();
         if (routineStore is not null)
         {
             DateTime now = DateTime.Now;
@@ -267,10 +287,11 @@ internal sealed class MuseSettingsPanel : IDisposable
 
     public static SKRect TabRect(int width, SettingsTab tab)
     {
-        const float spotifyW = 94f;
-        const float routinesW = 118f;
-        const float sttW = 68f;
-        const float audioW = 80f;
+        const float spotifyW = 90f;
+        const float routinesW = 112f;
+        const float sttW = 64f;
+        const float audioW = 76f;
+        const float headW = 68f;
         const float gap = 6f;
         float right = width - Margin;
         if (tab == SettingsTab.Spotify)
@@ -288,7 +309,53 @@ internal sealed class MuseSettingsPanel : IDisposable
             return new SKRect(sttRight - sttW, 16f, sttRight, 68f);
         }
         float audioRight = sttRight - sttW - gap;
-        return new SKRect(audioRight - audioW, 16f, audioRight, 68f);
+        if (tab == SettingsTab.Audio)
+        {
+            return new SKRect(audioRight - audioW, 16f, audioRight, 68f);
+        }
+        float headRight = audioRight - audioW - gap;
+        return new SKRect(headRight - headW, 16f, headRight, 68f);
+    }
+
+    // --- Géométrie onglet Tête ---
+
+    public static SKRect HeadCardRect(int width) => new(Margin, HeaderY0, width - Margin, HeaderY0 + 168f);
+
+    public static SKRect HeadTestRect(int width)
+    {
+        SKRect card = HeadCardRect(width);
+        return new SKRect(card.Right - 116f, card.Top + 56f, card.Right - 14f, card.Top + 106f);
+    }
+
+    public static SKRect HeadPasteRect(int width)
+    {
+        SKRect test = HeadTestRect(width);
+        return new SKRect(test.Left - 112f, test.Top, test.Left - 8f, test.Bottom);
+    }
+
+    public static SKRect HeadEditRect(int width)
+    {
+        SKRect paste = HeadPasteRect(width);
+        return new SKRect(paste.Left - 106f, paste.Top, paste.Left - 8f, paste.Bottom);
+    }
+
+    public static SKRect HeadFieldRect(int width)
+    {
+        SKRect card = HeadCardRect(width);
+        SKRect edit = HeadEditRect(width);
+        return new SKRect(card.Left + 14f, edit.Top, edit.Left - 10f, edit.Bottom);
+    }
+
+    public static SKRect HeadActionsCardRect(int width) => new(Margin, HeaderY0 + 186f, width - Margin, HeaderY0 + 318f);
+
+    public static SKRect HeadActionButtonRect(int width, int index)
+    {
+        SKRect card = HeadActionsCardRect(width);
+        const float padX = 14f;
+        const float gap = 12f;
+        float w = (card.Width - 2 * padX - 2 * gap) / 3f;
+        float x0 = card.Left + padX + index * (w + gap);
+        return new SKRect(x0, card.Top + 54f, x0 + w, card.Bottom - 16f);
     }
 
     public static void ColumnX(int width, int column, out float x0, out float x1)
@@ -561,7 +628,7 @@ internal sealed class MuseSettingsPanel : IDisposable
         {
             return SpotifyPlaylistsViewport(width, height).Contains(x, y) ? SpotifyPlaylistsScrollColumn : -1;
         }
-        if (ActiveTab == SettingsTab.Stt) return -1;
+        if (ActiveTab == SettingsTab.Stt || ActiveTab == SettingsTab.Head) return -1;
         for (int col = 0; col < 2; col++)
         {
             if (ListViewport(width, height, col).Contains(x, y))
@@ -575,11 +642,13 @@ internal sealed class MuseSettingsPanel : IDisposable
     public SettingsHit HitTest(float x, float y, int width, int height)
     {
         if (CloseRect().Contains(x, y)) return new SettingsHit(SettingsHitKind.Close, -1);
+        if (TabRect(width, SettingsTab.Head).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabHead, -1);
         if (TabRect(width, SettingsTab.Audio).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabAudio, -1);
         if (TabRect(width, SettingsTab.Stt).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabStt, -1);
         if (TabRect(width, SettingsTab.Routines).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabRoutines, -1);
         if (TabRect(width, SettingsTab.Spotify).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabSpotify, -1);
 
+        if (ActiveTab == SettingsTab.Head) return HitTestHeadTab(x, y, width);
         if (ActiveTab == SettingsTab.Routines) return HitTestRoutinesTab(x, y, width, height);
         if (ActiveTab == SettingsTab.Stt) return HitTestSttTab(x, y, width, height);
         if (ActiveTab == SettingsTab.Spotify) return HitTestSpotifyTab(x, y, width, height);
@@ -602,6 +671,17 @@ internal sealed class MuseSettingsPanel : IDisposable
             if (y > itemTop + ItemHeight) return new SettingsHit(SettingsHitKind.None, -1);
             return new SettingsHit(col == 0 ? SettingsHitKind.Speaker : SettingsHitKind.Mic, list[index].DeviceNumber);
         }
+        return new SettingsHit(SettingsHitKind.None, -1);
+    }
+
+    private static SettingsHit HitTestHeadTab(float x, float y, int width)
+    {
+        if (HeadEditRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.HeadEdit, -1);
+        if (HeadPasteRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.HeadPaste, -1);
+        if (HeadTestRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.HeadTest, -1);
+        if (HeadActionButtonRect(width, 0).Contains(x, y)) return new SettingsHit(SettingsHitKind.HeadGoRest, -1);
+        if (HeadActionButtonRect(width, 1).Contains(x, y)) return new SettingsHit(SettingsHitKind.HeadGoSleep, -1);
+        if (HeadActionButtonRect(width, 2).Contains(x, y)) return new SettingsHit(SettingsHitKind.HeadRelax, -1);
         return new SettingsHit(SettingsHitKind.None, -1);
     }
 
@@ -738,16 +818,22 @@ internal sealed class MuseSettingsPanel : IDisposable
         canvas.DrawText("Paramètres", 84f, 44f, SKTextAlign.Left, _titleFont, _whitePaint);
         string subtitle = ActiveTab switch
         {
+            SettingsTab.Head => "Adresse IP du Robot Controller et tests moteurs",
             SettingsTab.Spotify => "Spotify Premium (lecture seule — playlists protégées)",
             SettingsTab.Routines => "Active, teste ou supprime les routines de Patate",
             SettingsTab.Stt => "Reconnaissance vocale : Local, Meta Voice et repli Muse WAV",
             _ => "Touche un appareil pour basculer sans redémarrer",
         };
-        float subMaxW = Math.Max(100f, TabRect(width, SettingsTab.Audio).Left - 96f);
+        float subMaxW = Math.Max(100f, TabRect(width, SettingsTab.Head).Left - 96f);
         canvas.DrawText(Ellipsize(subtitle, _subtitleFont, subMaxW), 84f, 66f, SKTextAlign.Left, _subtitleFont, _mutedPaint);
 
         DrawTabs(canvas, width);
 
+        if (ActiveTab == SettingsTab.Head)
+        {
+            DrawHeadTab(canvas, width, height);
+            return;
+        }
         if (ActiveTab == SettingsTab.Spotify)
         {
             DrawSpotifyTab(canvas, width, height);
@@ -803,11 +889,68 @@ internal sealed class MuseSettingsPanel : IDisposable
 
     private void DrawTabs(SKCanvas canvas, int width)
     {
+        DrawSingleTab(canvas, TabRect(width, SettingsTab.Head), "Tête", ActiveTab == SettingsTab.Head, orangeDot: false);
         DrawSingleTab(canvas, TabRect(width, SettingsTab.Audio), "Audio", ActiveTab == SettingsTab.Audio, orangeDot: false);
         DrawSingleTab(canvas, TabRect(width, SettingsTab.Stt), "STT", ActiveTab == SettingsTab.Stt, orangeDot: false);
         string routLabel = Routines.Count > 0 ? $"Routines ({Routines.Count})" : "Routines";
         DrawSingleTab(canvas, TabRect(width, SettingsTab.Routines), routLabel, ActiveTab == SettingsTab.Routines, orangeDot: PendingRoutine is not null);
         DrawSingleTab(canvas, TabRect(width, SettingsTab.Spotify), "Spotify", ActiveTab == SettingsTab.Spotify, orangeDot: false);
+    }
+
+    private void DrawHeadTab(SKCanvas canvas, int width, int height)
+    {
+        SKRect card = HeadCardRect(width);
+        canvas.DrawRoundRect(card, 16f, 16f, _idleBgPaint);
+        canvas.DrawRoundRect(card, 16f, 16f, HeadTestOk ? _onBorderPaint : _idleBorderPaint);
+        canvas.DrawText("Robot Controller (TCP 9080)", card.Left + 16f, card.Top + 34f, SKTextAlign.Left, _cardTitleFont, _whitePaint);
+
+        SKRect field = HeadFieldRect(width);
+        canvas.DrawRoundRect(field, 10f, 10f, _fieldBgPaint);
+        canvas.DrawRoundRect(field, 10f, 10f, _idleBorderPaint);
+        canvas.DrawText(Ellipsize(HeadEndpointLabel, _itemFont, field.Width - 22f),
+            field.Left + 12f, field.MidY + 6f, SKTextAlign.Left, _itemFont, _whitePaint);
+
+        SKRect editBtn = HeadEditRect(width);
+        canvas.DrawRoundRect(editBtn, 10f, 10f, _chipBgPaint);
+        canvas.DrawRoundRect(editBtn, 10f, 10f, _idleBorderPaint);
+        canvas.DrawText("Saisir", editBtn.MidX, editBtn.MidY + 6f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+
+        DrawClipboardButton(canvas, HeadPasteRect(width), "Coller");
+
+        SKRect testBtn = HeadTestRect(width);
+        canvas.DrawRoundRect(testBtn, 10f, 10f, _activeBgPaint);
+        canvas.DrawRoundRect(testBtn, 10f, 10f, _activeBorderPaint);
+        canvas.DrawText("Tester", testBtn.MidX, testBtn.MidY + 6f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+
+        canvas.DrawText(Ellipsize(HeadTestStatus, _subtitleFont, card.Width - 32f),
+            card.Left + 16f, card.Bottom - 22f, SKTextAlign.Left, _subtitleFont, HeadTestOk ? _okTextPaint : _mutedPaint);
+
+        SKRect actCard = HeadActionsCardRect(width);
+        canvas.DrawRoundRect(actCard, 16f, 16f, _idleBgPaint);
+        canvas.DrawRoundRect(actCard, 16f, 16f, _idleBorderPaint);
+        canvas.DrawText("Tests rapides moteurs (requiert la tablette branchée sur secteur)",
+            actCard.Left + 16f, actCard.Top + 34f, SKTextAlign.Left, _cardTitleFont, _whitePaint);
+
+        SKRect restBtn = HeadActionButtonRect(width, 0);
+        SKRect sleepBtn = HeadActionButtonRect(width, 1);
+        SKRect relaxBtn = HeadActionButtonRect(width, 2);
+
+        canvas.DrawRoundRect(restBtn, 12f, 12f, _onBgPaint);
+        canvas.DrawRoundRect(restBtn, 12f, 12f, _onBorderPaint);
+        canvas.DrawText("Repos (-45°)", restBtn.MidX, restBtn.MidY + 6f, SKTextAlign.Center, _itemFont, _whitePaint);
+
+        canvas.DrawRoundRect(sleepBtn, 12f, 12f, _activeBgPaint);
+        canvas.DrawRoundRect(sleepBtn, 12f, 12f, _activeBorderPaint);
+        canvas.DrawText("Dormir (OFF)", sleepBtn.MidX, sleepBtn.MidY + 6f, SKTextAlign.Center, _itemFont, _whitePaint);
+
+        canvas.DrawRoundRect(relaxBtn, 12f, 12f, _resetBgPaint);
+        canvas.DrawRoundRect(relaxBtn, 12f, 12f, _resetBorderPaint);
+        canvas.DrawText("Couper PWM", relaxBtn.MidX, relaxBtn.MidY + 6f, SKTextAlign.Center, _itemFont, _whitePaint);
+
+        string footer = _notice is not null && (DateTime.UtcNow - _noticeUtc).TotalSeconds < 5.0
+            ? _notice
+            : "Sauvegardé dans motion.json — actif immédiatement sans redémarrer";
+        canvas.DrawText(Ellipsize(footer, _footerFont, width - 2 * Margin), width * 0.5f, height - Margin - 8f, SKTextAlign.Center, _footerFont, _mutedPaint);
     }
 
     private void DrawSpotifyTab(SKCanvas canvas, int width, int height)
