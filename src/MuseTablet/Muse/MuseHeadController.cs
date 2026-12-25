@@ -37,8 +37,11 @@ internal sealed class MuseHeadController
     /// <summary>
     /// Limites de sécurité absolues du Tilt (synchronisées avec PiServoServer).
     /// Contact table mesuré à -69° + marge de sécurité de 3° → MinPitchDeg = -66°.
+    /// Les gestes et le suivi visage gardent une marge élargie (MinGesturePitchDeg = -56°,
+    /// soit 13° au-dessus de la table) pour éviter tout contact dû à l'inertie de la pince.
     /// </summary>
     public const double MinPitchDeg = -66.0;
+    public const double MinGesturePitchDeg = -56.0;
     public const double MaxPitchDeg = 45.0;
 
     /// <summary>
@@ -159,12 +162,13 @@ internal sealed class MuseHeadController
     public async Task<MuseHeadCommandResult> SendMovesAsync(
         string movesJson,
         CancellationToken ct = default,
-        bool applyAnchorYaw = true)
+        bool applyAnchorYaw = true,
+        string? gestureName = null)
     {
         using JsonDocument doc = JsonDocument.Parse(movesJson);
         double anchorYaw = applyAnchorYaw ? GestureAnchorYawDeg : 0.0;
         double anchorPitch = applyAnchorYaw ? GestureAnchorPitchDeg : ActiveRestPitchDeg;
-        string compact = ApplyActiveRestPose(doc.RootElement, anchorYaw, anchorPitch);
+        string compact = ApplyActiveRestPose(doc.RootElement, anchorYaw, anchorPitch, gestureName);
         string line = "{\"moves\":" + compact + "}\n";
         return await SendLineGracefullyAsync(line, ct).ConfigureAwait(false);
     }
@@ -173,13 +177,17 @@ internal sealed class MuseHeadController
     /// Convertit une piste de la bibliothèque (pitch relatif au repos actif,
     /// positif = vers l'avant) en pitch absolus du protocole
     /// (positif = vers le haut) : envoyé = anchorPitchDeg − geste.
+    /// Si la tête est déjà basse et qu'un hochement <c>nod_yes</c> descendrait sous
+    /// <see cref="MinGesturePitchDeg"/>, le sens vertical du hochement est inversé
+    /// pour commencer en levant la tête au lieu de taper la table.
     /// Si <paramref name="anchorYawDeg"/> est non nul, décale également les
     /// keyframes yaw vers l'angle courant de l'interlocuteur (clampé à ±90°).
     /// </summary>
     internal static string ApplyActiveRestPose(
         JsonElement movesRoot,
         double anchorYawDeg = 0.0,
-        double anchorPitchDeg = ActiveRestPitchDeg)
+        double anchorPitchDeg = ActiveRestPitchDeg,
+        string? gestureName = null)
     {
         if (movesRoot.ValueKind != JsonValueKind.Array)
         {
@@ -187,6 +195,32 @@ internal sealed class MuseHeadController
         }
         bool applyYawOffset = double.IsFinite(anchorYawDeg) && Math.Abs(anchorYawDeg) >= 0.1;
         double basePitch = double.IsFinite(anchorPitchDeg) ? Math.Clamp(anchorPitchDeg, MinPitchDeg, MaxPitchDeg) : ActiveRestPitchDeg;
+        bool isSleep = string.Equals(gestureName, "sleep", StringComparison.OrdinalIgnoreCase);
+        double pitchFloor = isSleep ? MinPitchDeg : MinGesturePitchDeg;
+
+        // Pour un hochement (nod_yes) : si le mouvement vers le bas dépasserait la marge table,
+        // inverser le signe pour lever la tête en premier (plus naturel et sans collision).
+        double pitchSign = 1.0;
+        if (string.Equals(gestureName, "nod_yes", StringComparison.OrdinalIgnoreCase))
+        {
+            double maxDown = 0.0;
+            foreach (JsonElement kf in movesRoot.EnumerateArray())
+            {
+                if (kf.ValueKind == JsonValueKind.Object
+                    && kf.TryGetProperty("pitch", out JsonElement pEl)
+                    && pEl.ValueKind == JsonValueKind.Number
+                    && pEl.TryGetDouble(out double gp)
+                    && gp > maxDown)
+                {
+                    maxDown = gp;
+                }
+            }
+            if (maxDown > 0.0 && basePitch - maxDown < MinGesturePitchDeg)
+            {
+                pitchSign = -1.0;
+            }
+        }
+
         using var ms = new MemoryStream();
         using (var writer = new Utf8JsonWriter(ms))
         {
@@ -204,7 +238,7 @@ internal sealed class MuseHeadController
                     if (prop.Name == "pitch" && prop.Value.ValueKind == JsonValueKind.Number
                         && prop.Value.TryGetDouble(out double gesturePitch))
                     {
-                        writer.WriteNumber("pitch", Math.Round(Math.Clamp(basePitch - gesturePitch, MinPitchDeg, MaxPitchDeg), 1));
+                        writer.WriteNumber("pitch", Math.Round(Math.Clamp(basePitch - pitchSign * gesturePitch, pitchFloor, MaxPitchDeg), 1));
                     }
                     else if (applyYawOffset && prop.Name == "yaw" && prop.Value.ValueKind == JsonValueKind.Number
                         && prop.Value.TryGetDouble(out double gestureYaw))

@@ -311,9 +311,16 @@ public class MuseFaceFramingTests
 
         head.GestureAnchorYawDeg = -35.0;
         Assert.True(MuseHeadController.TryGetGesture("nod_yes", out MuseHeadGesture nod));
-        await head.SendMovesAsync(nod.MovesJson);
+        await head.SendMovesAsync(nod.MovesJson, gestureName: nod.Name);
         Assert.Equal(new[] { -35.0, -35.0, -35.0, -35.0, -35.0 }, ReadAxis(sentLines[^1], "yaw"));
-        Assert.Equal(new[] { -45.0, -65.0, -45.0, -65.0, -45.0 }, ReadAxis(sentLines[^1], "pitch"));
+        // Depuis -45°, nod_yes inverse automatiquement son sens vertical pour lever la tête en premier (marge table).
+        Assert.Equal(new[] { -45.0, -25.0, -45.0, -25.0, -45.0 }, ReadAxis(sentLines[^1], "pitch"));
+
+        // Depuis une posture haute (-20°), nod_yes hoche normalement vers le bas (-20° -> -40°).
+        head.GestureAnchorPitchDeg = -20.0;
+        await head.SendMovesAsync(nod.MovesJson, gestureName: nod.Name);
+        Assert.Equal(new[] { -20.0, -40.0, -20.0, -40.0, -20.0 }, ReadAxis(sentLines[^1], "pitch"));
+        head.GestureAnchorPitchDeg = MuseHeadController.ActiveRestPitchDeg;
 
         Assert.True(MuseHeadController.TryGetGesture("shake_no", out MuseHeadGesture shake));
         await head.SendMovesAsync(shake.MovesJson);
@@ -339,6 +346,17 @@ public class MuseFaceFramingTests
         await head.SendSleepModeAsync(true);
         Assert.Equal(0.0, head.GestureAnchorYawDeg);
         Assert.Equal(MuseHeadController.ActiveRestPitchDeg, head.GestureAnchorPitchDeg);
+
+        // Anti-rebond head.gesture : 2 appels nod_yes identiques immédiats ne doivent envoyer la piste qu'une seule fois.
+        int beforeDedup = sentLines.Count;
+        using JsonDocument nodParams = JsonDocument.Parse("{\"gesture\":\"nod_yes\"}");
+        Dictionary<string, object?>? n1 = await tools.TryExecuteAsync("head.gesture", nodParams.RootElement, CancellationToken.None);
+        Dictionary<string, object?>? n2 = await tools.TryExecuteAsync("head.gesture", nodParams.RootElement, CancellationToken.None);
+        Assert.Equal(true, n1?["ok"]);
+        Assert.Equal(true, n2?["ok"]);
+        var n2Payload = Assert.IsType<Dictionary<string, object?>>(n2?["payload"]);
+        Assert.Equal(true, n2Payload["deduplicated"]);
+        Assert.Equal(beforeDedup + 1, sentLines.Count);
     }
 
     [Fact]

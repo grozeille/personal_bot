@@ -80,6 +80,10 @@ internal sealed class MuseDeviceTools
     private readonly object _lastImageLock = new();
     private byte[]? _lastDisplayedImageBytes;
     private string? _lastDisplayedImageCaption;
+    private readonly object _gestureDedupLock = new();
+    private string? _lastGestureName;
+    private DateTime _lastGestureUtc;
+    private static readonly TimeSpan GestureDedupWindow = TimeSpan.FromMilliseconds(1800);
 
     public MuseHeadController Head => _head;
     public MuseRoutineStore Routines => _routines;
@@ -3256,6 +3260,26 @@ internal sealed class MuseDeviceTools
             };
         }
 
+        // Anti-rebond : Muse émet parfois 2 appels head.gesture identiques en < 1,5 s.
+        DateTime nowUtc = DateTime.UtcNow;
+        lock (_gestureDedupLock)
+        {
+            if (string.Equals(_lastGestureName, gesture.Name, StringComparison.OrdinalIgnoreCase)
+                && (nowUtc - _lastGestureUtc) < GestureDedupWindow)
+            {
+                return Ok(new Dictionary<string, object?>
+                {
+                    ["gesture"] = gesture.Name,
+                    ["expression"] = gesture.Expression,
+                    ["head_connected"] = true,
+                    ["deduplicated"] = true,
+                    ["detail"] = "geste déjà envoyé il y a moins de 1,8 s",
+                });
+            }
+            _lastGestureName = gesture.Name;
+            _lastGestureUtc = nowUtc;
+        }
+
         if (!string.IsNullOrWhiteSpace(gesture.Expression))
         {
             EmotionSuggested?.Invoke(gesture.Expression);
@@ -3280,7 +3304,7 @@ internal sealed class MuseDeviceTools
         {
             _head.ResetGestureAnchor();
         }
-        MuseHeadCommandResult headRes = await _head.SendMovesAsync(gesture.MovesJson, ct, applyAnchorYaw: !resetsAnchor).ConfigureAwait(false);
+        MuseHeadCommandResult headRes = await _head.SendMovesAsync(gesture.MovesJson, ct, applyAnchorYaw: !resetsAnchor, gestureName: gesture.Name).ConfigureAwait(false);
         return Ok(new Dictionary<string, object?>
         {
             ["gesture"] = gesture.Name,
