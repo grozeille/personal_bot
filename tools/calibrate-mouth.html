@@ -1,0 +1,623 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Calibration bouche — Patate (La Patate)</title>
+  <style>
+    :root {
+      --bg: #080d17;
+      --card: #111827;
+      --border: #24324a;
+      --cyan: #8edce9;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      user-select: none;
+    }
+    .wrap { max-width: 920px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    h1 { margin: 0; font-size: 22px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .sub { color: var(--muted); font-size: 13.5px; margin-top: 2px; line-height: 1.4; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 16px;
+    }
+    .face-box {
+      background: #000;
+      border-radius: 16px;
+      border: 2px solid var(--border);
+      height: 220px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      overflow: hidden;
+      cursor: pointer;
+    }
+    .face-box.open { border-color: var(--cyan); box-shadow: 0 0 28px rgba(142,220,233,.28) inset; }
+    .face-badge {
+      position: absolute;
+      top: 12px;
+      left: 14px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: rgba(17,24,39,0.85);
+      color: var(--muted);
+    }
+    .face-badge.rec { color: #fff; background: var(--red); }
+    .face-badge.play { color: #052e16; background: var(--green); }
+    .time-badge {
+      position: absolute;
+      top: 12px;
+      right: 14px;
+      font-family: 'Consolas', monospace;
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--cyan);
+    }
+    .tap-hint {
+      position: absolute;
+      bottom: 12px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    button, .file-label {
+      border: 1px solid var(--border);
+      background: #1e293b;
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 600;
+      padding: 10px 16px;
+      border-radius: 12px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      transition: transform .06s, background .15s;
+    }
+    button:hover, .file-label:hover { background: #28364f; }
+    button:active { transform: scale(.97); }
+    button.primary { background: #0284c7; border-color: #0ea5e9; }
+    button.primary:hover { background: #0369a1; }
+    button.rec-btn { background: #b91c1c; border-color: #ef4444; }
+    button.rec-btn:hover { background: #991b1b; }
+    button.good { background: #15803d; border-color: #22c55e; }
+    button.good:hover { background: #166534; }
+    button:disabled { opacity: .45; cursor: default; }
+    input[type="file"] { display: none; }
+    .timeline-wrap { position: relative; }
+    canvas#timeline {
+      width: 100%;
+      height: 86px;
+      display: block;
+      background: #060a12;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      cursor: pointer;
+    }
+    .slider-row { display: flex; align-items: center; gap: 12px; font-size: 13px; color: var(--muted); }
+    .slider-row input[type="range"] { flex: 1; max-width: 240px; }
+    textarea {
+      width: 100%;
+      min-height: 110px;
+      background: #060a12;
+      color: #cbd5e1;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-family: 'Consolas', monospace;
+      font-size: 12px;
+      resize: vertical;
+      user-select: text;
+    }
+    .stats { font-size: 13px; color: var(--muted); margin-left: auto; }
+    .pill {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 8px;
+      background: #1e293b;
+      color: var(--cyan);
+      font-family: 'Consolas', monospace;
+      font-size: 12px;
+    }
+    .notice { color: var(--green); font-size: 13px; font-weight: 600; min-height: 18px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div>
+    <h1>Calibration bouche — Patate</h1>
+    <div class="sub">
+      Outil 100 % local (sans Muse). Appuie sur <span class="pill">↓ Flèche bas</span> (ou <span class="pill">Espace</span> / clic sur le visage) pour <strong>ouvrir la bouche</strong>, maintiens tant qu'il chante, et <strong>relâche</strong> dès qu'il s'arrête.<br/>
+      Avec Spotify PC : mets <em>La Patate</em> en pause à <strong>0:00</strong>, puis appuie sur <span class="pill">Entrée</span> en même temps que Play dans Spotify (ou charge un fichier audio local si tu en as un).
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="face-box" id="faceBox" title="Maintiens ↓ (Flèche bas), Espace ou le clic sur le visage pour ouvrir la bouche">
+      <div class="face-badge" id="modeBadge">PRÊT</div>
+      <div class="time-badge" id="timeDisplay">00:00.000</div>
+      <svg id="eveFace" width="320" height="190" viewBox="0 0 800 500">
+        <!-- Yeux EVE -->
+        <ellipse id="eyeL" cx="265" cy="195" rx="76" ry="90" fill="#8edce9" transform="rotate(-6 265 195)" />
+        <ellipse id="eyeR" cx="535" cy="195" rx="76" ry="90" fill="#8edce9" transform="rotate(6 535 195)" />
+        <!-- Bouche fermée (sourire) -->
+        <path id="mouthClosed" d="M 325 352 Q 400 398 475 352" fill="none" stroke="#8edce9" stroke-width="20" stroke-linecap="round" />
+        <!-- Bouche ouverte -->
+        <path id="mouthOpen" d="M 310 330 Q 400 342 490 330 Q 478 446 400 446 Q 322 446 310 330 Z" fill="#8edce9" style="display:none; transform-origin: 400px 335px;" />
+      </svg>
+      <div class="tap-hint" id="tapHint">Maintiens <strong>↓ (Flèche bas)</strong>, <strong>Espace</strong> ou clique sur le visage pour ouvrir la bouche</div>
+    </div>
+
+    <div class="row" style="margin-top: 14px;">
+      <button class="rec-btn" id="btnRec">● Enregistrer (Entrée)</button>
+      <button class="good" id="btnPreview">▶ Prévisualiser</button>
+      <button id="btnStop" disabled>■ Stop</button>
+      <button id="btnUndo">↶ Retirer dernier</button>
+      <button id="btnClear">Effacer tout</button>
+      <label class="file-label" for="audioFile">Fichier audio local (optionnel)</label>
+      <input id="audioFile" type="file" accept="audio/*" />
+      <span class="stats" id="statsText">0 segment(s)</span>
+    </div>
+
+    <div class="row" style="margin-top: 10px; justify-content: space-between;">
+      <div class="slider-row" style="flex: 1;">
+        <label for="latencySlider">Correction réflexe humain :</label>
+        <input id="latencySlider" type="range" min="-250" max="150" step="10" value="-60" />
+        <span class="pill" id="latencyVal">-60 ms</span>
+      </div>
+      <div class="slider-row" id="speedWrap" style="display:none;">
+        <label for="speedSelect">Vitesse audio :</label>
+        <select id="speedSelect" style="background:#1e293b;color:#fff;border:1px solid var(--border);border-radius:8px;padding:4px 8px;">
+          <option value="0.75">0.75×</option>
+          <option value="1" selected>1×</option>
+        </select>
+      </div>
+      <button id="btnOpenSpotify">Ouvrir Spotify (La Patate)</button>
+    </div>
+
+    <div class="timeline-wrap" style="margin-top: 12px;">
+      <canvas id="timeline" width="880" height="86"></canvas>
+    </div>
+    <div class="sub" style="margin-top:6px;">
+      Astuce : tu peux aussi réenregistrer seulement une fin de chanson en cliquant sur la frise (ou avec un fichier audio local) ; en mode Spotify manuel, laisse simplement filer de 0:00 à 1:34 !
+      <span id="audioLabel" style="color:var(--cyan);"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom: 10px;">
+      <strong>Export JSON (aucune parole protégée, juste les créneaux ms)</strong>
+      <span class="notice" id="notice"></span>
+      <div style="margin-left:auto; display:flex; gap:8px;">
+        <button class="primary" id="btnCopy">Copier le JSON</button>
+        <button id="btnDownload">Télécharger mouth-track.json</button>
+      </div>
+    </div>
+    <textarea id="jsonOut" readonly></textarea>
+  </div>
+</div>
+
+<audio id="audioEl" preload="auto" style="display:none;"></audio>
+
+<script>
+(() => {
+  const TRACK_URI = "spotify:track:5BG9emFWI1TYbDldCYAtnj";
+  const DEFAULT_DURATION_MS = 94293;
+  const STORAGE_KEY = "patate_mouth_calib_v1";
+
+  let durationMs = DEFAULT_DURATION_MS;
+  let segments = []; // [{ start, end }]
+  let mode = "idle"; // idle | record | preview
+  let timerStartPerf = 0;
+  let timerOffsetMs = 0;
+  let activePressStartMs = null;
+  let rafId = null;
+  let usingAudio = false;
+  let mouthOpenNow = false;
+
+  const faceBox = document.getElementById("faceBox");
+  const modeBadge = document.getElementById("modeBadge");
+  const timeDisplay = document.getElementById("timeDisplay");
+  const mouthClosed = document.getElementById("mouthClosed");
+  const mouthOpen = document.getElementById("mouthOpen");
+  const btnRec = document.getElementById("btnRec");
+  const btnPreview = document.getElementById("btnPreview");
+  const btnStop = document.getElementById("btnStop");
+  const btnUndo = document.getElementById("btnUndo");
+  const btnClear = document.getElementById("btnClear");
+  const btnOpenSpotify = document.getElementById("btnOpenSpotify");
+  const btnCopy = document.getElementById("btnCopy");
+  const btnDownload = document.getElementById("btnDownload");
+  const audioFile = document.getElementById("audioFile");
+  const audioEl = document.getElementById("audioEl");
+  const audioLabel = document.getElementById("audioLabel");
+  const speedWrap = document.getElementById("speedWrap");
+  const speedSelect = document.getElementById("speedSelect");
+  const latencySlider = document.getElementById("latencySlider");
+  const latencyVal = document.getElementById("latencyVal");
+  const statsText = document.getElementById("statsText");
+  const jsonOut = document.getElementById("jsonOut");
+  const notice = document.getElementById("notice");
+  const timeline = document.getElementById("timeline");
+  const ctx = timeline.getContext("2d");
+
+  // Load saved work if any
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+    if (saved && Array.isArray(saved.segments)) {
+      segments = saved.segments.filter(s => Array.isArray(s) && s.length === 2).map(s => ({ start: s[0], end: s[1] }));
+      if (typeof saved.offset_ms === "number") {
+        latencySlider.value = String(saved.offset_ms);
+        latencyVal.textContent = `${saved.offset_ms} ms`;
+      }
+    }
+  } catch {}
+
+  function fmtMs(ms) {
+    const clamped = Math.max(0, Math.round(ms));
+    const m = Math.floor(clamped / 60000);
+    const s = Math.floor((clamped % 60000) / 1000);
+    const r = clamped % 1000;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(r).padStart(3, "0")}`;
+  }
+
+  function currentTimeMs() {
+    if (mode === "idle") return timerOffsetMs;
+    if (usingAudio && !audioEl.paused) {
+      return audioEl.currentTime * 1000;
+    }
+    return timerOffsetMs + (performance.now() - timerStartPerf);
+  }
+
+  function setMouthVisual(open) {
+    if (open === mouthOpenNow) return;
+    mouthOpenNow = open;
+    faceBox.classList.toggle("open", open);
+    mouthClosed.style.display = open ? "none" : "block";
+    mouthOpen.style.display = open ? "block" : "none";
+  }
+
+  function isPositionInSegments(ms) {
+    const off = Number(latencySlider.value) || 0;
+    for (let i = 0; i < segments.length; i++) {
+      const s = segments[i].start + off;
+      const e = segments[i].end + off;
+      if (ms >= s && ms <= e) return true;
+    }
+    return false;
+  }
+
+  function normalizeSegments(list) {
+    const cleaned = list
+      .map(s => ({ start: Math.max(0, Math.round(s.start)), end: Math.max(0, Math.round(s.end)) }))
+      .filter(s => s.end > s.start)
+      .sort((a, b) => a.start - b.start);
+    const merged = [];
+    for (const seg of cleaned) {
+      const prev = merged[merged.length - 1];
+      // Merge ultra-tiny gaps (< 35 ms) caused by key bounce
+      if (prev && seg.start - prev.end < 35) {
+        prev.end = Math.max(prev.end, seg.end);
+      } else {
+        merged.push({ ...seg });
+      }
+    }
+    return merged;
+  }
+
+  function exportObject() {
+    const off = Number(latencySlider.value) || 0;
+    const norm = normalizeSegments(segments);
+    return {
+      track_uri: TRACK_URI,
+      duration_ms: Math.round(durationMs),
+      offset_ms: off,
+      segments: norm.map(s => [s.start, s.end])
+    };
+  }
+
+  function refreshOutput() {
+    const obj = exportObject();
+    jsonOut.value = JSON.stringify(obj, null, 2);
+    statsText.textContent = `${obj.segments.length} segment(s)`;
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(obj)); } catch {}
+    drawTimeline(currentTimeMs());
+  }
+
+  function flashNotice(msg) {
+    notice.textContent = msg;
+    setTimeout(() => { if (notice.textContent === msg) notice.textContent = ""; }, 2600);
+  }
+
+  function drawTimeline(posMs) {
+    const w = timeline.width;
+    const h = timeline.height;
+    ctx.clearRect(0, 0, w, h);
+
+    // Subtle 5s grid
+    ctx.strokeStyle = "rgba(148,163,184,0.16)";
+    ctx.lineWidth = 1;
+    ctx.font = "11px Consolas, monospace";
+    ctx.fillStyle = "rgba(148,163,184,0.65)";
+    for (let t = 0; t <= durationMs; t += 10000) {
+      const x = (t / durationMs) * w;
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, h);
+      ctx.stroke();
+      ctx.fillText(`${Math.round(t / 1000)}s`, x + 4, 14);
+    }
+
+    // Segments
+    const off = Number(latencySlider.value) || 0;
+    ctx.fillStyle = "#38bdf8";
+    for (const s of segments) {
+      const x1 = Math.max(0, ((s.start + off) / durationMs) * w);
+      const x2 = Math.min(w, ((s.end + off) / durationMs) * w);
+      ctx.fillRect(x1, 24, Math.max(2, x2 - x1), h - 38);
+    }
+
+    // Active pressed segment
+    if (mode === "record" && activePressStartMs !== null) {
+      const x1 = Math.max(0, (activePressStartMs / durationMs) * w);
+      const x2 = Math.min(w, (posMs / durationMs) * w);
+      ctx.fillStyle = "#ef4444";
+      ctx.fillRect(x1, 24, Math.max(3, x2 - x1), h - 38);
+    }
+
+    // Playhead
+    const px = Math.max(0, Math.min(w, (posMs / durationMs) * w));
+    ctx.strokeStyle = "#f8fafc";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(px, 0);
+    ctx.lineTo(px, h);
+    ctx.stroke();
+  }
+
+  function updateControls() {
+    const running = mode !== "idle";
+    btnRec.disabled = running;
+    btnPreview.disabled = running || segments.length === 0;
+    btnStop.disabled = !running;
+    if (mode === "record") {
+      modeBadge.textContent = "ENREGISTREMENT";
+      modeBadge.className = "face-badge rec";
+    } else if (mode === "preview") {
+      modeBadge.textContent = "PRÉVISUALISATION";
+      modeBadge.className = "face-badge play";
+    } else {
+      modeBadge.textContent = "PRÊT";
+      modeBadge.className = "face-badge";
+    }
+  }
+
+  function startMode(nextMode) {
+    if (mode !== "idle") stopMode();
+    mode = nextMode;
+    activePressStartMs = null;
+    if (timerOffsetMs >= durationMs - 200) timerOffsetMs = 0;
+
+    if (usingAudio) {
+      audioEl.currentTime = timerOffsetMs / 1000;
+      audioEl.playbackRate = Number(speedSelect.value) || 1;
+      audioEl.play().catch(() => {});
+    } else {
+      timerStartPerf = performance.now();
+    }
+    updateControls();
+    tick();
+  }
+
+  function stopMode() {
+    if (mode === "record" && activePressStartMs !== null) {
+      commitPressEnd(currentTimeMs());
+    }
+    timerOffsetMs = Math.min(durationMs, currentTimeMs());
+    if (usingAudio) audioEl.pause();
+    mode = "idle";
+    if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    setMouthVisual(false);
+    updateControls();
+    refreshOutput();
+  }
+
+  function beginPress() {
+    if (activePressStartMs !== null) return;
+    if (mode === "idle") {
+      setMouthVisual(true);
+      activePressStartMs = -1; // visual test only
+      return;
+    }
+    if (mode === "record") {
+      activePressStartMs = Math.max(0, currentTimeMs());
+      setMouthVisual(true);
+    }
+  }
+
+  function commitPressEnd(endMs) {
+    if (activePressStartMs === null) return;
+    const start = activePressStartMs;
+    activePressStartMs = null;
+    setMouthVisual(false);
+    if (start < 0) return;
+    // Enforce tiny readable pulse if user did a quick tap
+    const finalEnd = Math.max(endMs, start + 90);
+    segments.push({ start: Math.round(start), end: Math.round(Math.min(durationMs, finalEnd)) });
+    refreshOutput();
+  }
+
+  function endPress() {
+    if (activePressStartMs === null) return;
+    if (activePressStartMs < 0) {
+      activePressStartMs = null;
+      setMouthVisual(false);
+      return;
+    }
+    if (mode === "record") {
+      commitPressEnd(currentTimeMs());
+    } else {
+      activePressStartMs = null;
+      setMouthVisual(false);
+    }
+  }
+
+  function tick() {
+    if (mode === "idle") return;
+    const pos = currentTimeMs();
+    timeDisplay.textContent = fmtMs(pos);
+
+    if (mode === "preview") {
+      setMouthVisual(isPositionInSegments(pos));
+    }
+
+    drawTimeline(pos);
+
+    if (pos >= durationMs) {
+      stopMode();
+      timerOffsetMs = 0;
+      timeDisplay.textContent = fmtMs(0);
+      drawTimeline(0);
+      flashNotice("Terminé !");
+      return;
+    }
+    rafId = requestAnimationFrame(tick);
+  }
+
+  btnRec.addEventListener("click", () => {
+    timerOffsetMs = 0;
+    startMode("record");
+  });
+  btnPreview.addEventListener("click", () => {
+    timerOffsetMs = 0;
+    startMode("preview");
+  });
+  btnStop.addEventListener("click", () => {
+    stopMode();
+    timerOffsetMs = 0;
+    timeDisplay.textContent = fmtMs(0);
+    drawTimeline(0);
+  });
+  btnUndo.addEventListener("click", () => {
+    segments.pop();
+    refreshOutput();
+    flashNotice("Dernier segment retiré");
+  });
+  btnClear.addEventListener("click", () => {
+    if (segments.length === 0) return;
+    if (!confirm("Effacer tous les segments enregistrés ?")) return;
+    segments = [];
+    timerOffsetMs = 0;
+    timeDisplay.textContent = fmtMs(0);
+    refreshOutput();
+  });
+  btnOpenSpotify.addEventListener("click", () => {
+    window.open("https://open.spotify.com/track/5BG9emFWI1TYbDldCYAtnj", "_blank", "noopener");
+  });
+  btnCopy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(jsonOut.value);
+      flashNotice("JSON copié !");
+    } catch {
+      jsonOut.select();
+      document.execCommand("copy");
+      flashNotice("JSON copié !");
+    }
+  });
+  btnDownload.addEventListener("click", () => {
+    const blob = new Blob([jsonOut.value], { type: "application/json;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "mouth-track.json";
+    a.click();
+    URL.revokeObjectURL(a.href);
+    flashNotice("mouth-track.json téléchargé !");
+  });
+
+  latencySlider.addEventListener("input", () => {
+    latencyVal.textContent = `${latencySlider.value} ms`;
+    refreshOutput();
+  });
+  speedSelect.addEventListener("change", () => {
+    if (usingAudio) audioEl.playbackRate = Number(speedSelect.value) || 1;
+  });
+
+  audioFile.addEventListener("change", () => {
+    const f = audioFile.files && audioFile.files[0];
+    if (!f) return;
+    audioEl.src = URL.createObjectURL(f);
+    audioEl.onloadedmetadata = () => {
+      usingAudio = true;
+      durationMs = Math.max(1000, Math.round(audioEl.duration * 1000));
+      audioLabel.textContent = `Audio local chargé : ${f.name} (${fmtMs(durationMs)})`;
+      speedWrap.style.display = "flex";
+      timerOffsetMs = 0;
+      timeDisplay.textContent = fmtMs(0);
+      refreshOutput();
+    };
+  });
+
+  timeline.addEventListener("click", (ev) => {
+    const rect = timeline.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    timerOffsetMs = frac * durationMs;
+    if (usingAudio) audioEl.currentTime = timerOffsetMs / 1000;
+    timeDisplay.textContent = fmtMs(timerOffsetMs);
+    drawTimeline(timerOffsetMs);
+  });
+
+  faceBox.addEventListener("pointerdown", (ev) => { ev.preventDefault(); beginPress(); });
+  window.addEventListener("pointerup", () => endPress());
+  window.addEventListener("blur", () => endPress());
+
+  window.addEventListener("keydown", (ev) => {
+    if (ev.repeat) return;
+    if (ev.code === "ArrowDown" || ev.code === "Space") {
+      ev.preventDefault();
+      beginPress();
+    } else if (ev.code === "Enter") {
+      ev.preventDefault();
+      if (mode === "idle") {
+        timerOffsetMs = 0;
+        startMode("record");
+      } else {
+        stopMode();
+      }
+    } else if (ev.code === "KeyZ" && (ev.ctrlKey || ev.metaKey)) {
+      ev.preventDefault();
+      segments.pop();
+      refreshOutput();
+      flashNotice("Dernier segment retiré");
+    }
+  });
+  window.addEventListener("keyup", (ev) => {
+    if (ev.code === "ArrowDown" || ev.code === "Space") {
+      ev.preventDefault();
+      endPress();
+    }
+  });
+
+  updateControls();
+  refreshOutput();
+})();
+</script>
+</body>
+</html>

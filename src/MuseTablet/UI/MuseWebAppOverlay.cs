@@ -209,16 +209,22 @@ internal sealed class MuseWebAppOverlay : Panel
     private string? _currentExternalUrl;
     private string _currentMode = "closed";
     private bool _isOpen;
+    private bool _isSpotifyBackground;
+    private bool _spotifyWidevineReady;
+    private bool _spotifyWidevineWarmingTriggered;
     private bool _isVideoPlaying;
     private DateTime _lastActivityUtc = DateTime.UtcNow;
     private bool _disposed;
 
-    public bool IsOpen => _isOpen;
+    public bool IsOpen => _isOpen && !_isSpotifyBackground;
     public bool IsVideoPlaying => _isOpen && _isVideoPlaying;
     public DateTime LastActivityUtc => _lastActivityUtc;
     public void TouchActivity() => _lastActivityUtc = DateTime.UtcNow;
     public bool IsSpotifyOpen => _isOpen && string.Equals(_currentMode, "spotify", StringComparison.Ordinal);
+    public bool IsSpotifyBackground => _isOpen && _isSpotifyBackground && string.Equals(_currentMode, "spotify", StringComparison.Ordinal);
+    public bool IsSpotifyWidevineReady => IsSpotifyOpen && _spotifyWidevineReady;
     public bool IsSpotifyOAuthOpen => _isOpen && string.Equals(_currentMode, "spotify_oauth", StringComparison.Ordinal);
+    public Func<int>? SpotifyWarmupTargetPosProvider { get; set; }
     public MuseUrlSafetyFilter UrlFilter => _urlFilter;
 
     public event Action? Closed;
@@ -530,6 +536,7 @@ internal sealed class MuseWebAppOverlay : Panel
         NotifyIfLeavingSpotifyMode();
         TouchActivity();
         _isOpen = true;
+        _isSpotifyBackground = false;
         _isVideoPlaying = false;
         _currentMode = "html";
         _allowedExternalRootHost = null;
@@ -577,6 +584,7 @@ internal sealed class MuseWebAppOverlay : Panel
         NotifyIfLeavingSpotifyMode();
         TouchActivity();
         _isOpen = true;
+        _isSpotifyBackground = false;
         _isVideoPlaying = false;
         _currentMode = "url";
         _allowedExternalRootHost = uri.IdnHost.Trim().TrimEnd('.').ToLowerInvariant();
@@ -611,31 +619,48 @@ internal sealed class MuseWebAppOverlay : Panel
         }
     }
 
-    public async Task ShowSpotifyPlayerAsync(string loopbackPlayerUrl, string title = "Spotify Patate")
+    public Task ShowSpotifyPlayerAsync(string loopbackPlayerUrl, string title = "Spotify Patate")
+        => ShowSpotifyPlayerCoreAsync(loopbackPlayerUrl, title, background: false);
+
+    public Task ShowSpotifyPlayerInBackgroundAsync(string loopbackPlayerUrl, string title = "Spotify Patate")
+        => ShowSpotifyPlayerCoreAsync(loopbackPlayerUrl, title, background: true);
+
+    private async Task ShowSpotifyPlayerCoreAsync(string loopbackPlayerUrl, string title, bool background)
     {
         if (_disposed || string.IsNullOrWhiteSpace(loopbackPlayerUrl)) return;
 
-        bool alreadyShowingSpotify = _isOpen && string.Equals(_currentMode, "spotify", StringComparison.Ordinal) && _webView?.CoreWebView2 is not null;
+        bool alreadyShowingSpotify = _isOpen && string.Equals(_currentMode, "spotify", StringComparison.Ordinal) && _webView is not null;
         TouchActivity();
         _isOpen = true;
+        _isSpotifyBackground = background;
         _isVideoPlaying = false;
         _currentMode = "spotify";
         _allowedExternalRootHost = null;
         _currentExternalUrl = loopbackPlayerUrl;
         UpdateNavBackVisibility(false);
         _titleLabel.Text = string.IsNullOrWhiteSpace(title) ? "Spotify Patate" : title.Trim();
+        // Garde Visible = true même en arrière-plan pour éviter le throttling Chromium/Widevine.
         Visible = true;
-        BringToFront();
+        if (background)
+        {
+            SendToBack();
+        }
+        else
+        {
+            BringToFront();
+        }
 
         if (alreadyShowingSpotify)
         {
+            SetSpotifyBackgroundMode(background);
+            SetSingClockPoll(background);
             return;
         }
 
         ResetDiagnostics();
         _navCompletedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _loadingLabel.Text = "Connexion au lecteur Spotify…";
-        _loadingLabel.Visible = true;
+        _loadingLabel.Visible = !background;
 
         try
         {
@@ -645,16 +670,92 @@ internal sealed class MuseWebAppOverlay : Panel
 
             _loadingLabel.Visible = false;
             wv.Visible = true;
+            if (_isSpotifyBackground)
+            {
+                SendToBack();
+            }
+            else
+            {
+                BringToFront();
+            }
             wv.CoreWebView2.Navigate(loopbackPlayerUrl);
-            LogMessage?.Invoke($"Spotify player opened: {loopbackPlayerUrl}");
+            LogMessage?.Invoke($"Spotify player opened (bg={background}): {loopbackPlayerUrl}");
         }
         catch (Exception ex)
         {
             AddWebLog("error", $"Spotify player init failed: {ex.Message}", "host");
             _navCompletedTcs?.TrySetResult(false);
             LogMessage?.Invoke($"Spotify player init failed: {ex.GetType().Name}: {ex.Message}");
-            _loadingLabel.Visible = true;
-            _loadingLabel.Text = $"Impossible d'ouvrir le lecteur Spotify : {ex.Message}\nAppuie sur « ← Retour Patate ».";
+            if (!_isSpotifyBackground)
+            {
+                _loadingLabel.Visible = true;
+                _loadingLabel.Text = $"Impossible d'ouvrir le lecteur Spotify : {ex.Message}\nAppuie sur « ← Retour Patate ».";
+            }
+        }
+    }
+
+    public void SetSpotifyBackgroundMode(bool background)
+    {
+        if (!IsSpotifyOpen || _disposed) return;
+        _isSpotifyBackground = background;
+        Visible = true;
+        if (background)
+        {
+            SendToBack();
+        }
+        else
+        {
+            BringToFront();
+        }
+        if (_webView?.CoreWebView2 is { } core)
+        {
+            try
+            {
+                string flag = background ? "true" : "false";
+                _ = core.ExecuteScriptAsync($"window.__patateSetBackgroundMode && window.__patateSetBackgroundMode({flag});");
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    public void SetSingClockPoll(bool enabled)
+    {
+        if (!IsSpotifyOpen || _webView?.CoreWebView2 is null || _disposed) return;
+        try
+        {
+            string flag = enabled ? "true" : "false";
+            _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.__patateSetSingClockPoll && window.__patateSetSingClockPoll({flag});");
+        }
+        catch
+        {
+        }
+    }
+
+    public void SetSingFullVolume(bool enabled)
+    {
+        if (!IsSpotifyOpen || _webView?.CoreWebView2 is null || _disposed) return;
+        try
+        {
+            string flag = enabled ? "true" : "false";
+            _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.__patateSetSingFullVolume && window.__patateSetSingFullVolume({flag});");
+        }
+        catch
+        {
+        }
+    }
+
+    public void BeginSpotifyWidevineWarmup(int targetPosMs = 0)
+    {
+        if (!IsSpotifyOpen || _spotifyWidevineReady || _webView?.CoreWebView2 is null || _disposed) return;
+        try
+        {
+            int safePos = Math.Max(0, targetPosMs);
+            _ = _webView.CoreWebView2.ExecuteScriptAsync($"window.__patateBeginWidevineWarmup && window.__patateBeginWidevineWarmup({safePos});");
+        }
+        catch
+        {
         }
     }
 
@@ -691,6 +792,7 @@ internal sealed class MuseWebAppOverlay : Panel
         TouchActivity();
 
         _isOpen = true;
+        _isSpotifyBackground = false;
         _isVideoPlaying = false;
         _currentMode = "spotify_oauth";
         _allowedExternalRootHost = null;
@@ -723,6 +825,28 @@ internal sealed class MuseWebAppOverlay : Panel
             _loadingLabel.Visible = true;
             _loadingLabel.Text = $"Impossible d'ouvrir la connexion Spotify : {ex.Message}\nAppuie sur « ← Retour Patate ».";
         }
+    }
+
+    internal static bool IsSpotifyLicenseUrlRequest(string? method, string? rawUri, int statusCode)
+        => statusCode == 200
+            && string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(rawUri)
+            && rawUri.Contains("/melody/v1/license_url", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsSpotifyWidevineLicenseSuccess(string? method, string? rawUri, int statusCode)
+        => statusCode == 200
+            && string.Equals(method, "POST", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(rawUri)
+            && rawUri.Contains("/widevine-license/", StringComparison.OrdinalIgnoreCase);
+
+    private static string ShortenDiagUrl(string rawUri)
+    {
+        if (Uri.TryCreate(rawUri, UriKind.Absolute, out Uri? u))
+        {
+            string s = u.Host + u.AbsolutePath;
+            return s.Length > 110 ? s[..110] : s;
+        }
+        return rawUri.Length > 110 ? rawUri[..110] : rawUri;
     }
 
     internal static bool IsTrustedSpotifyHost(string rawUri)
@@ -900,6 +1024,11 @@ internal sealed class MuseWebAppOverlay : Panel
         {
             LogMessage?.Invoke($"WebApp JS error ({source ?? "?"}): {cleanMsg}");
         }
+        else if (cleanLevel == "warn"
+            && string.Equals(_currentMode, "spotify", StringComparison.Ordinal))
+        {
+            LogMessage?.Invoke($"Spotify JS warn ({source ?? "?"}): {cleanMsg}");
+        }
     }
 
     private void RecordBlockedUrl(string uri)
@@ -924,6 +1053,7 @@ internal sealed class MuseWebAppOverlay : Panel
         NotifyIfLeavingSpotifyMode();
         TouchActivity();
         _isOpen = true;
+        _isSpotifyBackground = false;
         _isVideoPlaying = true;
         _currentMode = "video";
         _titleLabel.Text = string.IsNullOrWhiteSpace(title) ? "Vidéo Patate" : title.Trim();
@@ -1028,6 +1158,9 @@ internal sealed class MuseWebAppOverlay : Panel
     {
         if (_isOpen && string.Equals(_currentMode, "spotify", StringComparison.Ordinal))
         {
+            _isSpotifyBackground = false;
+            _spotifyWidevineReady = false;
+            _spotifyWidevineWarmingTriggered = false;
             _currentMode = "transition";
             SpotifyPlayerClosed?.Invoke();
         }
@@ -1039,6 +1172,9 @@ internal sealed class MuseWebAppOverlay : Panel
         bool wasSpotify = string.Equals(_currentMode, "spotify", StringComparison.Ordinal);
         bool wasSpotifyOAuth = string.Equals(_currentMode, "spotify_oauth", StringComparison.Ordinal);
         _isOpen = false;
+        _isSpotifyBackground = false;
+        _spotifyWidevineReady = false;
+        _spotifyWidevineWarmingTriggered = false;
         _isVideoPlaying = false;
         _currentMode = "closed";
         _allowedExternalRootHost = null;
@@ -1093,7 +1229,13 @@ internal sealed class MuseWebAppOverlay : Panel
         }
         Directory.CreateDirectory(_userDataFolder);
         Directory.CreateDirectory(_mediaFolder);
-        var opts = new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required");
+        var opts = new CoreWebView2EnvironmentOptions(
+            "--autoplay-policy=no-user-gesture-required " +
+            "--disable-background-timer-throttling " +
+            "--disable-renderer-backgrounding " +
+            "--disable-backgrounding-occluded-windows " +
+            "--disable-features=HardwareSecureDecryption,HardwareSecureDecryptionExperiment,MediaFoundationClearPlayback " +
+            "--enable-features=msDisablePlayReadyHardwareDrm");
         _envInitTask = CreateEnvCoreAsync(opts);
         return _envInitTask;
     }
@@ -1292,10 +1434,49 @@ internal sealed class MuseWebAppOverlay : Panel
             if (_urlFilter.IsSubresourceBlocked(uri))
             {
                 RecordBlockedUrl(uri);
+                if (string.Equals(_currentMode, "spotify", StringComparison.Ordinal))
+                {
+                    LogMessage?.Invoke($"Spotify blocked URL: {uri}");
+                }
                 if (_env is not null)
                 {
                     e.Response = _env.CreateWebResourceResponse(null, 403, "Blocked", "");
                 }
+            }
+        };
+        core.WebResourceResponseReceived += (_, e) =>
+        {
+            if (!string.Equals(_currentMode, "spotify", StringComparison.Ordinal)) return;
+            try
+            {
+                int code = e.Response?.StatusCode ?? 0;
+                string reqUri = e.Request?.Uri ?? "";
+                string method = e.Request?.Method ?? "";
+                if (!_spotifyWidevineReady && !_spotifyWidevineWarmingTriggered && IsSpotifyLicenseUrlRequest(method, reqUri, code))
+                {
+                    _spotifyWidevineWarmingTriggered = true;
+                    int targetPos = SpotifyWarmupTargetPosProvider?.Invoke() ?? 0;
+                    LogMessage?.Invoke($"Spotify Widevine warmup started (license_url HTTP 200, targetPos={targetPos}ms)");
+                    BeginSpotifyWidevineWarmup(targetPos);
+                }
+                else if (IsSpotifyWidevineLicenseSuccess(method, reqUri, code))
+                {
+                    bool firstTime = !_spotifyWidevineReady;
+                    _spotifyWidevineReady = true;
+                    _spotifyWidevineWarmingTriggered = false;
+                    if (firstTime)
+                    {
+                        LogMessage?.Invoke("Spotify Widevine DRM ready (license HTTP 200)");
+                    }
+                    _ = core.ExecuteScriptAsync("window.__patateOnWidevineReady && window.__patateOnWidevineReady();");
+                }
+                else if (code >= 400 && !reqUri.EndsWith("/favicon.ico", StringComparison.OrdinalIgnoreCase))
+                {
+                    LogMessage?.Invoke($"Spotify HTTP {code}: {ShortenDiagUrl(reqUri)}");
+                }
+            }
+            catch
+            {
             }
         };
 

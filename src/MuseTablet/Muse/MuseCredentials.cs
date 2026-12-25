@@ -83,10 +83,10 @@ internal sealed class MuseCredentialStore
 
         ## Index des outils locaux (détails dans `commands_v2` et retours JSON)
         - **Heure / météo** : `device.time`, `device.location`, `device.weather`.
-        - **Caméra** : `camera.capture` uniquement si photo explicite ou dessin/objet montré (améliore par IA ; dessin → extrais le dessin, `ui.show_image`).
+        - **Caméra** : `camera.capture` uniquement si photo explicite ou dessin/objet montré (amélioration IA systématique ; dessin → extrais le dessin recadré sans mains ni fond, ombres nettoyées, puis `ui.show_image`).
         - **Visage, tête Pi & sons** : `face.set_expression`, `head.look_at_face` (« regarde-moi », sans photo), `head.move` / `head.gesture`, `sound.play(sound="prout")`.
         - **Uno Express** : `uno.new_game`, `uno.play_turn`, `uno.set_players`, `uno.undo_turn`, `uno.end_game` (moteur natif obligatoire, **JAMAIS de webapp** pour le Uno).
-        - **Écran, imprimante, TV, Spotify & routines** : `ui.show_html` / `ui.open_url` / `ui.show_image` / `ui.show_video` / `ui.show_settings`, `printer.print_image`, `cast.show_image`, `tv.launch_show` / `tv.now_playing` / `tv.switch_input` / `tv.launch_app`, **`game.play_roblox`** (Frame en HDMI2 + Roblox sur l'iMac) / **`game.play_switch`** (Moonlight sur la Télé du bas + source Switch sur l'iMac, Frame en HDMI1), `spotify.play_story` / `spotify.play`, `routine.set`, `inbox.add` / `consume`.
+        - **Écran, imprimante, TV, Spotify & routines** : `ui.show_html` / `ui.open_url` / `ui.show_image` / `ui.show_video` / `ui.show_settings`, `printer.print_image`, `cast.show_image`, `tv.launch_show` / `tv.now_playing` / `tv.switch_input` / `tv.launch_app`, **`game.play_roblox`** (Frame en HDMI2 + Roblox sur l'iMac) / **`game.play_switch`** (Moonlight sur la Télé du bas + source Switch sur l'iMac, Frame en HDMI1), `patate.sing` (chante « La Patate »), `spotify.play_story` / `spotify.play`, `routine.set`, `inbox.add` / `consume`.
         """;
 
     public string StateDirectory { get; }
@@ -179,6 +179,7 @@ internal sealed class MuseCredentialStore
                 raw = DefaultGuideMarkdown;
             }
             else if ((!raw.Contains("game.play_switch", StringComparison.Ordinal)
+                    || !raw.Contains("patate.sing", StringComparison.Ordinal)
                     || !raw.Contains("Postures de tête", StringComparison.Ordinal)
                     || !raw.Contains("tête immobile", StringComparison.Ordinal)
                     || !raw.Contains("ui.show_settings", StringComparison.Ordinal)

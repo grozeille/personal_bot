@@ -191,6 +191,11 @@ internal sealed class MuseSpotifyClient : IDisposable
     private TaskCompletionSource<string>? _tabletReadyTcs;
     private readonly Dictionary<int, (List<MuseSpotifyItem> Items, bool HasMore, DateTime CachedUtc)> _cachedStoryPages = new();
     private bool _disposed;
+    private volatile int _lastPlayRequestedPositionMs;
+    private volatile bool _lastPlayRequestedIsStory;
+
+    public int LastPlayRequestedPositionMs => _lastPlayRequestedPositionMs;
+    public bool LastPlayRequestedIsStory => _lastPlayRequestedIsStory;
 
     public string ConfigPath => _configPath;
     public string ClientId { get { lock (_stateLock) return _config.ClientId; } }
@@ -354,8 +359,8 @@ internal sealed class MuseSpotifyClient : IDisposable
     }
 
     public string PlayerPageUrl => GetPlayerPageUrl(autoResumeLast: false);
-    public string GetPlayerPageUrl(bool autoResumeLast)
-        => $"http://127.0.0.1:{LoopbackPort}/player?s={_sessionSecret}{(autoResumeLast ? "&auto_resume=1" : "")}";
+    public string GetPlayerPageUrl(bool autoResumeLast, bool singBackground = false)
+        => $"http://127.0.0.1:{LoopbackPort}/player?s={_sessionSecret}{(autoResumeLast ? "&auto_resume=1" : "")}{(singBackground ? "&bg=1" : "")}";
 
     public event Action<string>? LogMessage;
 
@@ -1355,6 +1360,8 @@ internal sealed class MuseSpotifyClient : IDisposable
         bool usedShowOffsetFallback = false;
         bool usedContextOffsetFallback = false;
         int safePosMs = Math.Max(0, positionMs ?? 0);
+        _lastPlayRequestedPositionMs = safePosMs;
+        _lastPlayRequestedIsStory = isEpisode || isShow;
         string? normCtxHint = !string.IsNullOrWhiteSpace(contextUriHint) ? NormalizeSpotifyUri(contextUriHint) : null;
 
         if (isEpisode)
@@ -1631,6 +1638,12 @@ internal sealed class MuseSpotifyClient : IDisposable
                     return;
                 }
 
+                if (string.Equals(path, "/favicon.ico", StringComparison.OrdinalIgnoreCase))
+                {
+                    await WriteHttpResponseAsync(stream, 204, "image/x-icon", Array.Empty<byte>(), ct).ConfigureAwait(false);
+                    return;
+                }
+
                 // Endpoints internes protégés par le secret de session
                 if (!qs.TryGetValue("s", out string? sec) || !string.Equals(sec, _sessionSecret, StringComparison.Ordinal))
                 {
@@ -1641,7 +1654,8 @@ internal sealed class MuseSpotifyClient : IDisposable
                 if (string.Equals(path, "/player", StringComparison.OrdinalIgnoreCase))
                 {
                     bool autoResume = qs.TryGetValue("auto_resume", out string? ar) && ar == "1";
-                    string html = BuildPlayerHtml(_sessionSecret, TabletPlayerName, VolumePercent, LastPlayed, autoResume, GetHistory());
+                    bool singBg = qs.TryGetValue("bg", out string? bg) && bg == "1";
+                    string html = BuildPlayerHtml(_sessionSecret, TabletPlayerName, VolumePercent, LastPlayed, autoResume, GetHistory(), singBg);
                     await WriteHttpResponseAsync(stream, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(html), ct).ConfigureAwait(false);
                     return;
                 }
@@ -1811,7 +1825,8 @@ internal sealed class MuseSpotifyClient : IDisposable
         int initialVolumePercent = DefaultVolumePercent,
         MuseSpotifyLastPlayed? lastPlayed = null,
         bool autoResumeLast = false,
-        IReadOnlyList<MuseSpotifyLastPlayed>? history = null)
+        IReadOnlyList<MuseSpotifyLastPlayed>? history = null,
+        bool initialBackgroundMode = false)
     {
         string jsSecret = JsonSerializer.Serialize(sessionSecret);
         string jsName = JsonSerializer.Serialize(deviceName);
@@ -1848,6 +1863,7 @@ internal sealed class MuseSpotifyClient : IDisposable
             })
             : "null";
         string jsAutoResume = autoResumeLast ? "true" : "false";
+        string jsInitialBg = initialBackgroundMode ? "true" : "false";
         string initialTitleHtml = WebUtility.HtmlEncode(!string.IsNullOrWhiteSpace(lastPlayed?.Title) ? lastPlayed!.Title! : "Spotify Patate");
         string initialSubHtml = WebUtility.HtmlEncode(!string.IsNullOrWhiteSpace(lastPlayed?.Subtitle) ? lastPlayed!.Subtitle! : "Prêt pour la musique et les histoires !");
         string initialStatusHtml = lastPlayed is not null && !string.IsNullOrWhiteSpace(lastPlayed.Uri)
@@ -2080,6 +2096,15 @@ internal sealed class MuseSpotifyClient : IDisposable
               const RECENT_PAGE_SIZE = 12;
               let recentPage = 0;
               const AUTO_RESUME_LAST = {{jsAutoResume}};
+              let isBackgroundMode = {{jsInitialBg}};
+              let catalogLoaded = false;
+              let singClockTimer = null;
+              let widevineReady = false;
+              let widevineWarmupPending = false;
+              let widevineWarmupTargetPosMs = 0;
+              let widevineWarmupTimer = null;
+              let singFullVolumeOverride = false;
+              let lastRequestedStartPosMs = 0;
               const DEFAULT_MUSIC_IMG = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%231db954'/%3E%3Cstop offset='100%25' stop-color='%23103622'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23g)'/%3E%3Cpath d='M52 80a10 10 0 1 1-6-9.2V40l36-8v38a10 10 0 1 1-6-9.2V45.5l-24 5.3V80z' fill='%23ffffff'/%3E%3C/svg%3E";
               const DEFAULT_STORY_IMG = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='s' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%238b5cf6'/%3E%3Cstop offset='100%25' stop-color='%232e1065'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='120' height='120' rx='18' fill='url(%23s)'/%3E%3Cpath d='M28 36c11-4 22-4 32 2 10-6 21-6 32-2v48c-11-4-22-4-32 2-10-6-21-6-32-2V36zm32 6v40' stroke='%23ffffff' stroke-width='5' fill='none' stroke-linejoin='round'/%3E%3C/svg%3E";
               let player = null;
@@ -2179,9 +2204,9 @@ internal sealed class MuseSpotifyClient : IDisposable
 
               function scheduleAutoFullscreenIfPlaying() {
                 clearAutoFullscreenTimer();
-                if (isPlayingNow && !isFullscreen) {
+                if (isPlayingNow && !isFullscreen && !isBackgroundMode) {
                   autoFsTimer = setTimeout(() => {
-                    if (isPlayingNow && !isFullscreen) {
+                    if (isPlayingNow && !isFullscreen && !isBackgroundMode) {
                       setFullscreen(true);
                     }
                   }, AUTO_FS_DELAY_MS);
@@ -2259,8 +2284,14 @@ internal sealed class MuseSpotifyClient : IDisposable
                   (typeof contextUri === 'string' && contextUri.indexOf('spotify:playlist:') === 0)
                 );
                 const safePosMs = (typeof positionMs === 'number' && positionMs > 0) ? Math.round(positionMs) : 0;
+                lastRequestedStartPosMs = safePosMs;
+                currentIsStory = !!isStory;
 
-                document.getElementById('status').textContent = isStory ? 'Lancement de l\'histoire…' : 'Lancement de la lecture…';
+                if (!widevineReady && window.__patateBeginWidevineWarmup) {
+                  window.__patateBeginWidevineWarmup(safePosMs);
+                } else {
+                  document.getElementById('status').textContent = isStory ? 'Lancement de l\'histoire…' : 'Lancement de la lecture…';
+                }
 
                 let body;
                 let usedShowOffset = false;
@@ -2318,6 +2349,7 @@ internal sealed class MuseSpotifyClient : IDisposable
                   });
                 }
                 if (!resp.ok) {
+                  cancelWidevineWarmup(true);
                   let detail = '';
                   try { detail = await resp.text(); } catch (e) {}
                   document.getElementById('status').textContent = 'Erreur lecture (HTTP ' + resp.status + ')' + (detail ? ' : ' + detail.slice(0, 80) : '');
@@ -2354,7 +2386,100 @@ internal sealed class MuseSpotifyClient : IDisposable
                 }
               }
 
+              function effectiveTargetVol() {
+                return singFullVolumeOverride ? 1.0 : curVol;
+              }
+
+              window.__patateSetSingFullVolume = function(enabled) {
+                singFullVolumeOverride = !!enabled;
+                if (!widevineWarmupPending && player && player.setVolume) {
+                  try { player.setVolume(effectiveTargetVol()); } catch (e) {}
+                }
+              };
+
+              function cancelWidevineWarmup(restoreVol) {
+                if (widevineWarmupTimer) {
+                  clearTimeout(widevineWarmupTimer);
+                  widevineWarmupTimer = null;
+                }
+                const wasPending = widevineWarmupPending;
+                widevineWarmupPending = false;
+                if (wasPending && restoreVol && player && player.setVolume) {
+                  try { player.setVolume(effectiveTargetVol()); } catch (e) {}
+                }
+              }
+
+              window.__patateBeginWidevineWarmup = function(fallbackPosMs) {
+                if (widevineReady) return;
+                const nextTarget = lastRequestedStartPosMs > 0
+                  ? lastRequestedStartPosMs
+                  : Math.max(0, Math.round(fallbackPosMs || 0));
+                if (widevineWarmupPending) {
+                  widevineWarmupTargetPosMs = nextTarget;
+                  return;
+                }
+                widevineWarmupPending = true;
+                widevineWarmupTargetPosMs = nextTarget;
+                try { if (player && player.setVolume) player.setVolume(0); } catch (e) {}
+                const waitText = currentIsStory
+                  ? "Chargement de l'histoire… (quelques secondes)"
+                  : "Chargement de la musique… (quelques secondes)";
+                const stEl = document.getElementById('status');
+                if (stEl) stEl.textContent = waitText;
+                if (window.patate && window.patate.action) {
+                  window.patate.action('spotify_widevine_warming', {
+                    is_story: !!currentIsStory,
+                    target_pos_ms: widevineWarmupTargetPosMs
+                  });
+                }
+                if (widevineWarmupTimer) clearTimeout(widevineWarmupTimer);
+                widevineWarmupTimer = setTimeout(() => {
+                  widevineWarmupTimer = null;
+                  if (!widevineWarmupPending) return;
+                  widevineWarmupPending = false;
+                  try { if (player && player.setVolume) player.setVolume(effectiveTargetVol()); } catch (e) {}
+                  if (window.patate && window.patate.action) {
+                    window.patate.action('spotify_widevine_ready', { seek_ms: -1, fallback: true });
+                  }
+                }, 42000);
+              };
+
+              window.__patateOnWidevineReady = function() {
+                widevineReady = true;
+                if (widevineWarmupTimer) {
+                  clearTimeout(widevineWarmupTimer);
+                  widevineWarmupTimer = null;
+                }
+                if (!widevineWarmupPending) {
+                  if (window.patate && window.patate.action) {
+                    window.patate.action('spotify_widevine_ready', { seek_ms: -1 });
+                  }
+                  return;
+                }
+                widevineWarmupPending = false;
+                const seekTarget = widevineWarmupTargetPosMs;
+                lastRequestedStartPosMs = 0;
+                setTimeout(async () => {
+                  try {
+                    if (player && player.seek) await player.seek(seekTarget);
+                  } catch (e) {}
+                  await new Promise(r => setTimeout(r, 150));
+                  try {
+                    if (player && player.setVolume) await player.setVolume(effectiveTargetVol());
+                  } catch (e) {}
+                  try {
+                    if (player && player.resume) await player.resume();
+                  } catch (e) {}
+                  const stEl = document.getElementById('status');
+                  if (stEl) stEl.textContent = 'En lecture sur la tablette';
+                  if (window.patate && window.patate.action) {
+                    window.patate.action('spotify_widevine_ready', { seek_ms: seekTarget });
+                  }
+                }, 450);
+              };
+
               window.__patateSpotifyPause = function() {
+                cancelWidevineWarmup(true);
                 try { if (player) player.pause(); } catch (e) {}
               };
               window.__patateSpotifyResume = function() {
@@ -2374,6 +2499,49 @@ internal sealed class MuseSpotifyClient : IDisposable
                 } catch (e) {}
               };
 
+              window.__patateSetBackgroundMode = function(enabled) {
+                isBackgroundMode = !!enabled;
+                if (isBackgroundMode) {
+                  clearAutoFullscreenTimer();
+                } else {
+                  if (singFullVolumeOverride && window.__patateSetSingFullVolume) {
+                    window.__patateSetSingFullVolume(false);
+                  }
+                  ensureCatalogLoaded();
+                  scheduleAutoFullscreenIfPlaying();
+                }
+              };
+              window.__patateSetSingClockPoll = function(enabled) {
+                if (singClockTimer) {
+                  clearInterval(singClockTimer);
+                  singClockTimer = null;
+                }
+                if (!enabled) return;
+                const emitClock = () => {
+                  if (!player || !player.getCurrentState) return;
+                  player.getCurrentState().then(st => {
+                    if (!st || !window.patate || !window.patate.action) return;
+                    const tr = st.track_window && st.track_window.current_track;
+                    window.patate.action('spotify_clock', {
+                      playing: !st.paused,
+                      loading: !!st.loading,
+                      uri: (tr && tr.uri) ? tr.uri : '',
+                      position_ms: Math.max(0, Math.round(st.position || 0)),
+                      duration_ms: Math.max(0, Math.round(st.duration || 0)),
+                      sdk_timestamp_ms: typeof st.timestamp === 'number' ? Math.round(st.timestamp) : Date.now()
+                    });
+                  }).catch(() => {});
+                };
+                emitClock();
+                singClockTimer = setInterval(emitClock, 400);
+              };
+              window.addEventListener('beforeunload', () => {
+                if (singClockTimer) {
+                  clearInterval(singClockTimer);
+                  singClockTimer = null;
+                }
+              });
+
               window.onSpotifyWebPlaybackSDKReady = () => {
                 player = new Spotify.Player({
                   name: DEVICE_NAME,
@@ -2386,6 +2554,25 @@ internal sealed class MuseSpotifyClient : IDisposable
                   document.getElementById('status').textContent = 'Lecteur prêt (lecture seule)';
                   if (window.patate && window.patate.action) {
                     window.patate.action('spotify_ready', { deviceId: device_id });
+                  }
+                  if (!widevineReady && navigator.requestMediaKeySystemAccess) {
+                    const emeT0 = Date.now();
+                    navigator.requestMediaKeySystemAccess('com.widevine.alpha', [{
+                      initDataTypes: ['cenc'],
+                      audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"' }]
+                    }])
+                      .then(access => access.createMediaKeys())
+                      .then(mk => {
+                        window.__patateMediaKeys = mk;
+                        if (window.patate && window.patate.action) {
+                          window.patate.action('spotify_eme_prewarm', { ok: true, elapsed_ms: Date.now() - emeT0 });
+                        }
+                      })
+                      .catch(err => {
+                        if (window.patate && window.patate.action) {
+                          window.patate.action('spotify_eme_prewarm', { ok: false, elapsed_ms: Date.now() - emeT0, error: String(err && err.message ? err.message : err) });
+                        }
+                      });
                   }
                   if (AUTO_RESUME_LAST && LAST_PLAYED && LAST_PLAYED.uri && !hasAutoResumed) {
                     hasAutoResumed = true;
@@ -2400,18 +2587,40 @@ internal sealed class MuseSpotifyClient : IDisposable
                   }
                 });
 
-                player.addListener('not_ready', () => {
+                player.addListener('not_ready', ({ device_id }) => {
                   document.getElementById('status').textContent = 'Lecteur en veille…';
+                  if (window.patate && window.patate.action) {
+                    window.patate.action('spotify_error', { kind: 'not_ready', message: String(device_id || '') });
+                  }
                 });
 
                 player.addListener('initialization_error', ({ message }) => {
                   document.getElementById('status').textContent = 'Erreur DRM/init : ' + message;
+                  if (window.patate && window.patate.action) {
+                    window.patate.action('spotify_error', { kind: 'initialization_error', message: String(message || '') });
+                  }
                 });
                 player.addListener('authentication_error', ({ message }) => {
                   document.getElementById('status').textContent = 'Reconnecte Spotify dans Paramètres : ' + message;
+                  if (window.patate && window.patate.action) {
+                    window.patate.action('spotify_error', { kind: 'authentication_error', message: String(message || '') });
+                  }
                 });
                 player.addListener('account_error', ({ message }) => {
                   document.getElementById('status').textContent = 'Compte Spotify Premium requis : ' + message;
+                  if (window.patate && window.patate.action) {
+                    window.patate.action('spotify_error', { kind: 'account_error', message: String(message || '') });
+                  }
+                });
+                player.addListener('playback_error', ({ message }) => {
+                  if (window.patate && window.patate.action) {
+                    window.patate.action('spotify_error', { kind: 'playback_error', message: String(message || '') });
+                  }
+                });
+                player.addListener('autoplay_failed', () => {
+                  if (window.patate && window.patate.action) {
+                    window.patate.action('spotify_error', { kind: 'autoplay_failed', message: 'autoplay_failed' });
+                  }
                 });
 
                 player.addListener('player_state_changed', state => {
@@ -2437,17 +2646,19 @@ internal sealed class MuseSpotifyClient : IDisposable
                       || (tr.type === 'episode');
                     highlightPlayingCard();
                     const uriChanged = currentTrackUri && currentTrackUri !== prevUri;
-                    postLastPlayed({
-                      uri: currentTrackUri,
-                      title: currentTitle,
-                      subtitle: currentSubtitle,
-                      context_uri: currentContextUri,
-                      show_uri: currentShowUri,
-                      image_url: currentImage,
-                      is_story: currentIsStory,
-                      position_ms: Math.max(0, Math.round(state.position || 0)),
-                      duration_ms: Math.max(0, Math.round(state.duration || 0))
-                    }, uriChanged || !!state.paused);
+                    if (!widevineWarmupPending) {
+                      postLastPlayed({
+                        uri: currentTrackUri,
+                        title: currentTitle,
+                        subtitle: currentSubtitle,
+                        context_uri: currentContextUri,
+                        show_uri: currentShowUri,
+                        image_url: currentImage,
+                        is_story: currentIsStory,
+                        position_ms: Math.max(0, Math.round(state.position || 0)),
+                        duration_ms: Math.max(0, Math.round(state.duration || 0))
+                      }, uriChanged || !!state.paused);
+                    }
                   }
                   const wasPlaying = isPlayingNow;
                   isPlayingNow = !state.paused;
@@ -2457,8 +2668,10 @@ internal sealed class MuseSpotifyClient : IDisposable
                     clearAutoFullscreenTimer();
                   }
                   document.getElementById('btnPlay').textContent = state.paused ? '▶' : '⏸';
-                  document.getElementById('status').textContent = state.paused ? 'En pause' : 'En lecture sur la tablette';
-                  if (player && player.getVolume) {
+                  document.getElementById('status').textContent = widevineWarmupPending
+                    ? (currentIsStory ? "Chargement de l'histoire… (quelques secondes)" : "Chargement de la musique… (quelques secondes)")
+                    : (state.paused ? 'En pause' : 'En lecture sur la tablette');
+                  if (!widevineWarmupPending && !singFullVolumeOverride && player && player.getVolume) {
                     const volNowMs = Date.now();
                     if (!window.__lastVolPollMs || (volNowMs - window.__lastVolPollMs) >= 10000) {
                       window.__lastVolPollMs = volNowMs;
@@ -2475,7 +2688,15 @@ internal sealed class MuseSpotifyClient : IDisposable
                     }
                   }
                   if (window.patate && window.patate.action) {
-                    window.patate.action('spotify_state', { playing: !state.paused });
+                    window.patate.action('spotify_state', {
+                      playing: !state.paused,
+                      loading: !!state.loading,
+                      uri: currentTrackUri || '',
+                      position_ms: Math.max(0, Math.round(state.position || 0)),
+                      duration_ms: Math.max(0, Math.round(state.duration || 0)),
+                      sdk_timestamp_ms: typeof state.timestamp === 'number' ? Math.round(state.timestamp) : Date.now(),
+                      quality: state.playback_quality || ''
+                    });
                   }
                 });
 
@@ -2499,6 +2720,9 @@ internal sealed class MuseSpotifyClient : IDisposable
                       await playUriOnTablet(cur.uri, true, null, false);
                       return;
                     }
+                  }
+                  if (widevineWarmupPending) {
+                    cancelWidevineWarmup(true);
                   }
                   await player.togglePlay();
                 } catch (e) {
@@ -2884,7 +3108,7 @@ internal sealed class MuseSpotifyClient : IDisposable
               });
 
               setInterval(() => {
-                if (!isPlayingNow || !player || !player.getCurrentState) return;
+                if (widevineWarmupPending || !isPlayingNow || !player || !player.getCurrentState) return;
                 player.getCurrentState().then(st => {
                   if (!st || st.paused) return;
                   const tr = st.track_window && st.track_window.current_track;
@@ -2903,11 +3127,19 @@ internal sealed class MuseSpotifyClient : IDisposable
                 }).catch(() => {});
               }, 20000);
 
-              fetch('/playlists?s=' + encodeURIComponent(SECRET))
-                .then(r => r.json())
-                .then(j => { playlistsData = j.playlists || []; renderPlaylists(); })
-                .catch(() => { renderPlaylists(); });
-              loadMoreStories();
+              function ensureCatalogLoaded() {
+                if (catalogLoaded) return;
+                catalogLoaded = true;
+                fetch('/playlists?s=' + encodeURIComponent(SECRET))
+                  .then(r => r.json())
+                  .then(j => { playlistsData = j.playlists || []; renderPlaylists(); })
+                  .catch(() => { renderPlaylists(); });
+                loadMoreStories();
+              }
+
+              if (!isBackgroundMode) {
+                ensureCatalogLoaded();
+              }
             </script>
             </body>
             </html>
@@ -2919,6 +3151,7 @@ internal sealed class MuseSpotifyClient : IDisposable
         string reason = statusCode switch
         {
             200 => "OK",
+            204 => "No Content",
             403 => "Forbidden",
             _ => "Not Found",
         };

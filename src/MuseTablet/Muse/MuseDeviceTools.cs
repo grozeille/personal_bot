@@ -104,6 +104,9 @@ internal sealed class MuseDeviceTools
     /// <summary>Fournisseur optionnel branché par MuseTabletForm : le panneau Réglages est-il ouvert ? (garde tête immobile)</summary>
     public Func<bool>? SettingsOpenProvider { get; set; }
 
+    /// <summary>Fournisseur optionnel branché par MuseTabletForm : le DRM Widevine Spotify est-il déjà chaud ?</summary>
+    public Func<bool>? SpotifyWidevineReadyProvider { get; set; }
+
     /// <summary>Callback optionnel de diagnostic (ex. trace détaillée du cadrage visage ONNX).</summary>
     public Action<string>? DiagnosticLog { get; set; }
 
@@ -120,10 +123,12 @@ internal sealed class MuseDeviceTools
     public event Action<MuseImageDisplayRequest>? ImageRequested;
     public event Action<MuseVideoDisplayRequest>? VideoRequested;
     public event Action<MuseSoundEffectRequest>? SoundRequested;
+    public event Action<string, float, float, float>? VoiceToneChanged; // (toneId, pitchFactor, robotMix, vocoderFreqHz)
     public event Action<MuseCameraCaptureResult>? CameraPhotoCaptured;
     public event Action<bool>? StopConversationRequested;
     public event Action<string?>? SettingsRequested;
     public event Action<string>? SpotifyPlayerRequested;
+    public event Action<string, string>? PatateSingRequested; // (trackUri, "start"|"stop")
     public event Action<bool>? SpotifyStoryTimerChanged; // true = démarrer/relancer 30 min, false = annuler
     public event Action<string>? SpotifyPlaybackControlled; // play, play_story, pause, resume, next, previous, volume
     public event Action<byte[]>? SpeakerFaceCaptured; // miniature JPEG silencieuse après head.look_at_face
@@ -353,6 +358,9 @@ internal sealed class MuseDeviceTools
             case "inbox.consume":
                 return HandleInboxConsume(paramsEl);
 
+            case "patate.sing":
+                return await HandlePatateSingAsync(paramsEl, ct).ConfigureAwait(false);
+
             case "spotify.search":
                 return await HandleSpotifySearchAsync(paramsEl, ct).ConfigureAwait(false);
 
@@ -379,6 +387,9 @@ internal sealed class MuseDeviceTools
 
             case "sound.play":
                 return HandleSoundPlay(paramsEl);
+
+            case "voice.set_tone":
+                return HandleVoiceSetTone(paramsEl);
 
             case "camera.capture":
                 return await HandleCameraCaptureAsync(paramsEl, ct).ConfigureAwait(false);
@@ -584,6 +595,111 @@ internal sealed class MuseDeviceTools
             }
         }
         return list;
+    }
+
+    internal static bool TryResolveVoiceTone(string? rawTone, out string toneId, out string label, out float pitchFactor, out float robotMix, out float vocoderFreqHz)
+    {
+        string key = (rawTone ?? "").Trim().ToLowerInvariant();
+        // Normalisation légère des accents courants
+        key = key.Replace('é', 'e').Replace('è', 'e').Replace('ê', 'e').Replace('ë', 'e').Replace('ï', 'i').Replace('_', ' ').Replace('-', ' ');
+        switch (key)
+        {
+            case "tres grave":
+            case "grave":
+            case "voix grave":
+            case "grosse voix":
+            case "deep":
+            case "low":
+            case "ogre":
+            case "monstre":
+                toneId = "tres_grave";
+                label = "Très grave";
+                pitchFactor = 0.76f;
+                robotMix = 0.0f;
+                vocoderFreqHz = 0.0f;
+                return true;
+
+            case "":
+            case "patate":
+            case "normal":
+            case "normale":
+            case "defaut":
+            case "default":
+            case "reset":
+            case "habituel":
+            case "habituelle":
+                toneId = "patate";
+                label = "Patate";
+                pitchFactor = MuseVoiceNoteClient.DefaultPitchFactor;
+                robotMix = MuseVoiceNoteClient.DefaultRobotMix;
+                vocoderFreqHz = 0.0f;
+                return true;
+
+            case "ecureuil":
+            case "chipmunk":
+            case "squirrel":
+            case "aigu":
+            case "aigue":
+            case "tres aigu":
+            case "tres aigue":
+            case "souris":
+            case "petite voix":
+            case "high":
+                toneId = "ecureuil";
+                label = "Écureuil";
+                pitchFactor = 1.78f;
+                robotMix = 0.0f;
+                vocoderFreqHz = 0.0f;
+                return true;
+
+            case "robot":
+            case "petit robot":
+            case "petit ordi":
+            case "ordi":
+            case "ordinateur":
+            case "computer":
+            case "droide":
+            case "android":
+            case "vocoder":
+                toneId = "robot";
+                label = "Robot (Petit ordi)";
+                pitchFactor = 1.0f;
+                robotMix = 0.0f;
+                vocoderFreqHz = 165.0f;
+                return true;
+
+            default:
+                toneId = "";
+                label = "";
+                pitchFactor = MuseVoiceNoteClient.DefaultPitchFactor;
+                robotMix = MuseVoiceNoteClient.DefaultRobotMix;
+                vocoderFreqHz = 0.0f;
+                return false;
+        }
+    }
+
+    private Dictionary<string, object?> HandleVoiceSetTone(JsonElement paramsEl)
+    {
+        string? rawTone = ReadString(paramsEl, "tone") ?? ReadString(paramsEl, "preset") ?? ReadString(paramsEl, "name");
+        if (!TryResolveVoiceTone(rawTone, out string toneId, out string label, out float pitch, out float robotMix, out float vocoderHz))
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = $"Tonalité inconnue '{rawTone}'. Choix disponibles : tres_grave, patate, ecureuil, robot.",
+            };
+        }
+
+        VoiceToneChanged?.Invoke(toneId, pitch, robotMix, vocoderHz);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["tone"] = toneId,
+            ["label"] = label,
+            ["pitch"] = pitch,
+            ["robot_mix"] = robotMix,
+            ["vocoder_hz"] = vocoderHz,
+            ["message"] = $"Voix changée en '{label}' dès cette réponse (reste active jusqu'au prochain changement).",
+        });
     }
 
     private Dictionary<string, object?> HandleSoundPlay(JsonElement paramsEl)
@@ -1484,6 +1600,12 @@ internal sealed class MuseDeviceTools
             _spotifyStoryModeActive = false;
             SpotifyStoryTimerChanged?.Invoke(false);
             SpotifyPlaybackControlled?.Invoke("play");
+            if (SpotifyWidevineReadyProvider is not null && !SpotifyWidevineReadyProvider())
+            {
+                res["cold_start"] = true;
+                string baseMsg = res.TryGetValue("message", out object? m) ? (m?.ToString() ?? "") : "";
+                res["message"] = $"{baseMsg} (Démarrage à froid ~25 s : dis brièvement « Attends un petit peu, je charge la musique ! » puis laisse jouer.)".Trim();
+            }
         }
         return res;
     }
@@ -1543,7 +1665,86 @@ internal sealed class MuseDeviceTools
             _spotifyStoryModeActive = true;
             SpotifyStoryTimerChanged?.Invoke(true);
             SpotifyPlaybackControlled?.Invoke("play_story");
+            if (SpotifyWidevineReadyProvider is not null && !SpotifyWidevineReadyProvider())
+            {
+                res["cold_start"] = true;
+                string baseMsg = res.TryGetValue("message", out object? m) ? (m?.ToString() ?? "") : "";
+                res["message"] = $"{baseMsg} (Démarrage à froid ~25 s : dis brièvement « Attends un petit peu, je charge l'histoire ! » puis laisse jouer.)".Trim();
+            }
         }
+        return res;
+    }
+
+    private async Task<Dictionary<string, object?>> HandlePatateSingAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        if (!_spotify.IsConnected)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "Spotify n'est pas encore connecté. Ouvre Paramètres → Spotify pour connecter ton compte Premium.",
+            };
+        }
+
+        string action = (ReadString(paramsEl, "action") ?? "start").Trim().ToLowerInvariant();
+        if (action is "stop" or "pause" or "cancel" or "arret" or "arrêter" or "arreter")
+        {
+            PatateSingRequested?.Invoke(MuseSingController.TargetTrackUri, "stop");
+            try
+            {
+                await _spotify.ControlPlaybackAsync("pause", ct: ct).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            SpotifyPlaybackControlled?.Invoke("pause");
+            return Ok(new Dictionary<string, object?>
+            {
+                ["action"] = "stop",
+                ["uri"] = MuseSingController.TargetTrackUri,
+                ["message"] = "Chanson arrêtée.",
+            });
+        }
+
+        _spotify.EnsureLoopbackServerStarted();
+        bool singPlayerOpened = false;
+        if (!string.IsNullOrWhiteSpace(_spotify.TabletDeviceId))
+        {
+            singPlayerOpened = true;
+            PatateSingRequested?.Invoke(MuseSingController.TargetTrackUri, "start");
+        }
+
+        Dictionary<string, object?> res = await ExecuteSpotifyPlayWithTabletWakeAsync(
+            MuseSingController.TargetTrackUri,
+            device: null,
+            shuffle: false,
+            displayTitle: MuseSingController.TargetTrackTitle,
+            ct: ct,
+            positionMs: 0,
+            openPlayer: _ =>
+            {
+                if (!singPlayerOpened)
+                {
+                    singPlayerOpened = true;
+                    PatateSingRequested?.Invoke(MuseSingController.TargetTrackUri, "start");
+                }
+            }).ConfigureAwait(false);
+
+        if (res.TryGetValue("ok", out object? okObj) && okObj is true)
+        {
+            _spotifyStoryModeActive = false;
+            SpotifyStoryTimerChanged?.Invoke(false);
+            SpotifyPlaybackControlled?.Invoke("play");
+            bool coldStart = SpotifyWidevineReadyProvider is not null && !SpotifyWidevineReadyProvider();
+            res["mode"] = "sing";
+            res["cold_start"] = coldStart;
+            res["message"] = coldStart
+                ? "Chanson « La Patate » en cours de chargement (démarrage à froid ~25 s). Dis brièvement et joyeusement : « Attends un petit peu, je charge la chanson ! » puis laisse jouer sans rien ajouter."
+                : "Chanson « La Patate » lancée en mode spectacle derrière le visage de Patate ! Laisse jouer la chanson.";
+            return res;
+        }
+
+        PatateSingRequested?.Invoke(MuseSingController.TargetTrackUri, "stop");
         return res;
     }
 
@@ -1555,13 +1756,21 @@ internal sealed class MuseDeviceTools
         CancellationToken ct,
         string? showUriHint = null,
         int? positionMs = null,
-        string? contextUriHint = null)
+        string? contextUriHint = null,
+        Action<string>? openPlayer = null)
     {
         MuseSpotifyActionResult res = await _spotify.PlayUriAsync(uri, device, shuffle, displayTitle, ct, showUriHint, positionMs, contextUriHint).ConfigureAwait(false);
         if (res.Ok && res.NeedsTabletPlayer)
         {
             _spotify.EnsureLoopbackServerStarted();
-            SpotifyPlayerRequested?.Invoke(_spotify.PlayerPageUrl);
+            if (openPlayer is not null)
+            {
+                openPlayer(_spotify.PlayerPageUrl);
+            }
+            else
+            {
+                SpotifyPlayerRequested?.Invoke(_spotify.PlayerPageUrl);
+            }
             string? readyId = await _spotify.WaitForTabletDeviceReadyAsync(TimeSpan.FromSeconds(28), ct).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(readyId))
             {

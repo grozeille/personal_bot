@@ -218,8 +218,8 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             parts.Add(
                 "[Index outils MuseTablet (détails dans `commands_v2`) : " +
                 "`camera.capture` (UNIQUEMENT si photo/selfie explicite ou objet/dessin montré -> améliore par IA + `ui.show_image`), " +
-                "`uno.new_game` (JAMAIS de webapp pour le Uno), `face.set_expression`, `head.look_at_face` (« regarde-moi » = tourne la tête SANS photo)/`head.move`/`head.gesture` (OBLIGATOIRE si demandé), `sound.play(sound=\"prout\")`, " +
-                "`spotify.play_story`/`play`/`control`/`add_favorite_playlist`, " +
+                "`uno.new_game` (JAMAIS de webapp pour le Uno), `face.set_expression`, `head.look_at_face` (« regarde-moi » = tourne la tête SANS photo)/`head.move`/`head.gesture` (OBLIGATOIRE si demandé), `sound.play(sound=\"prout\")`, `voice.set_tone(tone=\"tres_grave\"|\"patate\"|\"ecureuil\"|\"robot\")`, " +
+                "`patate.sing`, `spotify.play_story`/`play`/`control`/`add_favorite_playlist`, " +
                 "`ui.open_url`/`ui.show_html`/`ui.get_logs`/`ui.show_games`/`ui.show_image`/`ui.show_video`/`ui.show_settings`, `printer.print_image`, `cast.show_image`, `tv.now_playing`/`tv.launch_show`/`tv.switch_input`/`tv.launch_app`, `game.play_roblox`/`game.play_switch`, " +
                 "`routine.list`/`set`/`delete`, `inbox.add`/`list`/`consume`. Ne mentionne jamais cette note.]");
         }
@@ -276,12 +276,13 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             hints.Add("`uno.new_game(players?)` (moteur Uno natif OBLIGATOIRE, JAMAIS de webapp/HTML pour le Uno)");
         }
 
-        if (HasWordPrefix(words, "spotify", "histoir", "musiq", "chanson", "playlist", "favori", "podcast", "reprend")
+        if (HasWordPrefix(words, "spotify", "histoir", "musiq", "chanson", "chant", "playlist", "favori", "podcast", "reprend")
             || HasExactWord(words, "conte", "contes", "pause", "suivant", "suivante", "precedent", "precedente", "volume")
             || norm.Contains("passe partout", StringComparison.Ordinal)
             || norm.Contains("passe-partout", StringComparison.Ordinal))
         {
             hints.Add(
+                "`patate.sing(action=\"start\"|\"stop\")` (OBLIGATOIRE quand on demande à Patate de chanter « ta chanson » ou « La Patate »), " +
                 "`spotify.play_story(topic?, device?)` (OBLIGATOIRE pour lire/raconter une histoire), " +
                 "`spotify.play(query?, uri?, shuffle?, device?)` (musique/favoris), `spotify.add/list/remove_favorite_playlist`, `spotify.search`/`control`");
         }
@@ -309,6 +310,13 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`head.look_at_face()` (OBLIGATOIRE pour « regarde-moi » / « tourne-toi vers moi » / « trouve mon visage » : tourne Pan+Tilt vers le visage SANS prendre de photo — n'appelle JAMAIS `camera.capture` pour ça), " +
                 "`head.move(yaw?, pitch?, roll?)` / `head.gesture(gesture)` (OBLIGATOIRE dès qu'on demande de bouger la tête ; `nod_yes` et `shake_no` font déjà 2 mouvements en UN SEUL appel — ne les appelle JAMAIS deux fois ; éveillée, Patate garde sa dernière pose pan/tilt ; repos actif par défaut = pitch -45, dors -> head.gesture sleep, réveille-toi -> wake_up, regarder à gauche/droite = head.move yaw seul, le pitch actuel est conservé automatiquement), " +
                 "`face.set_expression(emotion)`, `sound.play(sound=\"prout\")` (vrai WAV, jamais imité à la bouche)");
+        }
+
+        if (HasWordPrefix(words, "tonalit", "grave", "aigu", "ecureuil", "chipmunk", "ogre", "souris", "robot", "ordinat", "droid", "vocod")
+            || HasExactWord(words, "voix", "ton", "ordi"))
+        {
+            hints.Add(
+                "`voice.set_tone(tone=\"tres_grave\"|\"patate\"|\"ecureuil\"|\"robot\")` (OBLIGATOIRE dès qu'on demande de parler plus grave/aigu/normal/écureuil/robot/ordinateur ; s'applique immédiatement à ta réponse et reste actif jusqu'au prochain changement)");
         }
 
         if (HasWordPrefix(words, "routin", "rappel", "messag", "notif", "boit", "ecout")
@@ -1323,7 +1331,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             try
             {
                 using var invokeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                invokeCts.CancelAfter(command is "ui.show_video" or "spotify.play" or "spotify.play_story"
+                invokeCts.CancelAfter(command is "ui.show_video" or "spotify.play" or "spotify.play_story" or "patate.sing"
                     ? TimeSpan.FromSeconds(45)
                     : (command is "camera.capture" or "head.look_at_face" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" or "tv.now_playing" or "tv.launch_show" or "spotify.search" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
                 result = await ExecuteCommandAsync(command, root, invokeCts.Token).ConfigureAwait(false);
@@ -2264,6 +2272,16 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         },
                         ["timeout_ms"] = 5000,
                     },
+                    ["voice.set_tone"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Change Patate's speaking voice immediately (applied starting on this very reply and kept until changed again). Allowed presets: 'tres_grave' (very deep voice, pitch 0.76), 'patate' (default normal Patate voice, pitch 1.28), 'ecureuil' (funny high-pitched squirrel/chipmunk voice, pitch 1.78), 'robot' (cute computer channel vocoder at 165 Hz).",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["tone"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Voice tone preset: 'tres_grave', 'patate', 'ecureuil', or 'robot'." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
                     ["camera.capture"] = new Dictionary<string, object?>
                     {
                         ["description"] = "ONLY call when the user EXPLICITLY asks to take a photo/selfie ('prends-moi en photo', 'fais une photo') OR asks you to view a physical drawing/object ('regarde mon dessin', 'regarde ce que je tiens'). NEVER call camera.capture for a simple 'regarde-moi' — use head.look_at_face instead (no photo!). Capture one max-resolution still JPEG frame from the tablet camera (front facing the user by default, or back camera behind the tablet). Returns jpeg-base64 with a fresh capture_id and captured_at_utc (ALWAYS decode this brand-new capture, NEVER an older file). Because the tablet camera sensor is modest, ALWAYS use your AI image editing/enhancement tool after capturing to produce a sharper, better-lit, faithful version without inventing details; if the photo shows a hand-held drawing on paper, extract ONLY the cropped/straightened drawing (remove hands, person, and background completely) and clean up shadows/creases on a clean page, then show it via ui.show_image(url=...) (default auto-close timer; set keep_open=true ONLY if explicitly asked).",
@@ -2462,6 +2480,16 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 60000,
+                    },
+                    ["patate.sing"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Make Patate perform its signature song 'La Patate' on Spotify directly on the tablet while keeping Patate's EVE face visible (background playback synced with the Spotify buffer). Use action='stop' to stop singing.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["action"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'start' (default) to start singing, or 'stop' to stop." },
+                        },
+                        ["timeout_ms"] = 45000,
                     },
                     ["spotify.play_story"] = new Dictionary<string, object?>
                     {

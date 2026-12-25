@@ -104,6 +104,17 @@ internal sealed class MuseTabletForm : Form
     private DateTime? _storyAutoPauseDeadlineUtc;
     private bool _awaitingStoryContinueAnswer;
     private readonly MuseSpotifyConversationDucking _spotifyDucking = new();
+    private readonly MuseSingController _singController = new();
+    private readonly MuseLyricsStore _lyricsStore;
+    private readonly MuseLoopbackEnergyMonitor _loopbackEnergy = new();
+    private volatile MuseLyricsDocument? _activeSingLyrics;
+    private volatile MuseMouthTrack? _activeMouthTrack;
+    private int _singLyricsFetchInFlight;
+    private DateTime _lastSingClockLogUtc = DateTime.MinValue;
+    private int _lastSingClockPosMs = -1;
+    private bool _lastSingClockPlaying;
+    private bool _lastSingClockLoading;
+    private DateTime _lastSpotifyWarmupAnnouncementUtc = DateTime.MinValue;
     private volatile bool _ttsReplyInFlight;
     private DateTime _suppressFollowUpUntilUtc = DateTime.MinValue;
     private DateTime _handoffHoldUntilUtc = DateTime.MinValue;
@@ -113,6 +124,7 @@ internal sealed class MuseTabletForm : Form
     private DateTime _lastUnoActivityUtc = DateTime.UtcNow;
     internal static readonly TimeSpan StorySessionDuration = TimeSpan.FromMinutes(30);
     internal static readonly TimeSpan AppInactivityTimeout = TimeSpan.FromMinutes(10);
+    internal static readonly TimeSpan SpotifyBackgroundKeepWarmTimeout = TimeSpan.FromHours(2);
     internal static readonly TimeSpan ExtendedInactivityTimeout = TimeSpan.FromMinutes(30);
     private int _updateCheckInProgress;
     private int _updateApplyInProgress;
@@ -148,6 +160,7 @@ internal sealed class MuseTabletForm : Form
         _previewEmotion = previewEmotion;
         _voiceHistory = new MuseVoiceHistoryStore(store.StateDirectory);
         _petStore = new MusePetStore(store.StateDirectory);
+        _lyricsStore = new MuseLyricsStore(Path.Combine(store.StateDirectory, "sing-cache"));
         _ = Task.Run(() => _voiceHistory.PruneNow());
         MuseAudioSelection.Load(store.StateDirectory, sttUrl);
         string feed = string.IsNullOrWhiteSpace(updateSource) ? MuseUpdater.DefaultSource : updateSource.Trim();
@@ -196,6 +209,7 @@ internal sealed class MuseTabletForm : Form
         _webAppOverlay = new MuseWebAppOverlay(_store.StateDirectory);
         _webAppOverlay.TalkRequested += HandleFaceTap;
         _webAppOverlay.LogMessage += AppendLog;
+        _webAppOverlay.SpotifyWarmupTargetPosProvider = () => _liveLink?.DeviceTools.Spotify.LastPlayRequestedPositionMs ?? 0;
         _webAppOverlay.MuseAssetFetcher = (fsPath, ct) =>
             _liveLink is { IsConnected: true } link
                 ? link.FetchImageFromUrlOrNoiseAsync(fsPath, ct)
@@ -211,9 +225,56 @@ internal sealed class MuseTabletForm : Form
         {
             _storyAutoPauseDeadlineUtc = null;
             _awaitingStoryContinueAnswer = false;
+            _singController.Stop("player_closed");
             _spotifyDucking.OnPlayerClosed();
             _liveLink?.DeviceTools.Spotify.NotifyTabletPlayerClosed();
         };
+        _singController.BufferStarted += (posMs, durMs) => Ui(() =>
+        {
+            AppendLog($"Sing buffer started at pos={posMs}ms dur={durMs}ms (lyricsLines={_activeSingLyrics?.Lines.Count ?? 0})");
+            _loopbackEnergy.Start();
+            _renderer.StatusText = "La Patate";
+            _canvas.Invalidate();
+        });
+        _singController.StateChanged += st => Ui(() =>
+        {
+            SyncSingRendererState(st);
+            AppendLog($"Sing state -> {st}");
+        });
+        _singController.Stopped += reason => Ui(() =>
+        {
+            _webAppOverlay.SetSingClockPoll(false);
+            _webAppOverlay.SetSingFullVolume(false);
+            _loopbackEnergy.Stop();
+            ClearSingVisuals();
+            SyncSingRendererState(MuseSingState.Idle);
+            AppendLog($"Sing stopped ({reason})");
+            if (reason == "buffer_timeout")
+            {
+                _renderer.StatusText = "Chanson indisponible";
+                if (_webAppOverlay.IsSpotifyBackground)
+                {
+                    _webAppOverlay.CloseApp();
+                }
+            }
+            _canvas.Invalidate();
+        });
+        _singController.Ended += () => Ui(() =>
+        {
+            _webAppOverlay.SetSingClockPoll(false);
+            _webAppOverlay.SetSingFullVolume(false);
+            _loopbackEnergy.Stop();
+            ClearSingVisuals();
+            SyncSingRendererState(MuseSingState.Idle);
+            _renderer.StatusText = "C'était trop bien !";
+            AppendLog("Sing ended naturally (keeping background WebView2 warm until inactivity timeout)");
+            if (_webAppOverlay.IsSpotifyBackground)
+            {
+                _webAppOverlay.PauseSpotifyIfOpen();
+                _webAppOverlay.TouchActivity();
+            }
+            _canvas.Invalidate();
+        });
         _webAppOverlay.SpotifyOAuthClosed += () =>
         {
             _liveLink?.DeviceTools.Spotify.CancelPendingAuthorization();
@@ -312,6 +373,12 @@ internal sealed class MuseTabletForm : Form
                     TriggerStoryTimeoutCheck();
                 }
 
+                // Timeout de buffering en mode chanson « La Patate »
+                if (_singController.IsBuffering)
+                {
+                    _singController.CheckBufferingTimeout();
+                }
+
                 // Retour auto sur le visage EVE après 10 min d'inactivité sur une app ouverte (Spotify en pause, webapp, site web, Paramètres)
                 if (_webAppOverlay.IsOpen)
                 {
@@ -323,6 +390,18 @@ internal sealed class MuseTabletForm : Form
                     {
                         AppendLog($"WebApp auto-closed after {AppInactivityTimeout.TotalMinutes:F0} min of inactivity -> returning to EVE face");
                         _webAppOverlay.CloseApp();
+                    }
+                }
+                else if (_webAppOverlay.IsSpotifyBackground)
+                {
+                    if (_singController.IsPlaying || _singController.IsBuffering || _spotifyDucking.IsPlaying || _recording || _speaking || _agentBusy)
+                    {
+                        _webAppOverlay.TouchActivity();
+                    }
+                    else if ((DateTime.UtcNow - _webAppOverlay.LastActivityUtc) >= SpotifyBackgroundKeepWarmTimeout)
+                    {
+                        AppendLog($"Background Spotify auto-closed after {SpotifyBackgroundKeepWarmTimeout.TotalMinutes:F0} min of inactivity");
+                        StopSingingAndBackgroundPlayer("bg_inactivity", pauseSpotify: true, closePlayer: true);
                     }
                 }
                 else if (_renderer.SettingsOpen
@@ -383,7 +462,7 @@ internal sealed class MuseTabletForm : Form
 
             int targetInterval = _webAppOverlay.IsOpen || _faceDown
                 ? 200
-                : (_renderer.CallState != MuseCallState.Idle || _renderer.UnoTable is not null
+                : (_renderer.CallState != MuseCallState.Idle || _renderer.UnoTable is not null || _singController.IsActive
                     ? 33
                     : (_renderer.InboxCount > 0 || !_renderer.IsSleeping ? 66 : 200));
             if (_frameTimer.Interval != targetInterval)
@@ -397,6 +476,7 @@ internal sealed class MuseTabletForm : Form
             }
             else
             {
+                UpdateSingVisuals();
                 _canvas.Invalidate();
             }
         };
@@ -451,14 +531,33 @@ internal sealed class MuseTabletForm : Form
                 _renderer.SetEmotionFromMuse(_previewEmotion, _clock.Elapsed, holdSeconds: 3600);
                 _renderer.StatusText = "Aperçu local (non appairé) : " + _previewEmotion;
             }
-            // Préchauffe CoreWebView2Environment 15 s après le boot (une fois AudioRecovery/WakeWord prêts)
-            // pour éliminer les ~15 s de démarrage à froid lors de la 1re ouverture d'une mini-app.
+            // Préchauffe la WebView2 + le SDK Spotify en arrière-plan (mode bg=1 silencieux, sans catalogue)
+            // 15 s après le boot (une fois AudioRecovery/WakeWord prêts) pour rendre la 1re musique/chanson quasi instantanée.
             _ = Task.Run(async () =>
             {
                 try
                 {
                     await Task.Delay(TimeSpan.FromSeconds(15), _appCts.Token).ConfigureAwait(false);
-                    Ui(() => _ = _webAppOverlay.PrewarmEnvironmentAsync());
+                    Ui(() =>
+                    {
+                        if (IsDisposed || _faceDown || _recording || _speaking || _agentBusy || _renderer.SettingsOpen) return;
+                        if (_webAppOverlay.IsOpen || _webAppOverlay.IsSpotifyOpen) return;
+
+                        MuseSpotifyClient? sp = _liveLink?.DeviceTools.Spotify;
+                        if (sp is { IsConnected: true })
+                        {
+                            sp.EnsureLoopbackServerStarted();
+                            EnsureSingLyricsLoadedInBackground(MuseSingController.TargetTrackUri);
+                            AppendLog("Spotify background prewarm started (bg=1, silent, no catalog)");
+                            _ = _webAppOverlay.ShowSpotifyPlayerInBackgroundAsync(
+                                sp.GetPlayerPageUrl(autoResumeLast: false, singBackground: true),
+                                "Spotify Patate");
+                        }
+                        else
+                        {
+                            _ = _webAppOverlay.PrewarmEnvironmentAsync();
+                        }
+                    });
                 }
                 catch
                 {
@@ -661,6 +760,7 @@ internal sealed class MuseTabletForm : Form
             await _webAppOverlay.GetDiagnosticsAsync(clear, ct).ConfigureAwait(false);
 
         link.DeviceTools.SettingsOpenProvider = () => _renderer.SettingsOpen;
+        link.DeviceTools.SpotifyWidevineReadyProvider = () => _webAppOverlay.IsSpotifyWidevineReady;
 
         link.DeviceTools.WebAppCloseRequested += () => Ui(() =>
         {
@@ -718,6 +818,14 @@ internal sealed class MuseTabletForm : Form
                 catch { }
             });
         });
+
+        link.DeviceTools.VoiceToneChanged += (toneId, pitch, robotMix, vocoderHz) =>
+        {
+            _ttsPlayer.PitchFactor = pitch;
+            _ttsPlayer.RobotMix = robotMix;
+            _ttsPlayer.VocoderFreqHz = vocoderHz;
+            Ui(() => AppendLog($"VoiceTone set: tone='{toneId}' pitch={pitch:F2} robot={robotMix:F2} vocoderHz={vocoderHz:F0}"));
+        };
 
         link.DeviceTools.CameraPhotoCaptured += photo =>
         {
@@ -785,10 +893,51 @@ internal sealed class MuseTabletForm : Form
         });
         link.DeviceTools.SpotifyPlayerRequested += playerUrl => Ui(() =>
         {
+            _singController.Stop("spotify_player_opened");
+            _webAppOverlay.SetSingClockPoll(false);
             _renderer.SettingsOpen = false;
             _renderer.ClearOverlayImage();
             _renderer.WakeUp(_clock.Elapsed);
             _ = _webAppOverlay.ShowSpotifyPlayerAsync(playerUrl, "Spotify Patate");
+        });
+        link.DeviceTools.PatateSingRequested += (trackUri, mode) => Ui(() =>
+        {
+            if (string.Equals(mode, "stop", StringComparison.OrdinalIgnoreCase))
+            {
+                StopSingingAndBackgroundPlayer("tool_stop", pauseSpotify: true);
+                return;
+            }
+            _renderer.SettingsOpen = false;
+            _renderer.ClearOverlayImage();
+            _renderer.WakeUp(_clock.Elapsed);
+            _lastSingClockPosMs = -1;
+            _lastSingClockLogUtc = DateTime.MinValue;
+            _lastSingClockPlaying = false;
+            _lastSingClockLoading = false;
+            bool waitForWidevine = !_webAppOverlay.IsSpotifyWidevineReady;
+            if (waitForWidevine && _agentBusy)
+            {
+                _lastSpotifyWarmupAnnouncementUtc = DateTime.UtcNow;
+            }
+            _singController.BeginBuffering(trackUri, waitForWidevine);
+            EnsureSingLyricsLoadedInBackground(trackUri);
+            MuseSpotifyClient? sp = _liveLink?.DeviceTools.Spotify;
+            if (sp is not null)
+            {
+                _ = _webAppOverlay.ShowSpotifyPlayerInBackgroundAsync(
+                    sp.GetPlayerPageUrl(autoResumeLast: false, singBackground: true),
+                    MuseSingController.TargetTrackTitle);
+                if (_webAppOverlay.IsSpotifyOpen)
+                {
+                    _webAppOverlay.SetSingClockPoll(true);
+                    _webAppOverlay.SetSingFullVolume(true);
+                }
+                if (waitForWidevine && _webAppOverlay.IsSpotifyOpen)
+                {
+                    _webAppOverlay.BeginSpotifyWidevineWarmup(0);
+                }
+            }
+            _canvas.Invalidate();
         });
         link.DeviceTools.SpotifyStoryTimerChanged += active => Ui(() =>
         {
@@ -805,6 +954,10 @@ internal sealed class MuseTabletForm : Form
             if (a is "play" or "play_story" or "resume" or "next" or "previous" or "prev")
             {
                 SuppressFollowUpAfterToolAction($"spotify_{a}");
+                if (a is "play" or "play_story" && _agentBusy && !_webAppOverlay.IsSpotifyWidevineReady)
+                {
+                    _lastSpotifyWarmupAnnouncementUtc = DateTime.UtcNow;
+                }
             }
         };
         link.DeviceTools.Spotify.LogMessage += AppendLog;
@@ -1418,6 +1571,12 @@ internal sealed class MuseTabletForm : Form
         if (_renderer.IsPaired && !_renderer.HasOverlayImage && MuseCanvasRenderer.PhotoButtonRect(ClientSize.Width).Contains(up.X, up.Y))
         {
             _ = CaptureAndSendPhotoAsync("front");
+            return;
+        }
+
+        if (_renderer.IsPaired && !_renderer.HasOverlayImage && _renderer.IsSinging && MuseCanvasRenderer.StopSingButtonRect().Contains(up.X, up.Y))
+        {
+            StopSingingAndBackgroundPlayer("tap_stop", pauseSpotify: true);
             return;
         }
 
@@ -3995,6 +4154,125 @@ internal sealed class MuseTabletForm : Form
         AppendLog($"Settings Spotify remove favorite (removed={removed}): {msg}");
     }
 
+    private void EnsureSingLyricsLoadedInBackground(string? trackUri)
+    {
+        string uri = string.IsNullOrWhiteSpace(trackUri) ? MuseSingController.TargetTrackUri : trackUri.Trim();
+        MuseMouthTrack? mouthTrack = _lyricsStore.LoadMouthTrack(uri);
+        _activeMouthTrack = mouthTrack;
+        if (mouthTrack is not null)
+        {
+            AppendLog($"Sing mouth track loaded: {mouthTrack.Segments.Count} segments (offset={mouthTrack.OffsetMs}ms)");
+        }
+        if (_activeSingLyrics is { Lines.Count: > 0 } existing && string.Equals(existing.TrackUri, uri, StringComparison.Ordinal))
+        {
+            return;
+        }
+        if (Interlocked.CompareExchange(ref _singLyricsFetchInFlight, 1, 0) != 0)
+        {
+            return;
+        }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                MuseLyricsDocument? doc = await _lyricsStore.GetOrFetchAsync(
+                    uri,
+                    MuseSingController.TargetTrackTitle,
+                    MuseSingController.TargetTrackArtist,
+                    MuseSingController.TargetTrackDurationSec,
+                    _appCts.Token).ConfigureAwait(false);
+                if (doc is not null)
+                {
+                    _activeSingLyrics = doc;
+                    AppendLog($"Sing lyrics ready: {doc.Lines.Count} lines (cache={doc.FromCache}, offset={doc.SyncOffsetMs}ms)");
+                }
+                else
+                {
+                    AppendLog("Sing lyrics unavailable (LRCLIB/cache) -> fallback rhythmic lip-sync");
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"Sing lyrics fetch error: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _singLyricsFetchInFlight, 0);
+            }
+        });
+    }
+
+    private void UpdateSingVisuals()
+    {
+        if (!_singController.IsActive)
+        {
+            ClearSingVisuals();
+            return;
+        }
+
+        MuseSingVisualFrame frame = MuseSingLipSync.Evaluate(
+            _singController.State,
+            _singController.GetCurrentPositionMs(),
+            _clock.Elapsed.TotalSeconds,
+            _activeSingLyrics,
+            _loopbackEnergy.CurrentRms,
+            _loopbackEnergy.HasLiveSignal,
+            _activeMouthTrack);
+        _renderer.SingMouthOverride = frame.Mouth;
+        _renderer.SingExpressionOverride = frame.Expression;
+        _renderer.SingLyricText = frame.ActiveLyricLine;
+    }
+
+    private void ClearSingVisuals()
+    {
+        _renderer.SingMouthOverride = null;
+        _renderer.SingExpressionOverride = null;
+        _renderer.SingLyricText = "";
+    }
+
+    private void SyncSingRendererState(MuseSingState state)
+    {
+        _renderer.IsSinging = state != MuseSingState.Idle;
+        _renderer.IsSingBuffering = state == MuseSingState.Buffering;
+        if (state == MuseSingState.Buffering)
+        {
+            _renderer.StatusText = _singController.IsWaitingForWidevine
+                ? "Attends un petit peu, je charge la chanson…"
+                : "Patate prépare sa chanson…";
+        }
+        else if (state == MuseSingState.Paused)
+        {
+            _renderer.StatusText = "Chanson en pause";
+        }
+        else if (state == MuseSingState.Playing)
+        {
+            _renderer.StatusText = "La Patate";
+        }
+        _canvas.Invalidate();
+    }
+
+    private void StopSingingAndBackgroundPlayer(string reason, bool pauseSpotify, bool closePlayer = false)
+    {
+        _singController.Stop(reason);
+        _webAppOverlay.SetSingClockPoll(false);
+        _webAppOverlay.SetSingFullVolume(false);
+        if (pauseSpotify && _webAppOverlay.IsSpotifyOpen)
+        {
+            _webAppOverlay.PauseSpotifyIfOpen();
+        }
+        if (_webAppOverlay.IsSpotifyBackground)
+        {
+            if (closePlayer)
+            {
+                _webAppOverlay.CloseApp();
+            }
+            else
+            {
+                _webAppOverlay.TouchActivity();
+            }
+        }
+    }
+
     private void OpenSpotifyPlayerFromPanel()
     {
         MuseSpotifyClient? sp = _liveLink?.DeviceTools.Spotify;
@@ -4003,6 +4281,12 @@ internal sealed class MuseTabletForm : Form
         {
             _renderer.SettingsPanel.ShowNotice("Connecte d'abord Spotify Premium");
             return;
+        }
+        if (_singController.IsActive)
+        {
+            _singController.Stop("opened_player_ui");
+            _webAppOverlay.SetSingClockPoll(false);
+            _webAppOverlay.SetSingFullVolume(false);
         }
         sp.EnsureLoopbackServerStarted();
         _renderer.SettingsOpen = false;
@@ -4101,20 +4385,123 @@ internal sealed class MuseTabletForm : Form
                 {
                     link.DeviceTools.Spotify.NotifyTabletPlayerReady(deviceId);
                 }
+                if (_singController.IsActive)
+                {
+                    _webAppOverlay.SetSingClockPoll(true);
+                    _webAppOverlay.SetSingFullVolume(true);
+                }
+                if (_singController.IsWaitingForWidevine)
+                {
+                    _webAppOverlay.BeginSpotifyWidevineWarmup(0);
+                }
             }
-            else if (string.Equals(actionName, "spotify_state", StringComparison.OrdinalIgnoreCase))
+            else if (string.Equals(actionName, "spotify_eme_prewarm", StringComparison.OrdinalIgnoreCase))
             {
-                if (root.TryGetProperty("playing", out JsonElement playEl)
-                    && (playEl.ValueKind == JsonValueKind.True || playEl.ValueKind == JsonValueKind.False))
+                bool ok = root.TryGetProperty("ok", out JsonElement okEl) && okEl.ValueKind == JsonValueKind.True;
+                int ms = root.TryGetProperty("elapsed_ms", out JsonElement msEl) && msEl.TryGetInt32(out int mVal) ? mVal : -1;
+                string err = ReadStr("error") ?? "";
+                AppendLog(ok
+                    ? $"Spotify EME prewarm ok ({ms} ms)"
+                    : $"Spotify EME prewarm failed ({ms} ms): {err}");
+            }
+            else if (string.Equals(actionName, "spotify_widevine_warming", StringComparison.OrdinalIgnoreCase))
+            {
+                bool isStory = (root.TryGetProperty("is_story", out JsonElement stEl) && stEl.ValueKind == JsonValueKind.True)
+                    || link.DeviceTools.Spotify.LastPlayRequestedIsStory;
+                int targetPosMs = root.TryGetProperty("target_pos_ms", out JsonElement tpEl) && tpEl.TryGetInt32(out int tpVal) ? tpVal : 0;
+                AppendLog($"Spotify Widevine warming (isStory={isStory}, singing={_singController.IsActive}, targetPos={targetPosMs}ms)");
+                _webAppOverlay.TouchActivity();
+                if (_singController.IsActive)
+                {
+                    _renderer.StatusText = "Attends un petit peu, je charge la chanson…";
+                    _canvas.Invalidate();
+                }
+
+                bool canAnnounce = !_recording && !_speaking && !_agentBusy && !_faceDown
+                    && link.IsConnected && link.IsRegistered
+                    && (DateTime.UtcNow - _lastSpotifyWarmupAnnouncementUtc).TotalSeconds >= 25.0;
+                if (canAnnounce)
+                {
+                    _lastSpotifyWarmupAnnouncementUtc = DateTime.UtcNow;
+                    SuppressFollowUpAfterToolAction("spotify_warmup", 35);
+                    string phrase = _singController.IsActive
+                        ? "Attends un petit peu, je charge la chanson !"
+                        : (isStory
+                            ? "Attends un petit peu, je charge l'histoire !"
+                            : "Attends un petit peu, je charge la musique !");
+                    AppendLog($"Spotify Widevine warming -> requesting voice announcement: \"{phrase}\"");
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await link.RequestVoiceRepeatAsync(phrase, _appCts.Token).ConfigureAwait(false);
+                        }
+                        catch (Exception ex)
+                        {
+                            AppendLog($"Spotify warmup announcement error: {ex.Message}");
+                        }
+                    });
+                }
+            }
+            else if (string.Equals(actionName, "spotify_widevine_ready", StringComparison.OrdinalIgnoreCase))
+            {
+                int seekMs = root.TryGetProperty("seek_ms", out JsonElement sEl) && sEl.TryGetInt32(out int sVal) ? sVal : -1;
+                bool fallback = root.TryGetProperty("fallback", out JsonElement fEl) && fEl.ValueKind == JsonValueKind.True;
+                AppendLog($"Spotify Widevine ready (seek_ms={seekMs}, fallback={fallback})");
+                _webAppOverlay.TouchActivity();
+                _singController.NotifyWidevineReady(expectSeekToStart: seekMs == 0 && !fallback);
+            }
+            else if (string.Equals(actionName, "spotify_error", StringComparison.OrdinalIgnoreCase))
+            {
+                string kind = ReadStr("kind") ?? "unknown";
+                string msg = ReadStr("message") ?? "";
+                AppendLog($"Spotify SDK event ({kind}): {msg}");
+            }
+            else if (string.Equals(actionName, "spotify_state", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(actionName, "spotify_clock", StringComparison.OrdinalIgnoreCase))
+            {
+                bool isStateEvent = string.Equals(actionName, "spotify_state", StringComparison.OrdinalIgnoreCase);
+                bool hasPlaying = root.TryGetProperty("playing", out JsonElement playEl)
+                    && (playEl.ValueKind == JsonValueKind.True || playEl.ValueKind == JsonValueKind.False);
+                if (hasPlaying)
                 {
                     bool playing = playEl.GetBoolean();
-                    _spotifyDucking.OnPlayerStateChanged(playing);
-                    if (playing)
+                    bool loading = root.TryGetProperty("loading", out JsonElement loadEl)
+                        && (loadEl.ValueKind == JsonValueKind.True || loadEl.ValueKind == JsonValueKind.False)
+                        && loadEl.GetBoolean();
+                    string? uri = ReadStr("uri");
+                    int posMs = root.TryGetProperty("position_ms", out JsonElement pEl) && pEl.TryGetInt32(out int pVal) ? pVal : 0;
+                    int durMs = root.TryGetProperty("duration_ms", out JsonElement dEl) && dEl.TryGetInt32(out int dVal) ? dVal : 0;
+
+                    if (_singController.IsActive)
                     {
-                        _webAppOverlay.TouchActivity();
-                        if (_recording && (_isFollowUpListening || _isThinkingListening) && !_heardSpeechInRecording)
+                        bool jumpedBack = _lastSingClockPosMs >= 0 && posMs + 50 < _lastSingClockPosMs;
+                        bool flagChanged = playing != _lastSingClockPlaying || loading != _lastSingClockLoading;
+                        bool dueHeartbeat = (DateTime.UtcNow - _lastSingClockLogUtc).TotalSeconds >= 2.0;
+                        if (isStateEvent || jumpedBack || flagChanged || dueHeartbeat)
                         {
-                            try { _recordCts?.Cancel(); } catch { }
+                            _lastSingClockLogUtc = DateTime.UtcNow;
+                            string q = ReadStr("quality") ?? "";
+                            string qPart = q.Length > 0 ? $" q={q}" : "";
+                            AppendLog($"Sing {(isStateEvent ? "state_ev" : "clock")}: playing={playing} loading={loading} pos={posMs} prevPos={_lastSingClockPosMs} dur={durMs} local={_singController.GetCurrentPositionMs():F0} back={jumpedBack}{qPart}");
+                        }
+                        _lastSingClockPosMs = posMs;
+                        _lastSingClockPlaying = playing;
+                        _lastSingClockLoading = loading;
+                    }
+
+                    _singController.UpdatePlaybackState(uri, playing, loading, posMs, durMs);
+
+                    if (isStateEvent)
+                    {
+                        _spotifyDucking.OnPlayerStateChanged(playing);
+                        if (playing)
+                        {
+                            _webAppOverlay.TouchActivity();
+                            if (_recording && (_isFollowUpListening || _isThinkingListening) && !_heardSpeechInRecording)
+                            {
+                                try { _recordCts?.Cancel(); } catch { }
+                            }
                         }
                     }
                 }
@@ -4323,7 +4710,7 @@ internal sealed class MuseTabletForm : Form
         if (_inboxOfferedThisSession) return false;
         MuseLiveLink? link = _liveLink;
         if (link is not { IsConnected: true, IsRegistered: true }) return false;
-        if (_webAppOverlay.IsOpen || _renderer.SettingsOpen || _renderer.UnoTable is not null) return false;
+        if (_webAppOverlay.IsOpen || _renderer.SettingsOpen || _renderer.UnoTable is not null || _singController.IsActive) return false;
 
         int count = link.DeviceTools.Inbox.CountActive(DateTime.UtcNow);
         if (count <= 0) return false;
@@ -4368,7 +4755,7 @@ internal sealed class MuseTabletForm : Form
 
         // Ne sonde les Google TV QUE si au moins une routine événementielle `tv_youtube` est activée !
         if (!link.DeviceTools.Routines.HasEnabledEventTrigger(MuseRoutineStore.TriggerTvYouTube)) return;
-        if (_recording || _speaking || _agentBusy || _faceDown || _webAppOverlay.IsOpen || _renderer.SettingsOpen) return;
+        if (_recording || _speaking || _agentBusy || _faceDown || _webAppOverlay.IsOpen || _renderer.SettingsOpen || _singController.IsActive) return;
         if (Interlocked.CompareExchange(ref _eventRoutinePollInProgress, 1, 0) != 0) return;
 
         _ = Task.Run(async () =>
@@ -4639,6 +5026,8 @@ internal sealed class MuseTabletForm : Form
         _webAppOverlay.Dispose();
         InterruptSpeech();
         _frameTimer.Stop();
+        _loopbackEnergy.Dispose();
+        _lyricsStore.Dispose();
         _sensors.Dispose();
         if (_liveLink is not null)
         {

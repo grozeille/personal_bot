@@ -99,6 +99,11 @@ internal sealed class MuseCanvasRenderer : IDisposable
     public string StateDirectory { get; set; } = "";
     public MuseCallState CallState { get; set; } = MuseCallState.Idle;
     public bool IsListeningActive { get; set; }
+    public bool IsSinging { get; set; }
+    public bool IsSingBuffering { get; set; }
+    public MouthOverride? SingMouthOverride { get; set; }
+    public RobotExpression? SingExpressionOverride { get; set; }
+    public string SingLyricText { get; set; } = "";
     public double TargetRms { get; set; }
     public UnoTableState? UnoTable { get; set; }
 
@@ -336,6 +341,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     }
 
     public static SKRect QuitButtonRect() => new(16f, 16f, 68f, 68f);
+    public static SKRect StopSingButtonRect() => new(108f, 16f, 224f, 68f);
     public static SKRect InboxButtonRect(int width) => new(width - 196f, 16f, width - 144f, 68f);
     public static SKRect PhotoButtonRect(int width) => new(width - 132f, 16f, width - 80f, 68f);
     public static SKRect SettingsButtonRect(int width) => new(width - 68f, 16f, width - 16f, 68f);
@@ -416,14 +422,18 @@ internal sealed class MuseCanvasRenderer : IDisposable
             DrawBobAvatar(canvas, width, height, timeSec);
         }
 
-        // Sous-titres temps réel (captions)
+        // Sous-titres temps réel (captions ou paroles karaoké pendant la chanson)
         if (!string.IsNullOrWhiteSpace(_captionText))
         {
             DrawCaptions(canvas, width, height, _captionText);
         }
-        else if (CallState != MuseCallState.Idle || !IsOnline || HasPendingAnnouncement)
+        else if (IsSinging && !string.IsNullOrWhiteSpace(SingLyricText))
         {
-            // Barre de statut discrète quand actif, en connexion ou avec une annonce orange en attente
+            DrawCaptions(canvas, width, height, SingLyricText);
+        }
+        else if (CallState != MuseCallState.Idle || !IsOnline || HasPendingAnnouncement || IsSinging)
+        {
+            // Barre de statut discrète quand actif, en connexion, en mode chanson ou avec une annonce orange en attente
             SKPaint statusPaint = HasPendingAnnouncement && CallState == MuseCallState.Idle ? _orangeStatusPaint : _mutedPaint;
             canvas.DrawText(SanitizeSingleLine(StatusText), width * 0.5f, height - 26f, SKTextAlign.Center, _statusFont, statusPaint);
         }
@@ -433,7 +443,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
 
     private void DrawEveFace(SKCanvas canvas, int width, int height, TimeSpan now, double timeSec, double dtSec)
     {
-        bool active = CallState is MuseCallState.Listening or MuseCallState.Working or MuseCallState.Speaking or MuseCallState.Connecting;
+        bool active = IsSinging || CallState is MuseCallState.Listening or MuseCallState.Working or MuseCallState.Speaking or MuseCallState.Connecting;
         bool pendingOrange = HasPendingAnnouncement && CallState == MuseCallState.Idle && !_faceDown && !_ambientDark;
         if (active || pendingOrange)
         {
@@ -451,7 +461,9 @@ internal sealed class MuseCanvasRenderer : IDisposable
                     MuseCallState.Working => RobotExpression.Thinking,
                     MuseCallState.Connecting => RobotExpression.Thinking,
                     MuseCallState.Error => RobotExpression.Shocked,
-                    _ => DateTime.UtcNow < HappyUntilUtc ? RobotExpression.Happy : ExpressionController.DefaultFor(DateTime.Now),
+                    _ => IsSinging && SingExpressionOverride is { } singExpr
+                        ? singExpr
+                        : (DateTime.UtcNow < HappyUntilUtc ? RobotExpression.Happy : ExpressionController.DefaultFor(DateTime.Now)),
                 };
             if (desired != _lastAutomaticExpr || (_expression.Current != desired && _sleep.IsAwake && _expression.Current != RobotExpression.Tired))
             {
@@ -535,11 +547,18 @@ internal sealed class MuseCanvasRenderer : IDisposable
             _expression.SetExpression(RobotExpression.Sleep, now);
         }
 
-        // Bouche synchronisée sur la voix RMS de Bob quand il parle
-        if (mouthOverride is null && _sleep.IsAwake && CallState == MuseCallState.Speaking)
+        // Bouche synchronisée sur la voix RMS de Bob quand il parle, ou sur la chanson « La Patate »
+        if (mouthOverride is null && _sleep.IsAwake)
         {
-            double mouthOpen = Math.Clamp(0.22 + _smoothRms * 1.15, 0.15, 1.0);
-            mouthOverride = new MouthOverride(RobotExpression.Laugh, mouthOpen);
+            if (CallState == MuseCallState.Speaking)
+            {
+                double mouthOpen = Math.Clamp(0.22 + _smoothRms * 1.15, 0.15, 1.0);
+                mouthOverride = new MouthOverride(RobotExpression.Laugh, mouthOpen);
+            }
+            else if (IsSinging && SingMouthOverride is { } singMouth)
+            {
+                mouthOverride = singMouth;
+            }
         }
 
         bool showListeningGlow = CallState == MuseCallState.Listening || IsListeningActive;
@@ -876,6 +895,17 @@ internal sealed class MuseCanvasRenderer : IDisposable
             IsAntialias = true,
         };
         canvas.DrawCircle(quit.Right + 16f, quit.MidY, 5.5f, dotPaint);
+
+        // Bouton contextuel « Arrêter » quand Patate chante en arrière-plan Spotify
+        if (IsPaired && !HasOverlayImage && IsSinging)
+        {
+            SKRect stopBtn = StopSingButtonRect();
+            using var stopBg = new SKPaint { Color = new SKColor(185, 58, 68, 225), IsAntialias = true };
+            canvas.DrawRoundRect(stopBtn, 14f, 14f, stopBg);
+            using var stopIcon = new SKPaint { Color = SKColors.White, Style = SKPaintStyle.Fill, IsAntialias = true };
+            canvas.DrawRoundRect(new SKRect(stopBtn.Left + 16f, stopBtn.MidY - 7f, stopBtn.Left + 30f, stopBtn.MidY + 7f), 2.5f, 2.5f, stopIcon);
+            canvas.DrawText("Arrêter", stopBtn.Left + 40f, stopBtn.MidY + 5f, SKTextAlign.Left, _smallFont, _whitePaint);
+        }
 
         // Bouton contextuel « Fermer / Ranger Uno » + bouton « Imprimer » sur une image plein écran
         if (HasOverlayImage || UnoTable is not null)
