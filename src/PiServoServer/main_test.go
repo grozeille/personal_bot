@@ -6,18 +6,18 @@ import (
 	"time"
 )
 
-func TestAxisLimitsPan90Tilt66_45(t *testing.T) {
+func TestAxisLimitsPan90Tilt24_90(t *testing.T) {
 	if got := clamp("yaw", 120); got != 90 {
 		t.Fatalf("yaw clamp = %v, want 90", got)
 	}
 	if got := clamp("yaw", -120); got != -90 {
 		t.Fatalf("yaw clamp = %v, want -90", got)
 	}
-	if got := clamp("pitch", 200); got != 45 {
-		t.Fatalf("pitch clamp = %v, want 45", got)
+	if got := clamp("pitch", 200); got != 90 {
+		t.Fatalf("pitch clamp = %v, want 90", got)
 	}
-	if got := clamp("pitch", -200); got != -66 {
-		t.Fatalf("pitch clamp = %v, want -66", got)
+	if got := clamp("pitch", -200); got != 24 {
+		t.Fatalf("pitch clamp = %v, want 24", got)
 	}
 }
 
@@ -101,9 +101,13 @@ func TestPulseConversionCentreEtLimites(t *testing.T) {
 	if counts := pulseCounts(panCfg, 90); counts != 512 {
 		t.Fatalf("pan +90 counts=%d, want 512 (2500 µs)", counts)
 	}
-	// Tilt +45° : 1500 + 45 * 11,111 ≈ 2000 µs -> 410 counts.
-	if counts := pulseCounts(tiltCfg, 45); counts != 410 {
-		t.Fatalf("tilt +45 counts=%d, want 410 (2000 µs)", counts)
+	// Tilt v1 calibré à l'accéléromètre (0° = horizon ~482 µs, 11,48 µs/°) :
+	// +45° ≈ 999 µs -> 205 counts, +90° (plafond) ≈ 1515 µs -> 310 counts.
+	if counts := pulseCounts(tiltCfg, 45); counts != 205 {
+		t.Fatalf("tilt +45 counts=%d, want 205 (~999 µs)", counts)
+	}
+	if counts := pulseCounts(tiltCfg, 90); counts != 310 {
+		t.Fatalf("tilt +90 counts=%d, want 310 (~1515 µs)", counts)
 	}
 	_ = time.Millisecond // tickInterval déjà couvert indirectement
 }
@@ -282,8 +286,8 @@ func TestFullSweepMaxToMinMaxAllAxes(t *testing.T) {
 	}
 
 	for _, ax := range axes {
-		pos, vel, acc := 0.0, 0.0, 0.0
-		waypoints := []float64{ax.max, ax.min, ax.max, 0.0}
+		pos, vel, acc := 0.5*(ax.min+ax.max), 0.0, 0.0
+		waypoints := []float64{ax.max, ax.min, ax.max, pos}
 		for _, target := range waypoints {
 			prevPos := pos
 			prevVel := vel

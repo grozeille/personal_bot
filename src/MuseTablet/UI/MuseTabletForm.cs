@@ -1778,7 +1778,7 @@ internal sealed class MuseTabletForm : Form
                 TestHeadServerInBackground();
                 break;
             case SettingsHitKind.HeadGoRest:
-                SendHeadQuickActionInBackground("Repos (-45°)", head => head.SendSleepModeAsync(false, _appCts.Token));
+                SendHeadQuickActionInBackground("Repos (+45°)", head => head.SendSleepModeAsync(false, _appCts.Token));
                 break;
             case SettingsHitKind.HeadGoSleep:
                 SendHeadQuickActionInBackground("Dormir (OFF)", head => head.SendSleepModeAsync(true, _appCts.Token));
@@ -4663,7 +4663,7 @@ internal sealed class MuseTabletForm : Form
         {
             try
             {
-                MuseSpeakerLookResult? lookRes = await MuseFaceFramer.LookAtSpeakerAsync(head, _appCts.Token, msg => Ui(() => AppendLog(msg))).ConfigureAwait(false);
+                MuseSpeakerLookResult? lookRes = await MuseFaceFramer.LookAtSpeakerAsync(head, _appCts.Token, msg => Ui(() => AppendLog(msg)), adjustPitch: true).ConfigureAwait(false);
                 if (lookRes is { FoundFace: true, FaceJpegBytes.Length: > 0 })
                 {
                     SetPendingSpeakerFace(lookRes.FaceJpegBytes);

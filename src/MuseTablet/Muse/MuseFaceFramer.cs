@@ -55,6 +55,8 @@ internal sealed class MuseFaceFramingController
     public const double MaxYawDeg = 90.0;
     public const double MinPitchDeg = MuseHeadController.MinGesturePitchDeg;
     public const double MaxPitchDeg = MuseHeadController.MaxPitchDeg;
+    public const double SearchLowPitchDeg = MuseHeadController.ActiveRestPitchDeg; // +45° : enfant / adulte assis
+    public const double SearchHighPitchDeg = 68.0;                                 // +68° : adulte debout (sous le plafond +90°)
 
     private static readonly double[] SweepWaypoints = { -35.0, 35.0, -65.0, 65.0, 0.0 };
 
@@ -62,7 +64,7 @@ internal sealed class MuseFaceFramingController
     private readonly double _yawSign;
     private readonly double _pitchSign;
     private readonly bool _adjustPitch;
-    private readonly double[] _sweepWaypoints;
+    private readonly (double Yaw, double? Pitch)[] _sweepPoses;
     private readonly double _centerToleranceX;
     private readonly double _centerToleranceY;
     private readonly int _minCenteredFrames;
@@ -100,7 +102,8 @@ internal sealed class MuseFaceFramingController
         double? stableHoldMs = null,
         double? maxFramingMs = null,
         bool stopAfterSweepExhausted = false,
-        int minNoFaceFramesBeforeSweep = 1)
+        int minNoFaceFramesBeforeSweep = 1,
+        (double Yaw, double? Pitch)[]? sweepPoses = null)
     {
         _headConnected = headConnected;
         CurrentYaw = Math.Clamp(initialYaw, MinYawDeg, MaxYawDeg);
@@ -109,7 +112,17 @@ internal sealed class MuseFaceFramingController
         _yawSign = yawSignOverride ?? ReadSignEnv("MUSE_FACE_FRAME_YAW_SIGN", -1.0);
         _pitchSign = pitchSignOverride ?? ReadSignEnv("MUSE_FACE_FRAME_PITCH_SIGN", -1.0);
         _adjustPitch = adjustPitch;
-        _sweepWaypoints = sweepWaypoints is { Length: > 0 } ? sweepWaypoints : SweepWaypoints;
+        if (sweepPoses is { Length: > 0 })
+        {
+            _sweepPoses = sweepPoses;
+        }
+        else
+        {
+            double[] yaws = sweepWaypoints is { Length: > 0 } ? sweepWaypoints : SweepWaypoints;
+            _sweepPoses = yaws
+                .Select(y => (y, _adjustPitch ? (double?)SearchLowPitchDeg : null))
+                .ToArray();
+        }
         _centerToleranceX = centerToleranceX ?? CenterToleranceX;
         _centerToleranceY = centerToleranceY ?? CenterToleranceY;
         _minCenteredFrames = minCenteredFrames ?? MinCenteredFrames;
@@ -148,15 +161,32 @@ internal sealed class MuseFaceFramingController
         return Math.Clamp(HeadroomMarginNorm + eyeBelowHairNorm, 0.24, 0.36);
     }
 
+    /// <summary>
+    /// Balayage serpentin sur 2 hauteurs : bas gauche → bas droite → haut droite → haut gauche,
+    /// puis retour propre au repos actif (0°, -45°). Évite de regarder la table ou le plafond.
+    /// </summary>
+    internal static (double Yaw, double? Pitch)[] BuildTwoRowSweepWaypoints(double yawSpan = 40.0)
+    {
+        double span = Math.Clamp(Math.Abs(yawSpan), 15.0, 75.0);
+        return new (double Yaw, double? Pitch)[]
+        {
+            ( span, SearchLowPitchDeg),
+            (-span, SearchLowPitchDeg),
+            (-span, SearchHighPitchDeg),
+            ( span, SearchHighPitchDeg),
+            ( 0.0,  SearchLowPitchDeg),
+        };
+    }
+
     internal static double EstimateServoSettleMs(double deltaYawDeg, double deltaPitchDeg)
     {
         double absDelta = Math.Max(Math.Abs(deltaYawDeg), Math.Abs(deltaPitchDeg));
-        if (absDelta < 0.5) return 260.0;
+        if (absDelta < 0.5) return 280.0;
         // PiServoServer stepAxis freine en exponentielle vLin = 4.2 * dist jusqu'à 0.25°
-        // (+ rampe/croisière + latence pipeline caméra ~220 ms)
+        // (+ rampe/croisière + stabilisation pince Ulanzi & purge des frames floues ~400 ms).
         double tailMs = Math.Log(Math.Max(absDelta, 0.5) / 0.25) / 4.2 * 1000.0;
         double cruiseMs = Math.Max(Math.Abs(deltaYawDeg) / 110.0, Math.Abs(deltaPitchDeg) / 90.0) * 1000.0;
-        return Math.Clamp(220.0 + tailMs + cruiseMs * 0.5, 550.0, 1650.0);
+        return Math.Clamp(400.0 + tailMs + cruiseMs * 0.5, 650.0, 2200.0);
     }
 
     public MuseFaceFramingStep Update(
@@ -245,7 +275,7 @@ internal sealed class MuseFaceFramingController
             if (_headConnected
                 && elapsedMs >= NoFaceSweepDelayMs
                 && _noFaceCount >= _minNoFaceFramesBeforeSweep
-                && _sweepIdx < _sweepWaypoints.Length)
+                && _sweepIdx < _sweepPoses.Length)
             {
                 bool readyToSweep = _sweepIdx == 0
                     ? (_lastCmdUtc == DateTime.MinValue || nowUtc >= _lastCmdUtc.AddMilliseconds(CommandCooldownMs))
@@ -254,9 +284,10 @@ internal sealed class MuseFaceFramingController
                 {
                     double prevYaw = CurrentYaw;
                     double prevPitch = CurrentPitch;
-                    double nextYaw = Math.Clamp(_sweepWaypoints[_sweepIdx++], MinYawDeg, MaxYawDeg);
-                    double nextPitch = _adjustPitch
-                        ? Math.Clamp(MuseHeadController.ActiveRestPitchDeg, MinPitchDeg, MaxPitchDeg)
+                    (double targetYaw, double? targetPitch) = _sweepPoses[_sweepIdx++];
+                    double nextYaw = Math.Clamp(targetYaw, MinYawDeg, MaxYawDeg);
+                    double nextPitch = _adjustPitch && targetPitch.HasValue
+                        ? Math.Clamp(targetPitch.Value, MinPitchDeg, MaxPitchDeg)
                         : CurrentPitch;
                     double deltaYaw = Math.Abs(nextYaw - prevYaw);
                     settleDelayMs = EstimateServoSettleMs(deltaYaw, _adjustPitch ? nextPitch - prevPitch : 0.0);
@@ -266,9 +297,9 @@ internal sealed class MuseFaceFramingController
                     movePitch = _adjustPitch ? nextPitch : null;
                     _lastCmdUtc = nowUtc;
                     _nextTrackCmdUtc = nowUtc.AddMilliseconds(CommandCooldownMs);
-                    _nextSweepCmdUtc = nowUtc.AddMilliseconds(Math.Max(SweepStopHoldMs, settleDelayMs + 350.0));
+                    _nextSweepCmdUtc = nowUtc.AddMilliseconds(Math.Max(SweepStopHoldMs, settleDelayMs + 400.0));
                     _noFaceCount = 0;
-                    if (_stopAfterSweepExhausted && _sweepIdx >= _sweepWaypoints.Length)
+                    if (_stopAfterSweepExhausted && _sweepIdx >= _sweepPoses.Length)
                     {
                         return new MuseFaceFramingStep(true, false, moveYaw, movePitch, false, settleDelayMs);
                     }
@@ -463,9 +494,15 @@ internal static class MuseFaceFramer
                 try { await source.SetFormatAsync(bestFormat).AsTask(linkedCt).ConfigureAwait(false); } catch { }
             }
 
+            (double Yaw, double? Pitch)[]? sweepPoses = adjustPitch
+                ? MuseFaceFramingController.BuildTwoRowSweepWaypoints(wideSweep ? 55.0 : 40.0)
+                : null;
             double[] sweep = wideSweep
                 ? MuseFaceFramingController.BuildWideSweepWaypoints(initialPose.Yaw)
                 : MuseFaceFramingController.BuildReducedSweepWaypoints(initialPose.Yaw);
+            string sweepDesc = sweepPoses is not null
+                ? string.Join(",", sweepPoses.Select(p => $"({p.Yaw:F0},{p.Pitch:F0})"))
+                : string.Join(",", sweep.Select(v => v.ToString("F0", CultureInfo.InvariantCulture)));
             MediaFrameFormat? activeFmt = source.CurrentFormat ?? bestFormat;
             double activeFps = activeFmt?.FrameRate is { Denominator: > 0 }
                 ? (double)activeFmt.FrameRate.Numerator / activeFmt.FrameRate.Denominator
@@ -479,7 +516,7 @@ internal static class MuseFaceFramer
                 activeFps,
                 initialPose.Yaw,
                 initialPose.Pitch,
-                string.Join(",", sweep.Select(v => v.ToString("F0", CultureInfo.InvariantCulture)))));
+                sweepDesc));
 
             using MediaFrameReader reader = await capture.CreateFrameReaderAsync(source, MediaEncodingSubtypes.Bgra8)
                 .AsTask(linkedCt).ConfigureAwait(false);
@@ -554,9 +591,10 @@ internal static class MuseFaceFramer
                         centerToleranceY: adjustPitch ? 0.10 : null,
                         minCenteredFrames: 1,
                         stableHoldMs: 0.0,
-                        maxFramingMs: wideSweep ? 11500.0 : 8500.0,
+                        maxFramingMs: wideSweep ? 16000.0 : 14500.0,
                         stopAfterSweepExhausted: true,
-                        minNoFaceFramesBeforeSweep: 2);
+                        minNoFaceFramesBeforeSweep: 2,
+                        sweepPoses: sweepPoses);
 
                     var sw = Stopwatch.StartNew();
                     IReadOnlyList<DetectedFace> faces = detector.DetectFromBgra(pixels, w, h);
@@ -647,7 +685,7 @@ internal static class MuseFaceFramer
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(linkedCt);
-                timeout.CancelAfter(TimeSpan.FromMilliseconds(wideSweep ? 14500.0 : 11500.0));
+                timeout.CancelAfter(TimeSpan.FromMilliseconds(wideSweep ? 19000.0 : 17500.0));
                 using var reg = timeout.Token.Register(() => tcs.TrySetCanceled(timeout.Token));
                 foundFace = await tcs.Task.ConfigureAwait(false);
             }

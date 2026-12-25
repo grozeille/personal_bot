@@ -937,7 +937,7 @@ internal sealed class MuseSettingsPanel : IDisposable
 
         canvas.DrawRoundRect(restBtn, 12f, 12f, _onBgPaint);
         canvas.DrawRoundRect(restBtn, 12f, 12f, _onBorderPaint);
-        canvas.DrawText("Repos (-45°)", restBtn.MidX, restBtn.MidY + 6f, SKTextAlign.Center, _itemFont, _whitePaint);
+        canvas.DrawText("Repos (+45°)", restBtn.MidX, restBtn.MidY + 6f, SKTextAlign.Center, _itemFont, _whitePaint);
 
         canvas.DrawRoundRect(sleepBtn, 12f, 12f, _activeBgPaint);
         canvas.DrawRoundRect(sleepBtn, 12f, 12f, _activeBorderPaint);

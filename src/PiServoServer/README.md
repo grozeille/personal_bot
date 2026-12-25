@@ -12,7 +12,7 @@ via un PCA9685 I2C (`/dev/i2c-1`, adresse 0x40) sous Linux. Hors Linux
 | Axe | Limite | Canal PCA9685 actuel | Calibration mesurée au banc |
 |---|---|---|---|
 | Pan (yaw, gauche/droite) | **±90°** | **1** (MG996R) | 1500 µs = centre, ~11,1 µs/° |
-| Tilt (pitch, haut/bas) | **-66°..+45°** *(contact table à -69° + marge 3°)* | **2** (MG996R temporaire ; RDS3218 à remonter ici) | 1500 µs = centre, ~11,1 µs/° (MG) |
+| Tilt (pitch, haut/bas) | **+24°..+90°** *(0° = horizon, contact table à +21° + marge 3° ; calibré accéléromètre)* | **2** (MG996R temporaire ; RDS3218 à remonter ici) | 482 µs = horizon, 11,48 µs/° (v1) |
 | Roll | ±30° | aucun (non affecté pour l'instant) | — |
 
 Le RDS3218 (270°, 500–2500 µs, 7,41 µs/°, vérifié au banc) est pour

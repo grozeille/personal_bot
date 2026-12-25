@@ -2311,7 +2311,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["optional"] = new Dictionary<string, object?>
                         {
                             ["yaw"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Horizontal turn in degrees (positive=left from the robot's perspective, negative=right)." },
-                            ["pitch"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Vertical nod OFFSET in degrees from the active rest posture (pitch -45): omit or 0 = stay at active rest, negative = tilt down/forward from there, positive = tilt up/back. To sleep (lower and relax motors), use head.gesture sleep instead." },
+                            ["pitch"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Vertical nod OFFSET in degrees from the active rest posture (pitch +45, 0=horizon, +90=ceiling): omit or 0 = stay at active rest, negative = tilt down/forward from there, positive = tilt up/back. To sleep (lower and relax motors), use head.gesture sleep instead." },
                             ["roll"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Side head tilt in degrees (positive=tilt to the robot's right, negative=left)." },
                         },
                         ["timeout_ms"] = 5000,

@@ -99,7 +99,7 @@ public class MuseFaceFramingTests
     public void FaceFramingController_CentersOffsetFace_AndWaitsForStableHold()
     {
         DateTime t0 = new(2026, 12, 22, 10, 0, 0, DateTimeKind.Utc);
-        var ctrl = new MuseFaceFramingController(headConnected: true, initialYaw: 0.0, initialPitch: 20.0, startedUtc: t0, yawSignOverride: -1.0, pitchSignOverride: -1.0);
+        var ctrl = new MuseFaceFramingController(headConnected: true, initialYaw: 0.0, initialPitch: 60.0, startedUtc: t0, yawSignOverride: -1.0, pitchSignOverride: -1.0);
 
         // Visage à droite (errX > 0 => -yaw) et trop haut (errY < 0 => +pitch)
         var offsetFace = new[] { new DetectedFace(700, 100, 120, 140, 0.95f, 740, 160, 780, 160, 760, 190) };
@@ -109,7 +109,7 @@ public class MuseFaceFramingTests
         Assert.NotNull(step1.MoveYaw);
         Assert.NotNull(step1.MovePitch);
         Assert.True(step1.MoveYaw!.Value < 0.0);
-        Assert.True(step1.MovePitch!.Value > 20.0);
+        Assert.True(step1.MovePitch!.Value > 60.0);
         Assert.True(step1.SettleDelayMs >= 260.0);
         Assert.InRange(step1.MoveYaw.Value, MuseFaceFramingController.MinYawDeg, MuseFaceFramingController.MaxYawDeg);
         Assert.InRange(step1.MovePitch.Value, MuseFaceFramingController.MinPitchDeg, MuseFaceFramingController.MaxPitchDeg);
@@ -144,18 +144,18 @@ public class MuseFaceFramingTests
         Assert.InRange(tyLarge, 0.24, 0.36);
         Assert.True(tyLarge > tyMed && tyMed > tySmall);
 
-        // Visage vu à (x=0.89, y=0.54) depuis (yaw=-35, pitch=20) : doit produire un grand saut prédictif
+        // Visage vu à (x=0.89, y=0.54) depuis (yaw=-35, pitch=+70) : doit produire un grand saut prédictif
         // puis bloquer les nouvelles commandes pendant SettleDelayMs
         DateTime t0 = new(2026, 12, 22, 10, 0, 0, DateTimeKind.Utc);
-        var ctrl = new MuseFaceFramingController(headConnected: true, initialYaw: -35.0, initialPitch: 20.0, startedUtc: t0, yawSignOverride: -1.0, pitchSignOverride: -1.0);
+        var ctrl = new MuseFaceFramingController(headConnected: true, initialYaw: -35.0, initialPitch: 70.0, startedUtc: t0, yawSignOverride: -1.0, pitchSignOverride: -1.0);
         var offRightLow = new[] { new DetectedFace(1040, 417.6f, 200, 240, 0.92f, 1110, 518.4f, 1168.4f, 518.4f, 1139.2f, 566.4f) };
 
         MuseFaceFramingStep jump = ctrl.Update(t0.AddMilliseconds(100), 1280, 960, offRightLow);
         Assert.NotNull(jump.MoveYaw);
         Assert.NotNull(jump.MovePitch);
         Assert.InRange(jump.MoveYaw!.Value - (-35.0), -22.0, -18.0);
-        Assert.InRange(jump.MovePitch!.Value - 20.0, -12.0, -8.0);
-        Assert.InRange(jump.SettleDelayMs, 900.0, 1650.0);
+        Assert.InRange(jump.MovePitch!.Value - 70.0, -12.0, -8.0);
+        Assert.InRange(jump.SettleDelayMs, 900.0, 2200.0);
 
         // Pendant que le servo freine en courbe exponentielle (500 ms plus tard), aucune seconde commande ne doit s'empiler
         MuseFaceFramingStep midMotion = ctrl.Update(t0.AddMilliseconds(600), 1280, 960, offRightLow);
@@ -313,18 +313,18 @@ public class MuseFaceFramingTests
         Assert.True(MuseHeadController.TryGetGesture("nod_yes", out MuseHeadGesture nod));
         await head.SendMovesAsync(nod.MovesJson, gestureName: nod.Name);
         Assert.Equal(new[] { -35.0, -35.0, -35.0, -35.0, -35.0 }, ReadAxis(sentLines[^1], "yaw"));
-        // Depuis -45°, nod_yes inverse automatiquement son sens vertical pour lever la tête en premier (marge table).
-        Assert.Equal(new[] { -45.0, -36.0, -45.0, -36.0, -45.0 }, ReadAxis(sentLines[^1], "pitch"));
+        // Depuis +45°, nod_yes inverse automatiquement son sens vertical pour lever la tête en premier (marge table).
+        Assert.Equal(new[] { 45.0, 54.0, 45.0, 54.0, 45.0 }, ReadAxis(sentLines[^1], "pitch"));
 
-        // Depuis une posture basse (-50°), nod_yes reste >= -50° et lève doucement de 9°.
-        head.GestureAnchorPitchDeg = -50.0;
+        // Depuis une posture basse (+40°), nod_yes reste >= +40° et lève doucement de 9°.
+        head.GestureAnchorPitchDeg = 40.0;
         await head.SendMovesAsync(nod.MovesJson, gestureName: nod.Name);
-        Assert.Equal(new[] { -50.0, -41.0, -50.0, -41.0, -50.0 }, ReadAxis(sentLines[^1], "pitch"));
+        Assert.Equal(new[] { 40.0, 49.0, 40.0, 49.0, 40.0 }, ReadAxis(sentLines[^1], "pitch"));
 
-        // Depuis une posture haute (-20°), nod_yes hoche normalement vers le bas (-20° -> -29°).
-        head.GestureAnchorPitchDeg = -20.0;
+        // Depuis une posture haute (+70°), nod_yes hoche normalement vers le bas (+70° -> +61°).
+        head.GestureAnchorPitchDeg = 70.0;
         await head.SendMovesAsync(nod.MovesJson, gestureName: nod.Name);
-        Assert.Equal(new[] { -20.0, -29.0, -20.0, -29.0, -20.0 }, ReadAxis(sentLines[^1], "pitch"));
+        Assert.Equal(new[] { 70.0, 61.0, 70.0, 61.0, 70.0 }, ReadAxis(sentLines[^1], "pitch"));
         head.GestureAnchorPitchDeg = MuseHeadController.ActiveRestPitchDeg;
 
         Assert.True(MuseHeadController.TryGetGesture("shake_no", out MuseHeadGesture shake));
@@ -332,11 +332,11 @@ public class MuseFaceFramingTests
         Assert.Equal(new[] { -35.0, -44.0, -26.0, -44.0, -26.0, -35.0 }, ReadAxis(sentLines[^1], "yaw"));
 
         head.GestureAnchorYawDeg = 80.0;
-        head.GestureAnchorPitchDeg = 12.0;
+        head.GestureAnchorPitchDeg = 68.0;
         Assert.True(MuseHeadController.TryGetGesture("look_away_shy", out MuseHeadGesture shy));
         await head.SendMovesAsync(shy.MovesJson);
         Assert.Equal(new[] { 80.0, 90.0, 90.0, 80.0 }, ReadAxis(sentLines[^1], "yaw"));
-        Assert.Equal(new[] { 12.0, 22.0, 22.0, 12.0 }, ReadAxis(sentLines[^1], "pitch"));
+        Assert.Equal(new[] { 68.0, 78.0, 78.0, 68.0 }, ReadAxis(sentLines[^1], "pitch"));
 
         using JsonDocument sleepParams = JsonDocument.Parse("{\"gesture\":\"sleep\"}");
         Dictionary<string, object?>? res = await tools.TryExecuteAsync("head.gesture", sleepParams.RootElement, CancellationToken.None);
@@ -420,20 +420,20 @@ public class MuseFaceFramingTests
         Assert.Equal(-40.0, s1.MoveYaw);
         Assert.False(s1.ShouldCapture);
 
-        MuseFaceFramingStep s2 = sweepCtrl.Update(t0.AddMilliseconds(2400), 640, 480, noFaces);
+        MuseFaceFramingStep s2 = sweepCtrl.Update(t0.AddMilliseconds(3000), 640, 480, noFaces);
         Assert.Equal(40.0, s2.MoveYaw);
         Assert.False(s2.ShouldCapture);
 
-        MuseFaceFramingStep s3 = sweepCtrl.Update(t0.AddMilliseconds(4600), 640, 480, noFaces);
+        MuseFaceFramingStep s3 = sweepCtrl.Update(t0.AddMilliseconds(5700), 640, 480, noFaces);
         Assert.Equal(0.0, s3.MoveYaw);
         Assert.True(s3.ShouldCapture);
         Assert.False(s3.FaceFramed);
 
-        // Départ décalé (yaw=-35, pitch=12) : le balayage préserve le pitch et revient à -35°
+        // Départ décalé (yaw=-35, pitch=70) : le balayage préserve le pitch et revient à -35°
         var offsetSweepCtrl = new MuseFaceFramingController(
             headConnected: true,
             initialYaw: -35.0,
-            initialPitch: 12.0,
+            initialPitch: 70.0,
             startedUtc: t0,
             adjustPitch: false,
             sweepWaypoints: MuseFaceFramingController.BuildReducedSweepWaypoints(-35.0),
@@ -445,21 +445,21 @@ public class MuseFaceFramingTests
         MuseFaceFramingStep os1 = offsetSweepCtrl.Update(t0.AddMilliseconds(300), 640, 480, noFaces);
         Assert.Equal(0.0, os1.MoveYaw);
         Assert.Null(os1.MovePitch);
-        Assert.Equal(12.0, offsetSweepCtrl.CurrentPitch);
-        MuseFaceFramingStep os2 = offsetSweepCtrl.Update(t0.AddMilliseconds(2400), 640, 480, noFaces);
+        Assert.Equal(70.0, offsetSweepCtrl.CurrentPitch);
+        MuseFaceFramingStep os2 = offsetSweepCtrl.Update(t0.AddMilliseconds(3000), 640, 480, noFaces);
         Assert.Equal(40.0, os2.MoveYaw);
         Assert.Null(os2.MovePitch);
-        MuseFaceFramingStep os3 = offsetSweepCtrl.Update(t0.AddMilliseconds(4600), 640, 480, noFaces);
+        MuseFaceFramingStep os3 = offsetSweepCtrl.Update(t0.AddMilliseconds(5700), 640, 480, noFaces);
         Assert.Equal(-35.0, os3.MoveYaw);
         Assert.Null(os3.MovePitch);
-        Assert.Equal(12.0, offsetSweepCtrl.CurrentPitch);
+        Assert.Equal(70.0, offsetSweepCtrl.CurrentPitch);
         Assert.True(os3.ShouldCapture);
 
         // minNoFaceFramesBeforeSweep=2 : une seule frame sans visage ne déclenche PAS encore le balayage.
         var retryCtrl = new MuseFaceFramingController(
             headConnected: true,
             initialYaw: -40.0,
-            initialPitch: -45.0,
+            initialPitch: 45.0,
             startedUtc: t0,
             adjustPitch: false,
             sweepWaypoints: MuseFaceFramingController.BuildReducedSweepWaypoints(-40.0),
@@ -470,6 +470,17 @@ public class MuseFaceFramingTests
         Assert.Null(r1.MoveYaw);
         MuseFaceFramingStep r2 = retryCtrl.Update(t0.AddMilliseconds(1000), 640, 480, noFaces);
         Assert.Equal(0.0, r2.MoveYaw);
+
+        // Balayage serpentin 2 lignes : bas gauche -> bas droite -> haut droite -> haut gauche -> retour repos actif.
+        var twoRow = MuseFaceFramingController.BuildTwoRowSweepWaypoints(40.0);
+        Assert.Equal(new (double, double?)[]
+        {
+            ( 40.0, 45.0),
+            (-40.0, 45.0),
+            (-40.0, 68.0),
+            ( 40.0, 68.0),
+            (  0.0, 45.0),
+        }, twoRow);
     }
 
     [Fact]
@@ -489,7 +500,7 @@ public class MuseFaceFramingTests
         var tools = new MuseDeviceTools(
             headController: head,
             framedCameraCapturer: (facing, _, _) => Task.FromResult<MuseCameraCaptureResult?>(new MuseCameraCaptureResult(
-                dummyJpeg, facing, "FramedCam", FaceFramed: true, FacesCount: 1, HeadConnected: true, FinalYaw: -42.5, FinalPitch: 18.0)));
+                dummyJpeg, facing, "FramedCam", FaceFramed: true, FacesCount: 1, HeadConnected: true, FinalYaw: -42.5, FinalPitch: 72.0)));
 
         using JsonDocument moveParams = JsonDocument.Parse("{\"yaw\":-28}");
         Dictionary<string, object?>? moveRes = await tools.TryExecuteAsync("head.move", moveParams.RootElement, CancellationToken.None);
@@ -503,7 +514,7 @@ public class MuseFaceFramingTests
         Assert.NotNull(capRes);
         Assert.Equal(true, capRes["ok"]);
         Assert.Equal(-42.5, tools.Head.GestureAnchorYawDeg);
-        Assert.Equal(18.0, tools.Head.GestureAnchorPitchDeg);
+        Assert.Equal(72.0, tools.Head.GestureAnchorPitchDeg);
     }
 
     [Fact]

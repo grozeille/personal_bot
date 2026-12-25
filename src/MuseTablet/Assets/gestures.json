@@ -14,7 +14,7 @@
     },
     "sleep": {
       "expression": "sleep",
-      "intent": "Je m'endors : descente douce vers -66° puis coupure PWM (FULL_OFF)",
+      "intent": "Je m'endors : descente douce vers +24° puis coupure PWM (FULL_OFF)",
       "moves": [
         { "yaw": 0, "pitch": 0, "roll": 0, "t": 0 },
         { "yaw": 0, "pitch": 15, "roll": 0, "t": 700 },
@@ -23,7 +23,7 @@
     },
     "wake_up": {
       "expression": "happy",
-      "intent": "Je me reveille : du sommeil (-66°) vers le repos actif (-45°)",
+      "intent": "Je me reveille : du sommeil (+24°) vers le repos actif (+45°)",
       "sound": { "name": "reveil", "at_ms": 0 },
       "moves": [
         { "yaw": 0, "pitch": 21, "roll": 0, "t": 0 },

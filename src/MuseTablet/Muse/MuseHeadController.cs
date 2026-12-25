@@ -36,23 +36,23 @@ internal sealed class MuseHeadController
 
     /// <summary>
     /// Limites de sécurité absolues du Tilt (synchronisées avec PiServoServer).
-    /// Contact table mesuré à -69° + marge de sécurité de 3° → MinPitchDeg = -66°.
-    /// Les gestes et le suivi visage gardent une marge élargie (MinGesturePitchDeg = -50°,
+    /// Aligné sur le repère physique réel à l'accéléromètre (0° = horizon, +90° = plafond).
+    /// Contact table mesuré à ~+21° + marge de sécurité de 3° → MinPitchDeg = +24°.
+    /// Les gestes et le suivi visage gardent une marge élargie (MinGesturePitchDeg = +40°,
     /// soit 19° au-dessus de la table) pour éviter tout contact dû à l'inertie de la pince.
     /// </summary>
-    public const double MinPitchDeg = -66.0;
-    public const double MinGesturePitchDeg = -50.0;
-    public const double MaxPitchDeg = 45.0;
+    public const double MinPitchDeg = 24.0;
+    public const double MinGesturePitchDeg = 40.0;
+    public const double MaxPitchDeg = 90.0;
 
     /// <summary>
-    /// Posture de repos actif du cou réel : pitch -45° (définie après calibration
-    /// de la pince Ulanzi ST-29). Les gestes de la bibliothèque sont écrits
-    /// **relativement à ce repos**, avec un pitch positif = inclinaison vers l'avant
-    /// (acquiescement) ; à l'envoi, chaque pitch de geste est donc converti en
-    /// pitch absolu du protocole (positif = vers le haut) : envoyé = anchorPitchDeg − geste.
+    /// Posture de repos actif du cou réel : pitch +45° (0° = horizon, +90° = plafond).
+    /// Les gestes de la bibliothèque sont écrits **relativement à ce repos**, avec un pitch
+    /// positif = inclinaison vers l'avant (acquiescement) ; à l'envoi, chaque pitch de geste
+    /// est donc converti en pitch absolu du protocole (positif = vers le haut) : envoyé = anchorPitchDeg − geste.
     /// Le yaw et le roll sont transmis tels quels. `head.move` reste absolu.
     /// </summary>
-    public const double ActiveRestPitchDeg = -45.0;
+    public const double ActiveRestPitchDeg = 45.0;
 
     private static readonly Lazy<Dictionary<string, MuseHeadGesture>> EmbeddedGestures = new(LoadEmbeddedGestures);
 

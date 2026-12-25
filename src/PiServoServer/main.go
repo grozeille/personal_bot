@@ -29,12 +29,12 @@ type keyframe struct {
 
 type limits struct{ Min, Max float64 }
 
-// Limites de sécurité du cou réel :
-// Pan (gauche/droite) ±90°, Tilt (haut/bas) -66°..+45° (contact table mesuré à -69° + 3° de marge),
-// Roll ±30° (aucun servo de roll affecté pour l'instant).
+// Limites de sécurité du cou réel (0° logiciel = 0° physique = horizon, calibré à l'accéléromètre) :
+// Pan (gauche/droite) ±90°, Tilt (haut/bas) +24°..+90° (contact table réel ~+21° + 3° de marge ;
+// repos actif +45° ; plafond +90°), Roll ±30° (aucun servo de roll affecté pour l'instant).
 var axisLimits = map[string]limits{
 	"yaw":   {-90, 90},
-	"pitch": {-66, 45},
+	"pitch": {24, 90},
 	"roll":  {-30, 30},
 }
 
@@ -67,7 +67,9 @@ var (
 	// Profil ×2 plus dynamique : maintient le MG996R au-dessus de sa zone morte
 	// / friction statique (mouvement plus fluide, moins de micro-crans visibles).
 	panCfg  = axisCfg{channel: 1, centreUs: 1500, usPerDeg: 2000.0 / 180.0, sign: 1, maxVel: 110, accel: 440, jerk: 2200}
-	tiltCfg = axisCfg{channel: 2, centreUs: 1500, usPerDeg: 2000.0 / 180.0, sign: 1, maxVel: maxVelDegPerSec, accel: accelDegPerSec2, jerk: jerkDegPerSec3}
+	// Tilt v1 calibré à l'accéléromètre de la tablette (4 points, résidu < 0,7°) :
+	// 0° logiciel = 0° physique (horizon, ~482 µs), +45° ≈ 999 µs, +90° (plafond) ≈ 1515 µs.
+	tiltCfg = axisCfg{channel: 2, centreUs: 482.0, usPerDeg: 11.48, sign: 1, maxVel: maxVelDegPerSec, accel: accelDegPerSec2, jerk: jerkDegPerSec3}
 	// Roll : aucun servo affecté pour l'instant (MG996R Roll futur ou RDS3218 en Tilt).
 )
 
@@ -93,12 +95,12 @@ const (
 	pcaAddr         = 0x40
 	idleRestTimeout = 3 * time.Minute        // en sommeil uniquement : sans commande pendant ce délai -> retour à la pose sommeil
 	sleepSettleDelay = 600 * time.Millisecond // pause à la pose basse avant coupure PWM (absorbe l'inertie)
-	sleepSettledPitchDeg = -69.0             // angle réel mesuré au contact table après coupure PWM
+	sleepSettledPitchDeg = 21.0              // angle réel mesuré au contact table après coupure PWM
 )
 
 // restPose est la posture de repos actif au démarrage / réveil : Pan 0° (face devant),
-// Tilt -45°. Une fois éveillée, Patate conserve ensuite sa dernière pose Pan+Tilt jusqu'au sommeil ({"sleep":true}).
-var restPose = pose{Yaw: 0, Pitch: -45, Roll: 0}
+// Tilt +45°. Une fois éveillée, Patate conserve ensuite sa dernière pose Pan+Tilt jusqu'au sommeil ({"sleep":true}).
+var restPose = pose{Yaw: 0, Pitch: 45, Roll: 0}
 
 // sleepTargetPitch est la cible basse atteinte avant la pause puis la coupure PWM (FULL_OFF) en mode sommeil.
 func sleepTargetPitch() float64 {
@@ -592,8 +594,8 @@ func setChannelPulse(channel, counts int) {
 
 func main() {
 	port := flag.Int("port", 9080, "port TCP")
-	pitchMin := flag.Float64("pitch-min", axisLimits["pitch"].Min, "limite basse temporaire du pitch en degrés (-90..45, défaut -66)")
-	pitchMax := flag.Float64("pitch-max", axisLimits["pitch"].Max, "limite haute temporaire du pitch en degrés (-45..90, défaut +45)")
+	pitchMin := flag.Float64("pitch-min", axisLimits["pitch"].Min, "limite basse temporaire du pitch en degrés (-90..45, défaut +24)")
+	pitchMax := flag.Float64("pitch-max", axisLimits["pitch"].Max, "limite haute temporaire du pitch en degrés (-45..90, défaut +90 plafond)")
 	flag.Parse()
 	pMin := math.Max(-90, math.Min(45, *pitchMin))
 	pMax := math.Max(pMin, math.Min(90, *pitchMax))
