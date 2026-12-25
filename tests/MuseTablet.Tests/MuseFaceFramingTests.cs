@@ -314,17 +314,22 @@ public class MuseFaceFramingTests
         await head.SendMovesAsync(nod.MovesJson, gestureName: nod.Name);
         Assert.Equal(new[] { -35.0, -35.0, -35.0, -35.0, -35.0 }, ReadAxis(sentLines[^1], "yaw"));
         // Depuis -45°, nod_yes inverse automatiquement son sens vertical pour lever la tête en premier (marge table).
-        Assert.Equal(new[] { -45.0, -25.0, -45.0, -25.0, -45.0 }, ReadAxis(sentLines[^1], "pitch"));
+        Assert.Equal(new[] { -45.0, -36.0, -45.0, -36.0, -45.0 }, ReadAxis(sentLines[^1], "pitch"));
 
-        // Depuis une posture haute (-20°), nod_yes hoche normalement vers le bas (-20° -> -40°).
+        // Depuis une posture basse (-50°), nod_yes reste >= -50° et lève doucement de 9°.
+        head.GestureAnchorPitchDeg = -50.0;
+        await head.SendMovesAsync(nod.MovesJson, gestureName: nod.Name);
+        Assert.Equal(new[] { -50.0, -41.0, -50.0, -41.0, -50.0 }, ReadAxis(sentLines[^1], "pitch"));
+
+        // Depuis une posture haute (-20°), nod_yes hoche normalement vers le bas (-20° -> -29°).
         head.GestureAnchorPitchDeg = -20.0;
         await head.SendMovesAsync(nod.MovesJson, gestureName: nod.Name);
-        Assert.Equal(new[] { -20.0, -40.0, -20.0, -40.0, -20.0 }, ReadAxis(sentLines[^1], "pitch"));
+        Assert.Equal(new[] { -20.0, -29.0, -20.0, -29.0, -20.0 }, ReadAxis(sentLines[^1], "pitch"));
         head.GestureAnchorPitchDeg = MuseHeadController.ActiveRestPitchDeg;
 
         Assert.True(MuseHeadController.TryGetGesture("shake_no", out MuseHeadGesture shake));
         await head.SendMovesAsync(shake.MovesJson);
-        Assert.Equal(new[] { -35.0, -51.0, -19.0, -51.0, -19.0, -35.0 }, ReadAxis(sentLines[^1], "yaw"));
+        Assert.Equal(new[] { -35.0, -44.0, -26.0, -44.0, -26.0, -35.0 }, ReadAxis(sentLines[^1], "yaw"));
 
         head.GestureAnchorYawDeg = 80.0;
         head.GestureAnchorPitchDeg = 12.0;

@@ -1477,7 +1477,7 @@ public sealed class MuseProtocolAndClientTests
         using JsonDocument nParams = JsonDocument.Parse("""{"gesture":"nod_yes"}""");
         var nRes = await tools.TryExecuteAsync("head.gesture", nParams.RootElement, CancellationToken.None);
         Assert.Equal(true, nRes!["ok"]);
-        Assert.Equal(new[] { -35.0, -55.0, -35.0, -55.0, -35.0 }, SentPitches(sentLines[^1]));
+        Assert.Equal(new[] { -35.0, -44.0, -35.0, -44.0, -35.0 }, SentPitches(sentLines[^1]));
         Assert.Equal(new[] { -15.0, -15.0, -15.0, -15.0, -15.0 }, SentYaws(sentLines[^1]));
 
         // head.move avec yaw seul ne doit pas inclure "pitch" (préserve le Tilt courant).

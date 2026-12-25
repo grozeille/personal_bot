@@ -83,7 +83,8 @@ internal sealed class MuseDeviceTools
     private readonly object _gestureDedupLock = new();
     private string? _lastGestureName;
     private DateTime _lastGestureUtc;
-    private static readonly TimeSpan GestureDedupWindow = TimeSpan.FromMilliseconds(1800);
+    private static readonly TimeSpan GestureDedupWindow = TimeSpan.FromMilliseconds(3500);
+    private static readonly TimeSpan DoubleGestureDedupWindow = TimeSpan.FromMilliseconds(7000);
 
     public MuseHeadController Head => _head;
     public MuseRoutineStore Routines => _routines;
@@ -3260,12 +3261,18 @@ internal sealed class MuseDeviceTools
             };
         }
 
-        // Anti-rebond : Muse émet parfois 2 appels head.gesture identiques en < 1,5 s.
+        // Anti-rebond : Muse émet parfois 2 appels head.gesture identiques.
+        // Pour nod_yes et shake_no (qui jouent déjà 2 cycles en un seul appel),
+        // on garde une fenêtre plus large (7 s) afin d'éviter un double déclenchement.
+        TimeSpan dedupWindow = gesture.Name.Equals("nod_yes", StringComparison.OrdinalIgnoreCase)
+            || gesture.Name.Equals("shake_no", StringComparison.OrdinalIgnoreCase)
+            ? DoubleGestureDedupWindow
+            : GestureDedupWindow;
         DateTime nowUtc = DateTime.UtcNow;
         lock (_gestureDedupLock)
         {
             if (string.Equals(_lastGestureName, gesture.Name, StringComparison.OrdinalIgnoreCase)
-                && (nowUtc - _lastGestureUtc) < GestureDedupWindow)
+                && (nowUtc - _lastGestureUtc) < dedupWindow)
             {
                 return Ok(new Dictionary<string, object?>
                 {
@@ -3273,7 +3280,7 @@ internal sealed class MuseDeviceTools
                     ["expression"] = gesture.Expression,
                     ["head_connected"] = true,
                     ["deduplicated"] = true,
-                    ["detail"] = "geste déjà envoyé il y a moins de 1,8 s",
+                    ["detail"] = $"geste déjà envoyé il y a moins de {dedupWindow.TotalSeconds:0.#} s",
                 });
             }
             _lastGestureName = gesture.Name;

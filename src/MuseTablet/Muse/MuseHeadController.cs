@@ -37,11 +37,11 @@ internal sealed class MuseHeadController
     /// <summary>
     /// Limites de sécurité absolues du Tilt (synchronisées avec PiServoServer).
     /// Contact table mesuré à -69° + marge de sécurité de 3° → MinPitchDeg = -66°.
-    /// Les gestes et le suivi visage gardent une marge élargie (MinGesturePitchDeg = -56°,
-    /// soit 13° au-dessus de la table) pour éviter tout contact dû à l'inertie de la pince.
+    /// Les gestes et le suivi visage gardent une marge élargie (MinGesturePitchDeg = -50°,
+    /// soit 19° au-dessus de la table) pour éviter tout contact dû à l'inertie de la pince.
     /// </summary>
     public const double MinPitchDeg = -66.0;
-    public const double MinGesturePitchDeg = -56.0;
+    public const double MinGesturePitchDeg = -50.0;
     public const double MaxPitchDeg = 45.0;
 
     /// <summary>

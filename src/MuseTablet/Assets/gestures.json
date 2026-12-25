@@ -3,13 +3,13 @@
   "gestures": {
     "nod_yes": {
       "expression": "happy",
-      "intent": "Acquiescement (deux fois)",
+      "intent": "Acquiescement (deux fois en un seul appel)",
       "moves": [
         { "yaw": 0, "pitch": 0, "roll": 0, "t": 0 },
-        { "yaw": 0, "pitch": 20, "roll": 0, "t": 320 },
-        { "yaw": 0, "pitch": 0, "roll": 0, "t": 640 },
-        { "yaw": 0, "pitch": 20, "roll": 0, "t": 960 },
-        { "yaw": 0, "pitch": 0, "roll": 0, "t": 1280 }
+        { "yaw": 0, "pitch": 9, "roll": 0, "t": 360 },
+        { "yaw": 0, "pitch": 0, "roll": 0, "t": 720 },
+        { "yaw": 0, "pitch": 9, "roll": 0, "t": 1080 },
+        { "yaw": 0, "pitch": 0, "roll": 0, "t": 1440 }
       ]
     },
     "sleep": {
@@ -33,14 +33,14 @@
     },
     "shake_no": {
       "expression": "neutral",
-      "intent": "Refus ferme (deux fois)",
+      "intent": "Refus ferme (deux fois en un seul appel)",
       "moves": [
         { "yaw": 0, "pitch": 0, "roll": 0, "t": 0 },
-        { "yaw": -16, "pitch": 0, "roll": 0, "t": 400 },
-        { "yaw": 16, "pitch": 0, "roll": 0, "t": 1000 },
-        { "yaw": -16, "pitch": 0, "roll": 0, "t": 1600 },
-        { "yaw": 16, "pitch": 0, "roll": 0, "t": 2200 },
-        { "yaw": 0, "pitch": 0, "roll": 0, "t": 2600 }
+        { "yaw": -9, "pitch": 0, "roll": 0, "t": 320 },
+        { "yaw": 9, "pitch": 0, "roll": 0, "t": 760 },
+        { "yaw": -9, "pitch": 0, "roll": 0, "t": 1200 },
+        { "yaw": 9, "pitch": 0, "roll": 0, "t": 1640 },
+        { "yaw": 0, "pitch": 0, "roll": 0, "t": 1960 }
       ]
     },
     "tilt_curious": {

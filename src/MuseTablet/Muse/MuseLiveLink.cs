@@ -307,7 +307,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         {
             hints.Add(
                 "`head.look_at_face()` (OBLIGATOIRE pour « regarde-moi » / « tourne-toi vers moi » / « trouve mon visage » : tourne Pan+Tilt vers le visage SANS prendre de photo — n'appelle JAMAIS `camera.capture` pour ça), " +
-                "`head.move(yaw?, pitch?, roll?)` / `head.gesture(gesture)` (OBLIGATOIRE dès qu'on demande de bouger la tête ; éveillée, Patate garde sa dernière pose pan/tilt ; repos actif par défaut = pitch +20, dors -> head.gesture sleep (0°/0°), réveille-toi -> wake_up (+20), regarder à gauche/droite = head.move yaw seul, le pitch actuel est conservé automatiquement), " +
+                "`head.move(yaw?, pitch?, roll?)` / `head.gesture(gesture)` (OBLIGATOIRE dès qu'on demande de bouger la tête ; `nod_yes` et `shake_no` font déjà 2 mouvements en UN SEUL appel — ne les appelle JAMAIS deux fois ; éveillée, Patate garde sa dernière pose pan/tilt ; repos actif par défaut = pitch -45, dors -> head.gesture sleep, réveille-toi -> wake_up, regarder à gauche/droite = head.move yaw seul, le pitch actuel est conservé automatiquement), " +
                 "`face.set_expression(emotion)`, `sound.play(sound=\"prout\")` (vrai WAV, jamais imité à la bouche)");
         }
 
@@ -327,7 +327,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         {
             hints.Add(
                 "`ui.open_url(url, title?)` (HTTPS enfant), `ui.show_html(html, title)`/`get_logs`/`list_apps`/`open_app`/`delete_app`/`close`, `ui.show_games` (menu 🎮 : affiche UNIQUEMENT les webapps `patate-*`), " +
-                "`ui.show_video`, `ui.show_settings(tab=\"audio\"|\"stt\"|\"routines\"|\"spotify\")` — QUAND TU CRÉES une webapp/jeu à rejouer, nomme TOUJOURS le fichier avec le préfixe `patate-` (ex. `patate-memoire`), sinon il n'apparaîtra pas dans le menu Jeux. QUAND UNE WEBAPP INTERACTIVE OU LES RÉGLAGES SONT À L'ÉCRAN : ne bouge surtout pas la tête (ni head.gesture ni head.move), reste immobile au repos actif pitch +20 pour les interactions tactiles de l'enfant");
+                "`ui.show_video`, `ui.show_settings(tab=\"audio\"|\"stt\"|\"routines\"|\"spotify\")` — QUAND TU CRÉES une webapp/jeu à rejouer, nomme TOUJOURS le fichier avec le préfixe `patate-` (ex. `patate-memoire`), sinon il n'apparaîtra pas dans le menu Jeux. QUAND UNE WEBAPP INTERACTIVE OU LES RÉGLAGES SONT À L'ÉCRAN : ne bouge surtout pas la tête (ni head.gesture ni head.move), reste immobile au repos actif pour les interactions tactiles de l'enfant");
         }
 
         return hints;
@@ -2278,7 +2278,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["head.gesture"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Play an expressive 3-DOF gesture on the motorized robot head (Raspberry Pi / Godot sim) coupled with the matching EVE face expression: nod_yes (twice), shake_no, tilt_curious, greet_wake, look_away_shy, excited_wiggle, sleepy_bow, listening, sleep (settle to pitch 0 rest), wake_up (rise to active pitch +20 rest). Gestures are played relative to the active rest posture (pitch +20). NEVER call this while an interactive webapp/game (ui.show_html/ui.open_app/ui.open_url/games menu) or the Settings panel is open on screen: keep the head still at active rest (pitch +20) so the child can touch the screen; head movement resumes only when the webapp/settings are closed and the EVE face is back.",
+                        ["description"] = "Play an expressive 3-DOF gesture on the motorized robot head (Robot Controller / Godot sim) coupled with the matching EVE face expression: nod_yes (ALREADY performs 2 nods in a single call — call ONLY ONCE), shake_no (ALREADY shakes twice — call ONLY ONCE), tilt_curious, greet_wake, look_away_shy, excited_wiggle, sleepy_bow, listening, sleep (lower safely and relax motors), wake_up (rise to active rest pitch -45). Gestures are played relative to the current posture (default active rest pitch -45). NEVER call this while an interactive webapp/game (ui.show_html/ui.open_app/ui.open_url/games menu) or the Settings panel is open on screen: keep the head still at active rest so the child can touch the screen; head movement resumes only when the webapp/settings are closed and the EVE face is back.",
                         ["required"] = new Dictionary<string, object?>
                         {
                             ["gesture"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Gesture name (nod_yes, shake_no, tilt_curious, greet_wake, look_away_shy, excited_wiggle, sleepy_bow, listening, sleep, wake_up)." },
@@ -2288,12 +2288,12 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["head.move"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Move the motorized robot head directly to a target angle in degrees (yaw left/right, pitch up/down, roll tilt). NEVER call this while an interactive webapp/game or the Settings panel is open on screen: keep the head still at active rest (pitch +20) so the child can touch the screen undisturbed.",
+                        ["description"] = "Move the motorized robot head directly to a target angle in degrees (yaw left/right, pitch up/down, roll tilt). NEVER call this while an interactive webapp/game or the Settings panel is open on screen: keep the head still at active rest so the child can touch the screen undisturbed.",
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>
                         {
                             ["yaw"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Horizontal turn in degrees (positive=left from the robot's perspective, negative=right)." },
-                            ["pitch"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Vertical nod OFFSET in degrees from the active rest posture (pitch +20, looking up): omit or 0 = stay looking up at active rest, negative = tilt down/forward from there, positive = tilt further up/back. To sleep (pitch 0 absolute), use head.gesture sleep instead." },
+                            ["pitch"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Vertical nod OFFSET in degrees from the active rest posture (pitch -45): omit or 0 = stay at active rest, negative = tilt down/forward from there, positive = tilt up/back. To sleep (lower and relax motors), use head.gesture sleep instead." },
                             ["roll"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Side head tilt in degrees (positive=tilt to the robot's right, negative=left)." },
                         },
                         ["timeout_ms"] = 5000,
