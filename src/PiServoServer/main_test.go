@@ -211,6 +211,43 @@ func TestSleepModeRestPose(t *testing.T) {
 	}
 }
 
+func TestPoseAndTrackWakeFromSleep_AndMaybeRelaxOnlyAtSleepPitch(t *testing.T) {
+	saved := motion
+	defer func() { motion = saved }()
+
+	now := time.Now()
+	// Scénario réel du 26/12/2026 : PiServoServer endormi (FULL_OFF), la tablette redémarre et envoie une pose (SpeakerLook).
+	motion = &motionState{
+		current:   pose{Yaw: 0, Pitch: sleepTargetPitch(), Roll: 0},
+		target:    pose{Yaw: 0, Pitch: sleepTargetPitch(), Roll: 0},
+		sleepMode: true,
+		relaxed:   true,
+	}
+	setPoseTarget(pose{Yaw: 40, Pitch: 45, Roll: 0})
+	if motion.sleepMode || motion.relaxed {
+		t.Fatalf("setPoseTarget doit réveiller le cou : sleepMode=%v relaxed=%v", motion.sleepMode, motion.relaxed)
+	}
+	motion.current = motion.target
+	if motion.maybeRelaxLocked(now) || motion.maybeRelaxLocked(now.Add(2*time.Second)) {
+		t.Fatalf("maybeRelaxLocked ne doit jamais couper le PWM après setPoseTarget")
+	}
+
+	// Même invariant de sécurité : même si sleepMode restait true par erreur à pitch=45°, FULL_OFF est refusé.
+	motion.sleepMode = true
+	motion.sleepArrivedAt = time.Time{}
+	if motion.maybeRelaxLocked(now) || motion.maybeRelaxLocked(now.Add(2*time.Second)) {
+		t.Fatalf("maybeRelaxLocked ne doit jamais couper le PWM hors pose basse (pitch=%.1f)", motion.target.Pitch)
+	}
+
+	// Même réveil automatique pour une piste de geste (playTrack).
+	motion.sleepMode = true
+	motion.relaxed = true
+	playTrack([]keyframe{{t: 0, pose: pose{Yaw: 0, Pitch: 45}}, {t: 300, pose: pose{Yaw: 0, Pitch: 52}}})
+	if motion.sleepMode || motion.relaxed {
+		t.Fatalf("playTrack doit réveiller le cou : sleepMode=%v relaxed=%v", motion.sleepMode, motion.relaxed)
+	}
+}
+
 // Les pistes `moves` sont horodatées en millisecondes (PROTOCOL.md) :
 // à 150 ms d'un geste « oui » (pitch 0 -> 20 en 300 ms), la pose visée
 // doit être à mi-chemin (~10°), pas à 0,05°.

@@ -159,6 +159,8 @@ func setPoseTarget(p pose) {
 	motion.mu.Lock()
 	defer motion.mu.Unlock()
 	motion.wakeFromRelaxLocked()
+	// Une commande de pose explicite réveille le cou : ne jamais recouper le PWM 600 ms plus tard en plein air.
+	motion.sleepMode = false
 	motion.sleepArrivedAt = time.Time{}
 	motion.target = p
 	motion.track = nil
@@ -172,6 +174,8 @@ func playTrack(kfs []keyframe) {
 	motion.mu.Lock()
 	defer motion.mu.Unlock()
 	motion.wakeFromRelaxLocked()
+	// Une piste/geste réveille aussi le cou : interdit toute coupure PWM post-geste.
+	motion.sleepMode = false
 	motion.sleepArrivedAt = time.Time{}
 	prepared := prependLeadInIfNeeded(motion.current, kfs)
 	motion.track = prepared
@@ -249,6 +253,11 @@ func (m *motionState) setSleepMode(sleep bool, now time.Time) {
 // Retourne true une seule fois lorsque FULL_OFF doit être écrit sur le PCA9685.
 func (m *motionState) maybeRelaxLocked(now time.Time) bool {
 	if !m.sleepMode || m.relaxed || len(m.track) > 0 {
+		m.sleepArrivedAt = time.Time{}
+		return false
+	}
+	// Invariant de sécurité matériel : ne JAMAIS couper le PWM (FULL_OFF) si la tête n'est pas posée à la cible basse.
+	if m.target.Pitch > sleepTargetPitch()+0.5 {
 		m.sleepArrivedAt = time.Time{}
 		return false
 	}
