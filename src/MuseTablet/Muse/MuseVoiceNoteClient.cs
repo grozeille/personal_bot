@@ -27,6 +27,9 @@ internal sealed class MuseVoiceNoteClient
     /// <summary>Dosage de l'effet petit robot (0.0 = aucun, 0.24 = léger timbre robot mignon, 1.0 = fort).</summary>
     public float RobotMix { get; set; } = DefaultRobotMix;
 
+    /// <summary>Fréquence porteuse du vocoder à canaux « Petit ordi » en Hz (0 = désactivé, 165 = Mi3).</summary>
+    public float VocoderFreqHz { get; set; } = 0.0f;
+
     public event Action<MuseCallState>? StateChanged;
     public event Action<string, bool>? TranscriptReceived;
     public event Action<string>? ActivityChanged;
@@ -246,7 +249,7 @@ internal sealed class MuseVoiceNoteClient
 
     public async Task PlayMp3Async(byte[] mp3Bytes, IMuseAudioSink speaker, CancellationToken ct)
     {
-        byte[] pcm24k = DecodeMp3ToPcm24kMono(mp3Bytes, PitchFactor, RobotMix);
+        byte[] pcm24k = DecodeMp3ToPcm24kMono(mp3Bytes, PitchFactor, RobotMix, VocoderFreqHz);
         if (pcm24k.Length == 0) return;
 
         // Pré-calcul de l'enveloppe RMS par tranches de 40 ms.
@@ -282,7 +285,7 @@ internal sealed class MuseVoiceNoteClient
         }
     }
 
-    internal static byte[] DecodeMp3ToPcm24kMono(byte[] mp3Bytes, float pitchFactor = 1.0f, float robotMix = 0.0f)
+    internal static byte[] DecodeMp3ToPcm24kMono(byte[] mp3Bytes, float pitchFactor = 1.0f, float robotMix = 0.0f, float vocoderFreqHz = 0.0f)
     {
         var targetFormat = new WaveFormat(MuseVoiceCall.SampleRate, 16, 1);
         byte[] pcm;
@@ -298,8 +301,137 @@ internal sealed class MuseVoiceNoteClient
             using var reader = new StreamMediaFoundationReader(ms);
             pcm = ResampleToPcm(reader, targetFormat);
         }
+        if (vocoderFreqHz >= 40.0f)
+        {
+            return ApplyChannelVocoderPcm16(pcm, MuseVoiceCall.SampleRate, f0: vocoderFreqHz);
+        }
         byte[] pitched = ApplyPitchShiftPcm16(pcm, MuseVoiceCall.SampleRate, pitchFactor);
         return ApplySubtleRobotTimbrePcm16(pitched, MuseVoiceCall.SampleRate, robotMix);
+    }
+
+    /// <summary>
+    /// Vocoder à canaux harmonique (« Petit ordi », style voicechanger.io/computer) :
+    /// porteuse dent-de-scie passe-bas à <paramref name="f0"/> Hz (ex. 165 Hz = Mi3),
+    /// banc logarithmique de filtres passe-bande biquad, suiveur d'enveloppe lissé,
+    /// léger renfort des sifflantes et limiteur doux tanh.
+    /// </summary>
+    internal static byte[] ApplyChannelVocoderPcm16(
+        byte[] pcm16,
+        int sampleRate,
+        float f0 = 165.0f,
+        int bands = 24,
+        float q = 5.0f,
+        float sibilance = 0.10f,
+        float dry = 0.0f)
+    {
+        int n = pcm16.Length / 2;
+        if (n < 128 || f0 < 40.0f || bands < 1)
+        {
+            return pcm16;
+        }
+
+        float[] src = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            short raw = (short)(pcm16[i * 2] | (pcm16[i * 2 + 1] << 8));
+            src[i] = raw * (1.0f / 32768.0f);
+        }
+
+        // 1. Porteuse dent-de-scie filtrée passe-bas (~5,2 kHz)
+        float[] carrier = new float[n];
+        float lp = 0f;
+        float lpAlpha = 1.0f - MathF.Exp(-2.0f * MathF.PI * 5200.0f / sampleRate);
+        double invSr = 1.0 / sampleRate;
+        for (int i = 0; i < n; i++)
+        {
+            double ph = (i * invSr * f0) % 1.0;
+            float saw = (float)(2.0 * ph - 1.0);
+            lp += lpAlpha * (saw - lp);
+            carrier[i] = lp;
+        }
+
+        // 2. Passe-haut léger pour préserver la clarté des sifflantes
+        float[]? hpSig = null;
+        if (sibilance > 0.001f)
+        {
+            hpSig = new float[n];
+            float prevX = 0f, prevY = 0f;
+            const float a = 0.85f;
+            for (int i = 0; i < n; i++)
+            {
+                float y = a * (prevY + src[i] - prevX);
+                prevX = src[i];
+                prevY = y;
+                hpSig[i] = y;
+            }
+        }
+
+        // 3. Banc de canaux logarithmiques (modulateur -> enveloppe -> porteuse filtrée)
+        float[] outBuf = new float[n];
+        double fMin = 105.0;
+        double fMax = Math.Min(7200.0, sampleRate * 0.42);
+        float atk = MathF.Exp(-1.0f / (sampleRate * 0.006f));
+        float rel = MathF.Exp(-1.0f / (sampleRate * 0.035f));
+
+        for (int b = 0; b < bands; b++)
+        {
+            double frac = bands == 1 ? 0.5 : (double)b / (bands - 1);
+            double fc = fMin * Math.Pow(fMax / fMin, frac);
+            double w0 = 2.0 * Math.PI * fc / sampleRate;
+            double alpha = Math.Sin(w0) / (2.0 * q);
+            double cosw0 = Math.Cos(w0);
+            double a0 = 1.0 + alpha;
+            float b0 = (float)(alpha / a0);
+            float b2 = (float)(-alpha / a0);
+            float a1 = (float)((-2.0 * cosw0) / a0);
+            float a2 = (float)((1.0 - alpha) / a0);
+            float gain = 1.0f + 0.55f * (float)frac;
+
+            float mx1 = 0f, mx2 = 0f, my1 = 0f, my2 = 0f;
+            float cx1 = 0f, cx2 = 0f, cy1 = 0f, cy2 = 0f;
+            float env = 0f;
+
+            for (int i = 0; i < n; i++)
+            {
+                float x = src[i];
+                float mod = b0 * x + b2 * mx2 - a1 * my1 - a2 * my2;
+                mx2 = mx1; mx1 = x; my2 = my1; my1 = mod;
+
+                float absM = MathF.Abs(mod);
+                env = absM > env ? (atk * env + (1f - atk) * absM) : (rel * env + (1f - rel) * absM);
+
+                float cx = carrier[i];
+                float car = b0 * cx + b2 * cx2 - a1 * cy1 - a2 * cy2;
+                cx2 = cx1; cx1 = cx; cy2 = cy1; cy1 = car;
+
+                outBuf[i] += car * env * gain;
+            }
+        }
+
+        // Normalisation RMS au niveau d'origine + mix sifflantes/dry + limiteur doux tanh
+        double sumIn = 0.0, sumOut = 0.0;
+        for (int i = 0; i < n; i++)
+        {
+            sumIn += src[i] * (double)src[i];
+            sumOut += outBuf[i] * (double)outBuf[i];
+        }
+        double rmsIn = Math.Sqrt(sumIn / n) + 1e-6;
+        double rmsOut = Math.Sqrt(sumOut / n) + 1e-6;
+        float normGain = (float)((rmsIn / rmsOut) * 1.15);
+        float dryMix = Math.Clamp(dry, 0f, 1f);
+
+        byte[] output = new byte[n * 2];
+        for (int i = 0; i < n; i++)
+        {
+            float wet = outBuf[i] * normGain;
+            float sibSample = hpSig is not null ? sibilance * hpSig[i] : 0f;
+            float mixed = (1f - dryMix) * wet + dryMix * src[i] + sibSample;
+            float y = MathF.Tanh(mixed * 1.15f) * 0.92f;
+            short s = (short)Math.Round(Math.Clamp(y, -1f, 1f) * 32767f);
+            output[i * 2] = (byte)(s & 0xFF);
+            output[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+        }
+        return output;
     }
 
     /// <summary>

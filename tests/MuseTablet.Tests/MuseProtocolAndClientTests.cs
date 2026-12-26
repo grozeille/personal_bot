@@ -2048,6 +2048,82 @@ public sealed class MuseProtocolAndClientTests
         }
     }
 
+    [Fact]
+    public async Task VoiceSetTone_ResolvesPresetsAliasesAndRegistersInCommandsV2()
+    {
+        var store = new MuseCredentialStore(Path.Combine(Path.GetTempPath(), "muse-tone-test-" + Guid.NewGuid().ToString("N")));
+        var tools = new MuseDeviceTools();
+        var events = new List<(string Tone, float Pitch, float Robot, float VocoderHz)>();
+        tools.VoiceToneChanged += (tone, pitch, robot, vocoderHz) => events.Add((tone, pitch, robot, vocoderHz));
+
+        var link = new MuseLiveLink(store, new MuseApiClient(new HttpClient()), new MuseAvatarSync(store), deviceTools: tools);
+        string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r-tone", "gadget-test", "Patate"));
+        Assert.Contains("\"voice.set_tone\"", regJson);
+
+        using JsonDocument graveDoc = JsonDocument.Parse("""{"tone":"tres_grave"}""");
+        var rGrave = await tools.TryExecuteAsync("voice.set_tone", graveDoc.RootElement, CancellationToken.None);
+        Assert.Equal(true, rGrave!["ok"]);
+        var gravePayload = Assert.IsType<Dictionary<string, object?>>(rGrave["payload"]);
+        Assert.Equal("tres_grave", gravePayload["tone"]);
+        Assert.Equal(0.76f, gravePayload["pitch"]);
+        Assert.Equal(0.0f, gravePayload["robot_mix"]);
+        Assert.Equal(0.0f, gravePayload["vocoder_hz"]);
+
+        using JsonDocument ecureuilDoc = JsonDocument.Parse("""{"tone":"écureuil"}""");
+        var rEcureuil = await tools.TryExecuteAsync("voice.set_tone", ecureuilDoc.RootElement, CancellationToken.None);
+        Assert.Equal(true, rEcureuil!["ok"]);
+        var ecureuilPayload = Assert.IsType<Dictionary<string, object?>>(rEcureuil["payload"]);
+        Assert.Equal("ecureuil", ecureuilPayload["tone"]);
+        Assert.Equal(1.78f, ecureuilPayload["pitch"]);
+
+        using JsonDocument robotDoc = JsonDocument.Parse("""{"tone":"ordinateur"}""");
+        var rRobot = await tools.TryExecuteAsync("voice.set_tone", robotDoc.RootElement, CancellationToken.None);
+        Assert.Equal(true, rRobot!["ok"]);
+        var robotPayload = Assert.IsType<Dictionary<string, object?>>(rRobot["payload"]);
+        Assert.Equal("robot", robotPayload["tone"]);
+        Assert.Equal(165.0f, robotPayload["vocoder_hz"]);
+
+        using JsonDocument patateDoc = JsonDocument.Parse("""{"tone":"normal"}""");
+        var rPatate = await tools.TryExecuteAsync("voice.set_tone", patateDoc.RootElement, CancellationToken.None);
+        Assert.Equal(true, rPatate!["ok"]);
+        var patatePayload = Assert.IsType<Dictionary<string, object?>>(rPatate["payload"]);
+        Assert.Equal("patate", patatePayload["tone"]);
+        Assert.Equal(1.28f, patatePayload["pitch"]);
+
+        using JsonDocument badDoc = JsonDocument.Parse("""{"tone":"extraterrestre"}""");
+        var rBad = await tools.TryExecuteAsync("voice.set_tone", badDoc.RootElement, CancellationToken.None);
+        Assert.Equal(false, rBad!["ok"]);
+
+        Assert.Equal(new[]
+        {
+            ("tres_grave", 0.76f, 0.0f, 0.0f),
+            ("ecureuil", 1.78f, 0.0f, 0.0f),
+            ("robot", 1.0f, 0.0f, 165.0f),
+            ("patate", 1.28f, 0.0f, 0.0f),
+        }, events);
+
+        string hint = link.BuildVoiceContextNote(userTranscript: "Parle comme un robot !");
+        Assert.Contains("voice.set_tone", hint);
+
+        // Vérifie que le vocoder 165 Hz produit un PCM 16-bit valide et non silencieux.
+        byte[] sine = new byte[2400 * 2];
+        for (int i = 0; i < 2400; i++)
+        {
+            short s = (short)(Math.Sin(2.0 * Math.PI * 220.0 * i / 24000.0) * 12000.0);
+            sine[i * 2] = (byte)(s & 0xFF);
+            sine[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+        }
+        byte[] voc = MuseVoiceNoteClient.ApplyChannelVocoderPcm16(sine, 24000, f0: 165.0f);
+        Assert.Equal(sine.Length, voc.Length);
+        int maxAbs = 0;
+        for (int i = 0; i < 2400; i++)
+        {
+            int v = Math.Abs((short)(voc[i * 2] | (voc[i * 2 + 1] << 8)));
+            if (v > maxAbs) maxAbs = v;
+        }
+        Assert.True(maxAbs > 1000, $"Expected audible vocoder output, got maxAbs={maxAbs}");
+    }
+
     private sealed class StubLocationService(TabletApp.AI.DeviceLocation loc) : TabletApp.AI.IDeviceLocationService
     {
         public Task<TabletApp.AI.DeviceLocation?> GetLocationAsync(CancellationToken ct) => Task.FromResult<TabletApp.AI.DeviceLocation?>(loc);
