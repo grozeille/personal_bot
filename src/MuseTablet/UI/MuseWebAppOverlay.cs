@@ -1279,8 +1279,7 @@ internal sealed class MuseWebAppOverlay : Panel
         Directory.CreateDirectory(_mediaFolder);
         var opts = new CoreWebView2EnvironmentOptions(
             "--autoplay-policy=no-user-gesture-required " +
-            "--ignore-gpu-blocklist " +
-            "--enable-gpu-rasterization " +
+            "--disable-smooth-scrolling " +
             "--renderer-process-limit=1 " +
             "--disable-background-timer-throttling " +
             "--disable-renderer-backgrounding " +
