@@ -1209,6 +1209,11 @@ internal sealed class MuseWebAppOverlay : Panel
             _spotifyWidevineReady = false;
             _spotifyWidevineWarmingTriggered = false;
             _currentMode = "transition";
+            _loadingLabel.Text = "Chargement…";
+            _loadingLabel.Visible = true;
+            // Détruit le WebView2 Spotify (préchauffage Widevine) pour éviter tout flash
+            // de l'interface Spotify et libérer la RAM de son renderer avant la nouvelle page.
+            DestroyWebView();
             SpotifyPlayerClosed?.Invoke();
         }
     }
@@ -1279,7 +1284,8 @@ internal sealed class MuseWebAppOverlay : Panel
         Directory.CreateDirectory(_mediaFolder);
         var opts = new CoreWebView2EnvironmentOptions(
             "--autoplay-policy=no-user-gesture-required " +
-            "--disable-smooth-scrolling " +
+            "--ignore-gpu-blocklist " +
+            "--enable-gpu-rasterization " +
             "--renderer-process-limit=1 " +
             "--disable-background-timer-throttling " +
             "--disable-renderer-backgrounding " +
