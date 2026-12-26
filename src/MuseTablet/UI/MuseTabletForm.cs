@@ -236,6 +236,18 @@ internal sealed class MuseTabletForm : Form
         _webAppOverlay = new MuseWebAppOverlay(_store.StateDirectory);
         _webAppOverlay.TalkRequested += HandleFaceTap;
         _webAppOverlay.LogMessage += AppendLog;
+        _webAppOverlay.WebSiteOrAppOpenChanged += isWeb => Ui(() =>
+        {
+            if (isWeb)
+            {
+                _wakeListener?.Pause();
+                AppendLog("WakeWord paused (website/webapp open)");
+            }
+            else
+            {
+                ResumeWakeWordIfIdle();
+            }
+        });
         _webAppOverlay.SpotifyWarmupTargetPosProvider = () => _liveLink?.DeviceTools.Spotify.LastPlayRequestedPositionMs ?? 0;
         _webAppOverlay.MuseAssetFetcher = (fsPath, ct) =>
             _liveLink is { IsConnected: true } link
@@ -675,7 +687,7 @@ internal sealed class MuseTabletForm : Form
 
     private void ResumeWakeWordIfIdle()
     {
-        if (!_faceDown && !_recording && !_speaking && !_webAppOverlay.IsVideoPlaying)
+        if (!_faceDown && !_recording && !_speaking && !_webAppOverlay.IsVideoPlaying && !_webAppOverlay.IsWebSiteOrAppOpen)
         {
             _wakeListener?.Resume();
         }

@@ -213,11 +213,14 @@ internal sealed class MuseWebAppOverlay : Panel
     private bool _spotifyWidevineReady;
     private bool _spotifyWidevineWarmingTriggered;
     private bool _isVideoPlaying;
+    private bool _subresourceFilterActive;
+    private bool _lastWebSiteOrAppOpen;
     private DateTime _lastActivityUtc = DateTime.UtcNow;
     private bool _disposed;
 
     public bool IsOpen => _isOpen && !_isSpotifyBackground;
     public bool IsVideoPlaying => _isOpen && _isVideoPlaying;
+    public bool IsWebSiteOrAppOpen => _isOpen && (_currentMode is "url" or "html");
     public DateTime LastActivityUtc => _lastActivityUtc;
     public void TouchActivity() => _lastActivityUtc = DateTime.UtcNow;
     public bool IsSpotifyOpen => _isOpen && string.Equals(_currentMode, "spotify", StringComparison.Ordinal);
@@ -228,6 +231,40 @@ internal sealed class MuseWebAppOverlay : Panel
     public MuseUrlSafetyFilter UrlFilter => _urlFilter;
 
     public event Action? Closed;
+    public event Action<bool>? WebSiteOrAppOpenChanged;
+
+    private void NotifyWebSiteOrAppOpenChanged()
+    {
+        bool now = IsWebSiteOrAppOpen;
+        if (now == _lastWebSiteOrAppOpen) return;
+        _lastWebSiteOrAppOpen = now;
+        WebSiteOrAppOpenChanged?.Invoke(now);
+    }
+
+    private void SyncSubresourceFilter(CoreWebView2 core)
+    {
+        // En mode "url" (sites externes comme Boukili), couper l'interception IPC "*" sur chaque
+        // sous-ressource évite des allers-retours vers le thread UI C# (NavigationStarting filtre toujours).
+        bool needAllFilter = !string.Equals(_currentMode, "url", StringComparison.Ordinal);
+        if (needAllFilter == _subresourceFilterActive) return;
+        try
+        {
+            if (needAllFilter)
+            {
+                core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+                _subresourceFilterActive = true;
+            }
+            else
+            {
+                core.RemoveWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+                _subresourceFilterActive = false;
+            }
+        }
+        catch (Exception ex)
+        {
+            LogMessage?.Invoke($"WebResourceFilter sync warning (need={needAllFilter}): {ex.Message}");
+        }
+    }
     public event Action? SpotifyPlayerClosed;
     public event Action? SpotifyOAuthClosed;
     public event Action? TalkRequested;
@@ -539,6 +576,7 @@ internal sealed class MuseWebAppOverlay : Panel
         _isSpotifyBackground = false;
         _isVideoPlaying = false;
         _currentMode = "html";
+        NotifyWebSiteOrAppOpenChanged();
         _allowedExternalRootHost = null;
         _currentExternalUrl = null;
         ClearActionSpecAndPending();
@@ -560,6 +598,7 @@ internal sealed class MuseWebAppOverlay : Panel
             WebView2 wv = await EnsureWebViewAsync().ConfigureAwait(true);
             if (!_isOpen || _disposed || wv.CoreWebView2 is null) return;
 
+            SyncSubresourceFilter(wv.CoreWebView2);
             _loadingLabel.Visible = false;
             wv.Visible = true;
             wv.CoreWebView2.Navigate($"{VirtualMediaOrigin}app.html?v={stamp}");
@@ -587,6 +626,7 @@ internal sealed class MuseWebAppOverlay : Panel
         _isSpotifyBackground = false;
         _isVideoPlaying = false;
         _currentMode = "url";
+        NotifyWebSiteOrAppOpenChanged();
         _allowedExternalRootHost = uri.IdnHost.Trim().TrimEnd('.').ToLowerInvariant();
         _currentExternalUrl = uri.AbsoluteUri;
         ResetDiagnostics();
@@ -604,6 +644,7 @@ internal sealed class MuseWebAppOverlay : Panel
             WebView2 wv = await EnsureWebViewAsync().ConfigureAwait(true);
             if (!_isOpen || _disposed || wv.CoreWebView2 is null) return;
 
+            SyncSubresourceFilter(wv.CoreWebView2);
             _loadingLabel.Visible = false;
             wv.Visible = true;
             wv.CoreWebView2.Navigate(uri.AbsoluteUri);
@@ -635,6 +676,7 @@ internal sealed class MuseWebAppOverlay : Panel
         _isSpotifyBackground = background;
         _isVideoPlaying = false;
         _currentMode = "spotify";
+        NotifyWebSiteOrAppOpenChanged();
         _allowedExternalRootHost = null;
         _currentExternalUrl = loopbackPlayerUrl;
         UpdateNavBackVisibility(false);
@@ -668,6 +710,7 @@ internal sealed class MuseWebAppOverlay : Panel
             WebView2 wv = await EnsureWebViewAsync().ConfigureAwait(true);
             if (!_isOpen || _disposed || wv.CoreWebView2 is null) return;
 
+            SyncSubresourceFilter(wv.CoreWebView2);
             _loadingLabel.Visible = false;
             wv.Visible = true;
             if (_isSpotifyBackground)
@@ -795,6 +838,7 @@ internal sealed class MuseWebAppOverlay : Panel
         _isSpotifyBackground = false;
         _isVideoPlaying = false;
         _currentMode = "spotify_oauth";
+        NotifyWebSiteOrAppOpenChanged();
         _allowedExternalRootHost = null;
         _currentExternalUrl = authUrl;
         ResetDiagnostics();
@@ -812,6 +856,7 @@ internal sealed class MuseWebAppOverlay : Panel
             WebView2 wv = await EnsureWebViewAsync().ConfigureAwait(true);
             if (!_isOpen || _disposed || wv.CoreWebView2 is null) return;
 
+            SyncSubresourceFilter(wv.CoreWebView2);
             _loadingLabel.Visible = false;
             wv.Visible = true;
             wv.CoreWebView2.Navigate(authUrl);
@@ -1056,6 +1101,7 @@ internal sealed class MuseWebAppOverlay : Panel
         _isSpotifyBackground = false;
         _isVideoPlaying = true;
         _currentMode = "video";
+        NotifyWebSiteOrAppOpenChanged();
         _titleLabel.Text = string.IsNullOrWhiteSpace(title) ? "Vidéo Patate" : title.Trim();
         _loadingLabel.Text = "Chargement de la vidéo…";
         Visible = true;
@@ -1084,6 +1130,7 @@ internal sealed class MuseWebAppOverlay : Panel
             WebView2 wv = await EnsureWebViewAsync().ConfigureAwait(true);
             if (!_isOpen || _disposed || wv.CoreWebView2 is null) return;
 
+            SyncSubresourceFilter(wv.CoreWebView2);
             _loadingLabel.Visible = false;
             wv.Visible = true;
             wv.CoreWebView2.Navigate($"{VirtualMediaOrigin}player.html?v={stamp}");
@@ -1177,6 +1224,7 @@ internal sealed class MuseWebAppOverlay : Panel
         _spotifyWidevineWarmingTriggered = false;
         _isVideoPlaying = false;
         _currentMode = "closed";
+        NotifyWebSiteOrAppOpenChanged();
         _allowedExternalRootHost = null;
         _currentExternalUrl = null;
         _navCompletedTcs?.TrySetResult(false);
@@ -1231,6 +1279,9 @@ internal sealed class MuseWebAppOverlay : Panel
         Directory.CreateDirectory(_mediaFolder);
         var opts = new CoreWebView2EnvironmentOptions(
             "--autoplay-policy=no-user-gesture-required " +
+            "--ignore-gpu-blocklist " +
+            "--enable-gpu-rasterization " +
+            "--renderer-process-limit=1 " +
             "--disable-background-timer-throttling " +
             "--disable-renderer-backgrounding " +
             "--disable-backgrounding-occluded-windows " +
@@ -1374,7 +1425,7 @@ internal sealed class MuseWebAppOverlay : Panel
             UpdateNavBackVisibility();
             _navCompletedTcs?.TrySetResult(e.IsSuccess);
         };
-        core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+        SyncSubresourceFilter(core);
         core.WebResourceRequested += async (_, e) =>
         {
             string uri = e.Request.Uri ?? "";
@@ -1560,6 +1611,7 @@ internal sealed class MuseWebAppOverlay : Panel
     private void DestroyWebView()
     {
         ClearActionSpecAndPending();
+        _subresourceFilterActive = false;
         WebView2? wv = _webView;
         _webView = null;
         if (wv is null) return;
