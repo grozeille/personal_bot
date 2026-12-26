@@ -61,10 +61,32 @@ internal sealed class MuseTabletForm : Form
     private volatile bool _faceDown;
     private volatile bool _stopConversationRequested;
     private long _silentStopUntilTicks;
+    private long _lastWebAppTurnUtcTicks;
 
     private bool IsSilentStopActive() => DateTime.UtcNow.Ticks < Interlocked.Read(ref _silentStopUntilTicks);
     private void ArmSilentStop(double seconds = 5.0) => Interlocked.Exchange(ref _silentStopUntilTicks, DateTime.UtcNow.AddSeconds(seconds).Ticks);
     private void ClearSilentStop() => Interlocked.Exchange(ref _silentStopUntilTicks, 0L);
+    private void MarkWebAppTurnActivity() => Interlocked.Exchange(ref _lastWebAppTurnUtcTicks, DateTime.UtcNow.Ticks);
+    private DateTime GetLastWebAppTurnUtc()
+    {
+        long ticks = Interlocked.Read(ref _lastWebAppTurnUtcTicks);
+        return ticks > 0 ? new DateTime(ticks, DateTimeKind.Utc) : DateTime.MinValue;
+    }
+
+    internal static bool ShouldPreserveSpeechOnSilentStop(
+        bool webAppOpen,
+        DateTime lastWebAppTurnUtc,
+        DateTime nowUtc,
+        bool isSpeaking,
+        bool isTtsReplyInFlight,
+        int deferredReplyCount,
+        double recentWindowSeconds = 15.0)
+    {
+        if (!webAppOpen) return false;
+        if (isSpeaking || isTtsReplyInFlight || deferredReplyCount > 0) return true;
+        return lastWebAppTurnUtc != DateTime.MinValue
+            && (nowUtc - lastWebAppTurnUtc).TotalSeconds < recentWindowSeconds;
+    }
     private int _reinitInProgress;
     private DateTime _lastToolExpressionUtc = DateTime.MinValue;
     private DateTime _lastToolProutUtc = DateTime.MinValue;
@@ -298,6 +320,7 @@ internal sealed class MuseTabletForm : Form
         };
         _webAppOverlay.WebMessageToPatate += text =>
         {
+            MarkWebAppTurnActivity();
             MuseLiveLink? link = _liveLink;
             if (link is { IsConnected: true })
             {
@@ -757,6 +780,7 @@ internal sealed class MuseTabletForm : Form
 
         link.ActiveWebAppContextHintProvider = () => _webAppOverlay.BuildActiveWebAppContextHint();
         link.DeviceTools.WebAppActionCaller = (name, paramsJson, ct) => _webAppOverlay.CallActionAsync(name, paramsJson, ct);
+        link.DeviceTools.WebAppActionInvoked += _ => MarkWebAppTurnActivity();
         link.DeviceTools.WebAppRequested += req => Ui(() =>
         {
             _renderer.WakeUp(_clock.Elapsed);
@@ -870,22 +894,43 @@ internal sealed class MuseTabletForm : Form
             _photoEnhancingUntilUtc = DateTime.MinValue;
             if (silent)
             {
-                ArmSilentStop(5.0);
-                _agentBusy = false;
-                InterruptSpeech();
-                if (!_recording)
+                int deferredCount;
+                lock (_deferredRepliesLock)
                 {
-                    _renderer.CaptionText = "";
-                    _renderer.CallState = MuseCallState.Idle;
-                    _renderer.IsListeningActive = false;
-                    _renderer.StatusText = _wakeListener is not null
-                        ? "En ligne — dis « Hey Patate » ou appuie"
-                        : "En ligne — appuie pour parler";
+                    deferredCount = _deferredRepliesWhileRecording.Count;
                 }
-                ResumeWakeWordIfIdle();
-                _canvas.Invalidate();
-                AppendLog("ConversationStop(silent=true) requested by Muse -> silent standby (no bye-bye).");
-                TryResumeSpotifyAfterConversation("conversation_stop_silent");
+                bool preserveSpeech = ShouldPreserveSpeechOnSilentStop(
+                    _webAppOverlay.IsOpen,
+                    GetLastWebAppTurnUtc(),
+                    DateTime.UtcNow,
+                    _speaking,
+                    _ttsReplyInFlight,
+                    deferredCount);
+                if (preserveSpeech)
+                {
+                    // Sur un tour de jeu webapp (ex. Uno), Muse appelle parfois conversation.stop(silent=true)
+                    // juste après avoir annoncé son coup -> on coupe l'écoute de suivi sans interrompre la phrase.
+                    AppendLog("ConversationStop(silent=true) during active webapp turn -> suppressing follow-up only (keeping current/queued speech).");
+                }
+                else
+                {
+                    ArmSilentStop(5.0);
+                    _agentBusy = false;
+                    InterruptSpeech();
+                    if (!_recording)
+                    {
+                        _renderer.CaptionText = "";
+                        _renderer.CallState = MuseCallState.Idle;
+                        _renderer.IsListeningActive = false;
+                        _renderer.StatusText = _wakeListener is not null
+                            ? "En ligne — dis « Hey Patate » ou appuie"
+                            : "En ligne — appuie pour parler";
+                    }
+                    ResumeWakeWordIfIdle();
+                    _canvas.Invalidate();
+                    AppendLog("ConversationStop(silent=true) requested by Muse -> silent standby (no bye-bye).");
+                    TryResumeSpotifyAfterConversation("conversation_stop_silent");
+                }
             }
             else
             {

@@ -2049,6 +2049,75 @@ public sealed class MuseProtocolAndClientTests
     }
 
     [Fact]
+    public async Task SilentStop_PreservesSpeechDuringActiveWebAppTurn_AndFiresActionEvent()
+    {
+        DateTime now = new(2026, 12, 25, 19, 20, 0, DateTimeKind.Utc);
+
+        // Hors webapp : arrêt silencieux normal (faux positif / bruit de fond).
+        Assert.False(MuseTablet.UI.MuseTabletForm.ShouldPreserveSpeechOnSilentStop(
+            webAppOpen: false,
+            lastWebAppTurnUtc: now.AddSeconds(-2),
+            nowUtc: now,
+            isSpeaking: true,
+            isTtsReplyInFlight: true,
+            deferredReplyCount: 1));
+
+        // Webapp ouverte + action récente (< 15 s) : on préserve l'annonce vocale.
+        Assert.True(MuseTablet.UI.MuseTabletForm.ShouldPreserveSpeechOnSilentStop(
+            webAppOpen: true,
+            lastWebAppTurnUtc: now.AddSeconds(-5),
+            nowUtc: now,
+            isSpeaking: false,
+            isTtsReplyInFlight: false,
+            deferredReplyCount: 0));
+
+        // Webapp ouverte + parole en cours ou réponse différée : on préserve.
+        Assert.True(MuseTablet.UI.MuseTabletForm.ShouldPreserveSpeechOnSilentStop(
+            webAppOpen: true,
+            lastWebAppTurnUtc: now.AddSeconds(-60),
+            nowUtc: now,
+            isSpeaking: true,
+            isTtsReplyInFlight: false,
+            deferredReplyCount: 0));
+        Assert.True(MuseTablet.UI.MuseTabletForm.ShouldPreserveSpeechOnSilentStop(
+            webAppOpen: true,
+            lastWebAppTurnUtc: DateTime.MinValue,
+            nowUtc: now,
+            isSpeaking: false,
+            isTtsReplyInFlight: false,
+            deferredReplyCount: 1));
+
+        // Webapp ouverte mais inactive depuis longtemps sans parole : un vrai faux réveil est coupé.
+        Assert.False(MuseTablet.UI.MuseTabletForm.ShouldPreserveSpeechOnSilentStop(
+            webAppOpen: true,
+            lastWebAppTurnUtc: now.AddSeconds(-30),
+            nowUtc: now,
+            isSpeaking: false,
+            isTtsReplyInFlight: false,
+            deferredReplyCount: 0));
+
+        // WebAppActionInvoked se déclenche pour human_played mais pas pour state.
+        var invoked = new List<string>();
+        var tools = new MuseDeviceTools
+        {
+            WebAppActionCaller = (name, _, _) => Task.FromResult(new Dictionary<string, object?> { ["ok"] = true, ["action"] = name }),
+        };
+        tools.WebAppActionInvoked += name => invoked.Add(name);
+
+        using JsonDocument stateDoc = JsonDocument.Parse("""{"name":"state"}""");
+        _ = await tools.TryExecuteAsync("webapp.call_action", stateDoc.RootElement, CancellationToken.None);
+        Assert.Empty(invoked);
+
+        using JsonDocument playDoc = JsonDocument.Parse("""{"name":"human_played","params":{"card":"2 vert"}}""");
+        _ = await tools.TryExecuteAsync("webapp.call_action", playDoc.RootElement, CancellationToken.None);
+        Assert.Equal(new[] { "human_played" }, invoked);
+
+        // La description commands_v2 de conversation.stop interdit silent=true après un tour de jeu.
+        string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r-stop", "gadget-test", "Patate"));
+        Assert.Contains("NEVER call silent=true after playing a game turn", regJson);
+    }
+
+    [Fact]
     public async Task VoiceSetTone_ResolvesPresetsAliasesAndRegistersInCommandsV2()
     {
         var store = new MuseCredentialStore(Path.Combine(Path.GetTempPath(), "muse-tone-test-" + Guid.NewGuid().ToString("N")));

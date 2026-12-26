@@ -118,6 +118,7 @@ internal sealed class MuseDeviceTools
     public event Action<string>? EmotionSuggested;
     public event Action<MuseWebAppRequest>? WebAppRequested;
     public Func<string, string, CancellationToken, Task<Dictionary<string, object?>>>? WebAppActionCaller { get; set; }
+    public event Action<string>? WebAppActionInvoked; // action non-lecture appelée (ex. human_played) -> protège l'annonce vocale contre conversation.stop(silent=true)
     public event Action<MuseWebUrlRequest>? WebUrlRequested;
     public event Action? WebAppCloseRequested;
     public event Action<MuseImageDisplayRequest>? ImageRequested;
@@ -2138,10 +2139,15 @@ internal sealed class MuseDeviceTools
         {
             return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "pont vocal webapp non initialisé." };
         }
+        string trimmedName = name.Trim();
+        if (!string.Equals(trimmedName, "state", StringComparison.OrdinalIgnoreCase))
+        {
+            WebAppActionInvoked?.Invoke(trimmedName);
+        }
         string paramsJson = paramsEl.TryGetProperty("params", out JsonElement pEl) && pEl.ValueKind == JsonValueKind.Object
             ? pEl.GetRawText()
             : "{}";
-        Dictionary<string, object?> res = await WebAppActionCaller(name.Trim(), paramsJson, ct).ConfigureAwait(false);
+        Dictionary<string, object?> res = await WebAppActionCaller(trimmedName, paramsJson, ct).ConfigureAwait(false);
         return res;
     }
 

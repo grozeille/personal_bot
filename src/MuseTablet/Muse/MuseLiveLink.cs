@@ -237,7 +237,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         }
         else
         {
-            parts.Add("[Fin/bruit : sur bye bye / au revoir / stop / arrête d'écouter -> appelle `conversation.stop(silent=false)` et dis « Bye bye ! ». Sur bonne nuit / dors / dodo -> appelle `head.gesture(gesture=\"sleep\")` ET `conversation.stop(silent=false)`, et dis « Bonne nuit ! ». Si bruit / TV / charabia / pas adressé à toi -> appelle `conversation.stop(silent=true)` et réponds exactement [SILENCE].]");
+            parts.Add("[Fin/bruit : sur bye bye / au revoir / stop / arrête d'écouter -> appelle `conversation.stop(silent=false)` et dis « Bye bye ! ». Sur bonne nuit / dors / dodo -> appelle `head.gesture(gesture=\"sleep\")` ET `conversation.stop(silent=false)`, et dis « Bonne nuit ! ». Si bruit / TV / charabia / pas adressé à toi (JAMAIS après un tour de jeu ou `webapp.call_action` avec annonce à dire) -> appelle `conversation.stop(silent=true)` et réponds exactement [SILENCE].]");
         }
         return string.Join("\n", parts);
     }
@@ -2325,11 +2325,11 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["conversation.stop"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "End the active voice conversation and return the tablet immediately to wake-word standby (no follow-up listening). Call with silent=false (default) when the user says 'bye bye', 'au revoir', 'stop', 'bonne nuit' and reply briefly 'Bye bye !'. Call with silent=true when the audio is a false wake-word trigger, background noise, TV, gibberish, or conversation not addressed to you — the tablet immediately suppresses any spoken reply and returns silently to standby.",
+                        ["description"] = "End the active voice conversation and return the tablet immediately to wake-word standby (no follow-up listening). Call with silent=false (default) when the user says 'bye bye', 'au revoir', 'stop', 'bonne nuit' and reply briefly 'Bye bye !'. Call with silent=true ONLY when the audio is a false wake-word trigger, background noise, TV, gibberish, or conversation not addressed to you — the tablet immediately suppresses any spoken reply and returns silently to standby. NEVER call silent=true after playing a game turn, calling webapp.call_action, or announcing a move/reply (use silent=false or let the turn finish normally).",
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>
                         {
-                            ["silent"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "If true, suppress any spoken reply/bye-bye on the tablet (use for false wake-word triggers or background noise). Default false." },
+                            ["silent"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "If true, suppress any spoken reply/bye-bye on the tablet (ONLY for false wake-word triggers or background noise with nothing to say; NEVER after a game turn or webapp.call_action). Default false." },
                         },
                         ["timeout_ms"] = 5000,
                     },
