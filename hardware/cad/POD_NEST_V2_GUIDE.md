@@ -59,7 +59,8 @@ Guide de reprise du projet **v2 compact** (inspiré du Google Nest Hub, avec Pan
 | **Carte de distribution DAOKAI 2×6 pos.** | [B0H329WWWT](https://www.amazon.ca/dp/B0H329WWWT) | `11,59 $` | Répartiteur `+5 V / GND` à borniers vissé au fond |
 | **PATIKIL 5× câbles USB-A femelle fils nus** | [B0DRFGSMHF](https://www.amazon.ca/dp/B0DRFGSMHF) | `13,99 $` | 3 utilisés (Dell + HP + mini UPS), 22 AWG |
 | **Adaptateur USB-C femelle → micro-USB** | [B08888ST95](https://www.amazon.ca/dp/B08888ST95) | `7,59 $` | Sortie USB-C du mini UPS → alim Pi 1B *(optionnel si déjà en stock)* |
-| **Total estimé (hors taxes)** | | **`~59,35 $`** | *(ou **`~51,76 $`** si tu as déjà l’adaptateur USB-C → micro-USB)* |
+| **Ressorts traction inox `0,6×6×30 mm` (lot de 10)** | [B0FKY7Z93B](https://www.amazon.ca/dp/B0FKY7Z93B) | `13,69 $` | Mode ressorts arrière v2.2 : 2 en série/côté (4 utilisés, 6 de rechange) |
+| **Total estimé (hors taxes)** | | **`~73,04 $`** | *(ou **`~59,35 $`** sans les ressorts / **`~65,45 $`** si tu as déjà l’adaptateur USB-C → micro-USB)* |
 
 > **Note sur les câbles micro-USB coupés/dénudés :**
 > - OK pour alimenter la **tablette Dell** directement sur la carte `DAOKAI` (à condition d’utiliser un bon câble avec fils d’alim `22–24 AWG`, pas un câble cheap ultra-fin).
@@ -68,19 +69,27 @@ Guide de reprise du projet **v2 compact** (inspiré du Google Nest Hub, avec Pan
 ### C. Quincaillerie & consommables (à vérifier dans ton stock)
 - Vis **M2,5** × 6–8 mm (6× : 2 pour le Pi 1B, 4 pour le PCA9685)
 - Vis **M3** × 10–14 mm (12× : 4 couvercle, 4 MG996R Pan, 4 MG996R Tilt) + 8× M3 courtes (palonniers 25T)
-- Vis **M4** + écrous (8× pour le Lazy Susan `4"` haut/bas + 1× pivot coaxial M4 sur `piece3`)
+- Vis **M4** + écrous (8× pour le Lazy Susan `4"` haut/bas + 1× pivot coaxial M4 tête hex sur `piece2`/`piece3`)
+- *(v2.2 mode contrepoids)* : 4 plaques Onward (`RONA 35056163`), 6× M4×20 + 6× écrous frein M4, mousse EVA `76 × 38 mm`
+- *(v2.2 mode ressorts arrière)* : 1× tige filetée M4 (~88 mm) + 4× écrous frein M4 + entretoise droite (~22 mm) + 2× vis M3×16 + 4× écrous M3 + **4× `B0FKY7Z93B`** (2 en série/côté)
 - Vis photo **1/4"-20** courte (pince Ulanzi ST-29 sur `piece3`)
 - Fil souple **`18–20 AWG`** (rouge / noir, ~1 m) pour relier DC → WAGO → borniers
 - 4 patins silicone adhésifs **`Ø 16 mm`** (logements prévus sous la base) + optionnel : lest acier plat au fond
 
 ---
 
-## 4. Fichiers CAO & Impression 3D
+## 4. Fichiers CAO & Impression 3D (v2 / v2.2)
 
-Script paramétrique : `hardware/cad/generate_nest_pod.py` (et `hardware/cad/generate_pan_tilt_mount.py` pour `piece2` & `piece3`).  
-Assemblage complet à ouvrir dans FreeCAD : `hardware/cad/out/pod_nest_assemblage.step` (**120/120 paires à `0,00 mm³`** de collision, marge tablette **`+38,1 mm`** sur `Yaw ±90° / Pitch ±45°`).
+- **Décision d’architecture (ADR)** : [ADR-0001 — Compensation Tilt v2.2](../../docs/adr/0001-compensation-tilt-v2-2-contrepoids-vs-ressorts-arriere.md)
+- **Dossier clé USB fablab (UltiMaker S3, CPE 2,85 mm, 3 plateaux)** : [fablab_ultimaker_s3_v2_2/](fablab_ultimaker_s3_v2_2/) *(avec `LISEZMOI.txt`)*
+- **Scripts paramétriques** : `hardware/cad/generate_nest_pod.py`, `hardware/cad/generate_pan_tilt_mount.py` et `hardware/cad/tilt-contrepoids-cassette-onward-v2.2/`
+- **Assemblages complets FreeCAD (tous `PRODUCT` nommés, `0,00 mm³`)** :
+  - `tilt-contrepoids-cassette-onward-v2.2/out/assemblage_complet_v2_2.step` *(mode contrepoids)*
+  - `tilt-contrepoids-cassette-onward-v2.2/out/assemblage_ressorts_v2_2.step` *(mode ressorts arrière)*
+  - `hardware/cad/out/pod_nest_assemblage.step` *(v2 base sans contrepoids/ressorts)*
 
-Rendus HTML sauvegardés dans le repo (`hardware/cad/renders/`) :
+Rendus HTML sauvegardés dans le repo (`hardware/cad/renders/` & v2.2) :
+- [tilt-cassette-onward-v2_2.html](tilt-contrepoids-cassette-onward-v2.2/tilt-cassette-onward-v2_2.html) — fiche v2.2 générique (contrepoids + ressorts arrière)
 - [pod-nest-v2.html](renders/pod-nest-v2.html) — 4 vues complètes du Pod Nest v2 corrigé
 - [piece2-renfort.html](renders/piece2-renfort.html) — Zoom colonne alignée + gousset pleine largeur `36,2 mm`
 - [pod-nest-slots.html](renders/pod-nest-slots.html) — Zoom glissières en U des 2 HP `Ø 40 mm`
@@ -90,12 +99,16 @@ Rendus HTML sauvegardés dans le repo (`hardware/cad/renders/`) :
 
 ![Renfort bras Tilt — piece2_plateau_bras](renders/cad_piece2_renfort.png)
 
-| Fichier STL (`hardware/cad/out/`) | Volume | Orientation & Supports | Réglages slicer recommandés |
-| :--- | :---: | :--- | :--- |
-| `pod_nest_base.stl` | `229 cm³` | À plat (fond `Z=0`) • **0 support** | PLA/PETG, 3 périmètres, 20 % gyroïde |
-| `pod_nest_couvercle.stl` | `230 cm³` | Déjà retourné à plat (`Z=0`) • **0 support** | PLA/PETG, 4 périmètres, 25 % gyroïde |
-| `piece2_plateau_bras.stl` | `211 cm³` | À plat (plateau `Z=0`) • **0 support** | **PETG ou PLA, 4 périmètres, 25–30 % gyroïde** |
-| `piece3_support_ulanzi.stl` | `31 cm³` | Déjà orienté à plat (`Z=0`) • **0 support** | 4 périmètres, 25–30 % gyroïde |
+| Fichier STL | Volume | Plateau UltiMaker S3 | Orientation & Supports |
+| :--- | :---: | :---: | :--- |
+| `out/pod_nest_base.stl` | `230,2 cm³` | **1** | À plat (`Z=0`) • **0 support** |
+| `out/pod_nest_couvercle.stl` | `230,1 cm³` | **2** | Retourné à plat (`Z=0`) • **0 support** |
+| `out/piece2_plateau_bras.stl` | `207,0 cm³` | **3** | À plat (`Z=0`) • **0 support** *(1 solide + 2× M4 ressorts arrière)* |
+| `tilt-contrepoids-cassette-onward-v2.2/out/piece3_bras_cassette.stl` | `46,9 cm³` | **3** | À plat (`Z=0`) • **0 support** *(générique : cassette OU 3×2 M3 ressorts)* |
+| `tilt-contrepoids-cassette-onward-v2.2/out/cassette_corps.stl` | `58,5 cm³` | **3** | À plat (`Z=0`) • **0 support** *(ouverture haut)* |
+| `tilt-contrepoids-cassette-onward-v2.2/out/cassette_couvercle.stl` | `12,7 cm³` | **3** | Retourné à plat (`Z=0`) • **0 support** |
+
+*Réglages Cura conseillés (CPE 2,85 mm, `AA 0.4`) : `0,2 mm`, **4 périmètres**, **30–35 % gyroïde**, **0 support**, brim `5–8 mm` + colle sur verre (`~600–700 g` au total).*
 
 ---
 
@@ -112,9 +125,11 @@ Rendus HTML sauvegardés dans le repo (`hardware/cad/renders/`) :
 - [ ] Vérifier le **connecteur DC `B07JMY5XXT`** (trou arrière prévu à `Ø 11,2 mm`, ou passage câble simple si embase bornier non filetée) et confirmer **WAGO vs DAOKAI** (si DAOKAI : mesurer l’entraxe de ses trous de montage).
 - [ ] Regénérer les STL finaux (`generate_nest_pod.py`) et vérifier `0,00 mm³` sur toutes les paires.
 
-### Phase 3 — Impression 3D
-- [ ] Imprimer `pod_nest_base.stl` et `pod_nest_couvercle.stl`.
-- [ ] Imprimer `piece2_plateau_bras.stl` (nouvelle version avec colonne alignée + gousset pleine largeur `36,2 mm` + passage câble central) et `piece3_support_ulanzi.stl`.
+### Phase 3 — Impression 3D (fablab UltiMaker S3, CPE 2,85 mm)
+- [ ] Utiliser le dossier prêt à trancher [fablab_ultimaker_s3_v2_2/](fablab_ultimaker_s3_v2_2/) :
+  - [ ] Plateau 1 : `pod_nest_base.stl`
+  - [ ] Plateau 2 : `pod_nest_couvercle.stl`
+  - [ ] Plateau 3 : `piece2_plateau_bras.stl` + `piece3_bras_cassette.stl` + `cassette_corps.stl` + `cassette_couvercle.stl` *(ou `3a`/`3b` si le brim déborde)*
 
 ### Phase 4 — Montage électrique & Tests sur table *(avant de fermer)*
 - [ ] Câbler `BTF-LIGHTING 5 V / 6 A` → Embase DC → 2× WAGO `221-415` (`+5 V` / `GND`) → PCA9685 (`+ condo 1000 µF`) + 3× USB-A femelle.

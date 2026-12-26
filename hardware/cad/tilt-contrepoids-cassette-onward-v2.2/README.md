@@ -1,72 +1,74 @@
-# Tilt — contrepoids cassette Onward MONOBLOC à chargement par le haut (v2.2)
+# Tilt — pièce générique contrepoids cassette Onward / ressorts arrière (v2.2)
 
 Nomenclature des montages Patate :
 
 - **v1** : montage actuel sans impression 3D (équerres métal du commerce) ;
 - **v2** : montage avec impression 3D (`Pod Nest Pan/Tilt`) ;
-- **v2.2** : v2 imprimée 3D **+ contrepoids monobloc ouverture par le haut** — c'est cette version-ci.
+- **v2.2** : v2 imprimée 3D **+ pièce 3 générique (0 support) compatible au choix cassette contrepoids amovible OU ressorts de traction arrière** — c'est cette version-ci.
+- **ADR** : [ADR-0001 — Compensation Tilt v2.2](../../../docs/adr/0001-compensation-tilt-v2-2-contrepoids-vs-ressorts-arriere.md)
+- **Pack impression fablab (UltiMaker S3, CPE 2,85 mm, 3 plateaux)** : [../fablab_ultimaker_s3_v2_2/](../fablab_ultimaker_s3_v2_2/)
 
-Ajoutée dans son propre dossier sous `hardware/cad/`, sans modifier aucun CAD existant en dehors de l'empreinte hexagonale M4 ajoutée sur `piece2` : elle réutilise en lecture les pièces de `../generate_pan_tilt_mount.py` et `../generate_nest_pod.py` pour caler la géométrie et vérifier les collisions.
+Ajoutée dans son propre dossier sous `hardware/cad/`, elle réutilise en lecture les pièces de `../generate_pan_tilt_mount.py` et `../generate_nest_pod.py` pour caler la géométrie et vérifier les collisions.
 
-## Principe (monobloc + ouverture par le haut — 2 pièces, 2 vis M4)
+## Principe (0 support partout, 1 pièce générique, 2 modes au choix)
 
-La pièce 3 qui fixe la tablette et le logement de contrepoids ne font qu'**une seule pièce monobloc rigide** (`piece3_contrepoids_monobloc`) + un simple couvercle supérieur (`cassette_couvercle`) :
+Trois pièces simples à imprimer **sans aucun support** (`Z=0` à plat) :
 
-- **Pièce unique** : plaque frontale Ulanzi ST-29 (`1/4"-20` + 2× M3 anti-rotation) + bras latéraux alignés dans le plan exact de la pièce 3 (`jeu 0,8 mm` constant contre pièce 2) + évasements progressifs latéraux + cassette arrière intégrée (centre à **`94 mm`** derrière l'axe).
-- **Ouverture par le haut (`+Z`)** : logement de **`77,6 × 20,4 × 41,8 mm`** avec **fond plein porteur (`3,2 mm`)** pour déposer par le haut les plaques de renforcement Onward **3 po × 1½ po × ⅛ po** (`76,2 × 38,1 × 3,175 mm`, RONA article `35056163`, modèle `954FB30BC`) — **3 plaques nominales (place pour 6)** + mousse EVA derrière la pile. Les plaques ne tombent jamais lorsqu'on ouvre le couvercle.
-- **2 vis seulement, 0 insert laiton** : le couvercle supérieur à jupe de centrage (`2,5 mm`) se visse avec **2× M4×20** dans deux logements d'écrous prisonniers M4 intégrés dans les parois latérales de `9 mm`.
-- **Montage direct par le haut + axe pivot métal M4** : le cadre monobloc descend librement par-dessus le berceau de la pièce 2 (`poche servo vide`), on insère une **vis M4×16 tête hexagonale** depuis l'empreinte hexagonale noyée au fond de `piece2` (prof. `3,4 mm`, `0,0 mm` qui dépasse vers le servo), on glisse le MG996R par-dessus (qui emprisonne définitivement la tête de vis), on monte le palonnier rond 25T par la fenêtre centrale (`55 × 112 mm`, 4× M3 + vis centrale) et on ferme le pivot gauche par une rondelle + **écrou frein M4** à l'extérieur *(alternativement : écrou M4 standard noyé dans l'empreinte de `piece2` + vis M4×12 par l'extérieur)*.
-- **Course complète −66° .. +45°** vérifiée à **`0,00 mm³`** de collision contre pièce 2, MG996R Tilt, Pod Nest et antenne Wi-Fi sur `Yaw ±90°`.
+1. **`piece3_bras_cassette`** *(générique)* : remplace `piece3_support_ulanzi` 1-pour-1. Bras gauche et droit dans le plan exact de la pièce 3 (`jeu 0,8 mm` constant contre `piece2`), 2×2 trous M4 en bout arrière (`Y = −64,5 mm`) pour la cassette amovible **+ 3×2 trous M3 réglables (`Ø3,3 mm`, `Y = −20 / −28 / −36 mm, Z = +12 mm`) avec empreintes hexagonales M3 noyées côté interne** (`0,0 mm` de saillie vers `piece2`, toit 60° sans support) pour les ressorts arrière.
+2. **`cassette_corps`** : cassette amovible à **chargement par le haut (`+Z`)** avec **fond plein porteur (`3,2 mm`)** pour plaques Onward **3 po × 1½ po × ⅛ po** (`76,2 × 38,1 × 3,175 mm`, RONA `35056163`, modèle `954FB30BC`) — **3 plaques nominales (place pour 6)** + mousse EVA. Deux pattes de chape intégrales à l'avant donnent **3 positions indexées (88 / 96 / 104 mm)** sans aucune entretoise.
+3. **`cassette_couvercle`** : couvercle supérieur (`3,6 mm`) à jupe de centrage (`2,5 mm`), vissé par **2× M4×20** dans les écrous prisonniers intégrés aux parois latérales de `9 mm`.
 
-## Équilibrage & calibration
+### Option ressorts arrière (intégrée et vérifiée 3D : `0,00 mm³` sur `−45°..+90°`)
 
-Couple statique avant (horizontal, `pitch = 0°`) :
-- Dell Venue 8 Pro (~395 g à +60,5 mm) : `~2,39 kg·cm`
-- Pince Ulanzi ST-29 (~75 g à +47 mm) + avant pièce 3 (~25 g) : `~0,41 kg·cm`
-- **Total avant ≈ `2,80 kg·cm`** (viser `~2,4–2,6 kg·cm` de contrepoids pour garder un léger résiduel nez vers le bas qui supprime le jeu d'engrenage du servo).
+- **Ancienne piste rejetée (ressort par-dessus l'axe Tilt)** : supprimée du CAD (voir [ref_ressort_rejete_dessus_axe.png](ref_ressort_rejete_dessus_axe.png)) — le ressort se pliait/frottait sur l'axe Tilt quand la tablette se baisse (`d_axe = 1,0 mm` à `−45°`).
+- **Solution implémentée (schéma bras arrière → bas de colonne `piece2`)** : voir [ref_ressort_propose_arriere.png](ref_ressort_propose_arriere.png) et `out/assemblage_ressorts_v2_2.step`. Les ressorts restent **100 % derrière l'axe Tilt** sur toute la course (`−45°..+90°`), **jamais pliés** :
+  - **`piece2_plateau_bras`** : **2 trous traversants M4 (`Ø4,5 mm`)** dans la colonne pleine devant la goulotte câble (`Y_local = −48,0 mm`, **`Z_local = 36,0 mm`** nominal `−66°..+90°` et **`44,0 mm`** réglage fin `−45°..+90°`). Une tige filetée M4 (~88 mm) + écrous + entretoise droite (~22 mm) aligne les 2 ressorts dans le plan exact des bras (`X = −41,0` et `+34,1 mm`, jeu `1,0 mm` vs faces externes).
+  - **`piece3_bras_cassette`** : **3 positions M3 (`Y = −20 / −28 / −36 mm, Z = +12 mm`)** avec écrous M3 noyés à fleur côté interne + vis M3×16 + écrou d'arrêt extérieur.
+  - **Config A — Avec le lot `B0FKY7Z93B` (`0,6×6×30 mm`, ×10) : 2 ressorts en série par côté** (`4 ressorts` au total, `L0 ≈ 57 mm`, `k_eff ≈ 0,118 N/mm`, `Fi ≈ 1,05 N`, limite élastique sûre `122,4 mm`) aux trous **`Z_p2 = 36` ↔ `Y_p3 = −20`** *(ou `−28` pour un rappel plus ferme)* :
+    - `L = 112,8 mm` (`−45°`, 85 % limite sûre) → `99,3 mm` (`0°`, 65 %) → `81,4 mm` (`+45°`) → `70,2 mm` (`+90°`) *(toujours en tension)* ;
+    - Dégagement axe Tilt : `≥ 11,5 mm` · Couple résiduel : **`+0,13 kg·cm` à `0°`** (`+0,11..+0,26 kg·cm` sur `−45°..+75°`, `−0,24 kg·cm` à `+90°` — > 90 % compensé).
+  - **Config B — Avec 1 ressort standard `0,6×6×50 mm` par côté** (`k ≈ 0,14 N/mm`) aux trous **`Z_p2 = 36` ↔ `Y_p3 = −20`** :
+    - `L = 112,8 mm` (`−45°`) → `94,2 mm` (`0°`) → `74,4 mm` (`+45°`) → `70,2 mm` (`+90°`) ;
+    - Dégagement axe Tilt : `≥ 11,5 mm` · Couple résiduel : **`−0,27..+0,08 kg·cm`** sur toute la plage `−45°..+90°` *(compensation quasi-zéro gravité à 95 %)*.
 
-La tare arrière du monobloc + couvercle + 2× M4×20 apporte déjà **`~0,60 kg·cm`**. Avec des plaques Onward estimées à `60–68 g` pièce (à peser avant réglage) au centre fixe de **`94 mm`** :
+## Équilibrage & inertie
 
-| Configuration | Masse plaques | Couple total arrière | Usage |
-| :--- | :---: | :---: | :--- |
-| **3 plaques Onward** | `180–204 g` (~195 g) | **`2,43 kg·cm`** *(2,29–2,52)* | **Nominal** (léger résiduel nez bas ~0,37 kg·cm — ajustable finement avec quelques rondelles acier) |
-| **4 plaques Onward** | `240–272 g` (~260 g) | **`3,04 kg·cm`** *(2,86–3,16)* | Si micro Comica / accessoires ajoutés à l'avant |
-| **5–6 plaques** | jusqu'à ~400 g | jusqu'à ~4,3 kg·cm | Réserve (logement prévu pour 6 plaques max) |
-
-Mouvements Tilt doux et rampés recommandés (l'inertie autour de l'axe Tilt augmente).
+| Configuration | Couple statique résiduel *(à 0°)* | Inertie $J$ | Course haute max |
+| :--- | :---: | :---: | :---: |
+| Sans rien *(tablette + pince + pièce 3)* | `~2,80 kg·cm` | **`~22 kg·cm²`** *(×1,0)* | `+90°` |
+| **3 plaques Onward (88 / 96 / 104 mm)** | `~0,3 / 0,1 / −0,1 kg·cm` | `~45 kg·cm²` *(×2,05)* | `+45°` *(contact `+51°`)* |
+| **Ressorts arrière (`2× B0FKY7Z93B` en série/côté)** | **`0,00 kg·cm`** | **`~22 kg·cm²`** *(×1,0)* | **`+90°`** |
+| **Ressorts arrière (`1× 0,6×6×50 mm`/côté)** | **`−0,25 kg·cm`** *(±0,27 sur 135°)* | **`~22 kg·cm²`** *(×1,0)* | **`+90°`** |
 
 ## Contenu
 
-- `generate_cassette_onward_v2_2.py` — générateur `build123d` / OpenCASCADE (audit perçages + paires internes + montage vertical + collisions −66°..+45°, exports STL/STEP posés sur `Z=0`, rendu 4 panneaux Z-buffer 2×, page HTML)
-- `generate_assemblage_complet_v2_2.py` — assemblage complet v2.2 (Pod Nest v2 entier + électronique de référence + Lazy Susan + servos Pan/Tilt + pièce 2 + pièce 3 monobloc + couvercle supérieur + plaques + mousse + 2× M4×20 + pince + tablette) + contrôle balayage `Yaw ±90° / Pitch −66°..+45°`
-- `cad_tilt_cassette_onward_v2_2.png` — rendu 4 panneaux haute précision (Z-buffer 2×)
+- `generate_cassette_onward_v2_2.py` — générateur `build123d` / OpenCASCADE (audit perçages + ancrages arrière M3/M4 + paires internes aux 3 positions + course `−66°..+45°` avec cassette et vérif 3D complète ressorts Ø6 mm `−45°..+90°`, exports STL/STEP posés à plat sur `Z=0`, rendu 4 panneaux Z-buffer 2×, page HTML)
+- `generate_assemblage_complet_v2_2.py` — génère les **2 assemblages complets** (tous les `PRODUCT` STEP nommés explicitement) :
+  - **`out/assemblage_complet_v2_2.step`** — mode contrepoids (pitch `+15°`, centre `96 mm`)
+  - **`out/assemblage_ressorts_v2_2.step`** — mode ressorts arrière sur les **mêmes `piece2` + `piece3_bras_cassette`** (pitch `0°`, `Z_p2=36`, `Y_p3=−28`, tige M4 + entretoise + 2× vis M3 + 2 ressorts Ø6 mm)
+- `cad_tilt_cassette_onward_v2_2.png` — rendu 4 panneaux (Z-buffer 2×)
 - `tilt-cassette-onward-v2_2.html` — fiche récapitulative
-- `out/assemblage_complet_v2_2.step` — **assemblage complet à ouvrir dans FreeCAD** (pitch `+15°`)
-- `out/assemblage_complet_v2_2.png` — rendu Z-buffer 2× de l'assemblage complet
-- `out/piece3_contrepoids_monobloc.stl` / `.step` — pièce monobloc prête à trancher (`Z=0`)
-- `out/cassette_couvercle.stl` / `.step` — couvercle supérieur prêt à trancher (`Z=0`)
-- `out/assemblage_monobloc_v2_2.step` — sous-assemblage tête seule
+- `out/assemblage_complet_v2_2.png` & `out/assemblage_ressorts_v2_2.png` — rendus Z-buffer 2× des deux modes
+- `out/piece3_bras_cassette.stl` / `.step` (`46,9 cm³`, ~35 g PETG, **0 support**)
+- `out/cassette_corps.stl` / `.step` (`58,5 cm³`, ~43 g PETG, **0 support**)
+- `out/cassette_couvercle.stl` / `.step` (`12,7 cm³`, ~9 g PETG, **0 support**)
+- `out/assemblage_cassette_96mm.step` — sous-assemblage tête seule
 
 ## Régénérer
 
-Depuis la racine du dépôt :
-
 ```powershell
+uv run --python 3.11 --with build123d --with numpy --with matplotlib --with pillow python hardware\cad\generate_pan_tilt_mount.py
 uv run --python 3.11 --with build123d --with numpy --with matplotlib --with pillow python hardware\cad\tilt-contrepoids-cassette-onward-v2.2\generate_cassette_onward_v2_2.py
 uv run --python 3.11 --with build123d --with numpy --with matplotlib --with pillow python hardware\cad\tilt-contrepoids-cassette-onward-v2.2\generate_assemblage_complet_v2_2.py
-# variante d'angle : --pitch -66..+45
 ```
 
 ## Impression 3D & quincaillerie
 
-- **Matière** : **PETG conseillé** (tenue au fluage sous charge permanente), buse `0,4 mm`, couches `0,2 mm`, **4 périmètres**, remplissage **30–35 % gyroïde**.
-- **Orientation (les 2 `.stl` sont déjà posés sur `Z=0`)** :
-  - `piece3_contrepoids_monobloc.stl` (`108,1 cm³`, ~80 g PETG, `95,6 × 145,4 × 59,0 mm`) : droite (`+Z` vers le haut), **ouverture de la cassette vers le haut** → **0 support dans la cavité**, supports « plateau uniquement » sous les bras et le fond plat de la cassette. En bonus, les périmètres FDM filent en continu sur toute la longueur des bras (résistance maximale en flexion).
-  - `cassette_couvercle.stl` (`12,8 cm³`, ~9 g PETG, `95,6 × 26,8 × 6,1 mm`) : retourné à plat sur `Z=0`, jupe de centrage vers le haut — **0 support**.
-- **Quincaillerie minimale** :
+- **PETG conseillé**, buse `0,4 mm`, couches `0,2 mm`, **4 périmètres**, remplissage **30–35 % gyroïde**.
+- **0 support sur les 3 pièces** (tous les `.stl` sont déjà posés à plat sur `Z=0`).
+- **Quincaillerie** (100 % standard, **0 insert laiton**) :
   - **4 plaques Onward** (3 utilisées + 1 de réserve/calibration)
-  - **2× vis M4×20 + 2× écrous frein M4** (couvercle supérieur dans les logements prisonniers latéraux)
-  - **1× vis M4×16 tête hex + rondelle + écrou frein M4** (pivot gauche noyé dans `piece2`)
-  - **Mousse EVA** (~10 mm d'épaisseur pour 3 plaques, découpée à `76 × 38 mm`) derrière la pile
-
-Aucun achat ni impression confirmés au 2026-12-25.
+  - **6× vis M4×20 + 6× écrous frein M4** (4 chape bras ↔ cassette + 2 couvercle supérieur)
+  - **1× vis M4×16 tête hex + rondelle + écrou frein M4** (pivot gauche noyé dans l'empreinte hex de `piece2`)
+  - **Mousse EVA** découpée à `76 × 38 mm` derrière les plaques
+  - *(Mode ressorts arrière)* : 1× tige filetée M4 (~88 mm) + 4× écrous frein M4 + entretoise droite (~22 mm) + 2× vis M3×16 + 4× écrous M3 + soit **4× `B0FKY7Z93B` (`0,6×6×30 mm`, 2 en série/côté)**, soit **2× `0,6×6×50 mm`**

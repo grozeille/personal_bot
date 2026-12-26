@@ -1,0 +1,32 @@
+Patate v2.2 — Impression UltiMaker S3 (CPE 2,85 mm)
+=====================================================
+
+Contenu (6 STL, tous 1 solide unique, déjà orientés à plat Z=0) :
+
+  plateau_1/
+    - pod_nest_base.stl          (180,0 x 162,0 x  56,0 mm)
+
+  plateau_2/
+    - pod_nest_couvercle.stl     (180,0 x 162,0 x  17,5 mm)
+
+  plateau_3/  (total ~208 x 169 x 139,4 mm sur plateau 230 x 190 x 200 mm)
+    - piece2_plateau_bras.stl    ( 98,0 x 107,0 x 139,4 mm)
+    - piece3_bras_cassette.stl   ( 67,1 x  48,0 x 110,0 mm)
+    - cassette_corps.stl         ( 95,6 x  60,4 x  45,0 mm)  [optionnel si ressorts uniquement]
+    - cassette_couvercle.stl     ( 95,6 x  26,4 x   6,1 mm)  [optionnel si ressorts uniquement]
+
+Réglages Cura recommandés :
+  - Machine       : UltiMaker S3, Print Core AA 0.4, mono-extrusion
+  - Matériau      : CPE 2,85 mm
+  - Couches       : 0,2 mm
+  - Périmètres    : 4 (Wall Line Count = 4)
+  - Remplissage   : 30-35 % gyroïde (ou cubique)
+  - Supports      : DÉSACTIVÉS (0 support sur les 6 pièces)
+  - Adhérence     : Brim (5-8 mm selon place sur plateau 3) + colle sur le verre
+
+Astuce plateau 3 :
+  Si le brim CPE fait dépasser les zones grises de Cura, répartir en 2 jobs :
+    - 3a : piece2_plateau_bras.stl + cassette_couvercle.stl
+    - 3b : cassette_corps.stl + piece3_bras_cassette.stl
+
+Quantité estimée : ~600-700 g de CPE au total (volume plein 785 cm³).

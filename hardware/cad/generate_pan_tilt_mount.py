@@ -90,6 +90,13 @@ TILT_POCKET_BACK_X = TILT_EAR_X - SERVO_H_BELOW_EAR          # -24.2 mm
 TILT_BACK_WALL_X = TILT_POCKET_BACK_X - TILT_WALL_LEFT_T     # -30.2 mm
 TILT_HORN_FACE_X = TILT_EAR_X + SERVO_H_TO_HORN              # +24.1 mm
 
+# Ancrages ressorts de traction arrière dans la colonne pleine de la pièce 2
+# (X traversant [-30,2 ; +6,0], 100 % plein devant la goulotte câble Y<-55,
+#  et dégagé des bras arrière de piece3_bras_cassette jusqu'à +90° !)
+SPRING_P2_Y_LOCAL = -48.0
+SPRING_P2_Z_LOCALS = (36.0, 44.0)  # 36 mm nominal (-66°..+90°), 44 mm réglage fin (-45°..+90°)
+SPRING_P2_HOLE_R = 2.25            # trou traversant M4 (Ø4,5 mm) pour tige filetée M4 ~86 mm
+
 
 def make_ls_corner_slots(slot_depth: float, cbore_depth: float = 0.0, cbore_w: float = 9.2):
     """Crée les 4 trous oblongs radiaux aux coins du Lazy Susan 4\" (entraxe 78..86 mm)."""
@@ -260,8 +267,8 @@ def build_piece2_plateau_bras() -> bd.Part:
                 (-31.0, plate_t - 0.5),   # Base avant (dégage largement le coupleur central Y=0 !)
                 (-41.0, 34.0),            # Retrait sous le débattement de la tablette à -45°
                 (-41.0, 68.0),            # Début du gousset d'épaule pleine largeur (pente ~45°)
-                (-7.0, cradle_z_bot + 1.0),   # Sous le berceau Tilt (100 % porté sans cisaillement)
-                (-56.0, cradle_z_bot + 1.0),
+                (-7.0, cradle_z_bot + 1.5),   # Noyé 1,5 mm dans le fond plein du berceau Tilt (1 seul solide !)
+                (-54.8, cradle_z_bot + 1.5),  # Reste en retrait du dos arrondi du berceau (-55,1)
                 (-58.0, 48.0),            # Dos profilé
             )
         bd.extrude(amount=cradle_depth)
@@ -284,10 +291,11 @@ def build_piece2_plateau_bras() -> bd.Part:
         cradle_y_max = tilt_cy + (SERVO_LEN / 2.0 + 13.5)  # +11.7 mm (laisse 5,5 mm plein devant poche câble 8 mm)
         cradle_l = cradle_y_max - cradle_y_min
         cradle_cy = 0.5 * (cradle_y_min + cradle_y_max)
+        cradle_cz = 0.5 * (cradle_z_bot + cradle_z_top)  # 120.5 mm (aligné sur cradle_z_bot=101.6..139.4 !)
         cradle_h = cradle_z_top - cradle_z_bot
 
         with bd.BuildSketch(bd.Plane.YZ.offset(cradle_x_max)):
-            with bd.Locations((cradle_cy, tilt_cz)):
+            with bd.Locations((cradle_cy, cradle_cz)):
                 bd.RectangleRounded(cradle_l, cradle_h, radius=4.5)
         bd.extrude(amount=-cradle_depth)
 
@@ -344,6 +352,16 @@ def build_piece2_plateau_bras() -> bd.Part:
                                     align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MAX),
                                     mode=bd.Mode.SUBTRACT)
 
+        # 2 trous traversants M4 (Ø4,5 mm) d'ancrage ressorts arrière dans la colonne pleine
+        # (Y=-48,0, Z=36,0 nominal & 44,0 réglage fin -> 100 % plein devant la goulotte câble,
+        #  0,00 mm³ vs bras arrière piece3_bras_cassette jusqu'à +90° !)
+        for sz in SPRING_P2_Z_LOCALS:
+            with bd.Locations((cradle_x_min - 1.0, SPRING_P2_Y_LOCAL, sz)):
+                with bd.Locations(bd.Rotation(0, 90, 0)):
+                    bd.Cylinder(radius=SPRING_P2_HOLE_R, height=cradle_depth + 2.0,
+                                align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
+                                mode=bd.Mode.SUBTRACT)
+
         # 5) Goulotte passe-câble verticale à l'ARRIÈRE de la colonne (centrée sur la colonne X = -12,1 mm)
         #    puis tunnel en bas de colonne + rigole sur le plateau -> trou central côté -X DANS le Ø 54 mm
         #    du Lazy Susan (zéro câble qui traîne dehors et zéro traction lors des rotations Pan !)
@@ -386,6 +404,7 @@ def build_piece2_plateau_bras() -> bd.Part:
                                 align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
                                 mode=bd.Mode.SUBTRACT)
 
+    assert len(p2.part.solids()) == 1, f"piece2_plateau_bras doit être 1 solide unique (obtenu {len(p2.part.solids())}) !"
     return p2.part
 
 
@@ -595,6 +614,7 @@ def check_pitch_clearance() -> None:
 
 
 def export_part(part: bd.Part, name: str) -> None:
+    assert len(part.solids()) == 1, f"{name} doit être 1 seul solide connexe (obtenu {len(part.solids())}) !"
     stl_path = OUT_DIR / f"{name}.stl"
     step_path = OUT_DIR / f"{name}.step"
     bd.export_stl(part, str(stl_path), tolerance=0.05, angular_tolerance=0.1)

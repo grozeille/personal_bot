@@ -12,9 +12,16 @@ Conception paramétrique générée avec **`build123d` (OpenCASCADE)** — inspi
 | Fichier | Rôle | Dimensions | Volume (100 % plein) | Supports |
 | :--- | :--- | :---: | :---: | :---: |
 | `piece1_socle_base.stl` / `.step` | Socle fixe + berceau MG996R Pan + sortie câble arrière | `132 × 132 × 53,0 mm` | `238,9 cm³` | **Aucun** |
-| `piece2_plateau_bras.stl` / `.step` | Plateau haut Lazy Susan + coupleur 25T + colonne arrière courbée + cage Tilt + goulotte câble | `98 × 107 × 139 mm` | `204,3 cm³` | **Tree supports** *(plateau uniquement, sous l'avant de la cage Tilt)* |
-| `piece3_support_ulanzi.stl` / `.step` | *(Bonus)* Étrier en U double appui (`25T` droite + `M4` gauche) vers le `1/4"-20` de l'Ulanzi ST-29 | `67,1 × 42 × 50,5 mm` | `31,1 cm³` | **Aucun** |
-| `assemblage_complet.step` | Assemblage de référence complet (ouvrable dans FreeCAD / Fusion / OrcaSlicer) | — | — | — |
+| `piece2_plateau_bras.stl` / `.step` | Plateau haut Lazy Susan + coupleur 25T + colonne arrière alignée + cage Tilt + empreinte hex M4 + **2 trous M4 ressorts arrière (`Z = 36 / 44 mm`)** | `98 × 107 × 139,4 mm` | `207,0 cm³` | **Aucun** *(1 solide unique)* |
+| `piece3_support_ulanzi.stl` / `.step` | *(v2 sans bras)* Étrier en U double appui (`25T` droite + `M4` gauche) vers le `1/4"-20` de l'Ulanzi ST-29 | `67,1 × 42 × 50,5 mm` | `31,1 cm³` | **Aucun** |
+| `assemblage_complet.step` | Assemblage de référence v2 (ouvrable dans FreeCAD / Fusion / OrcaSlicer) | — | — | — |
+
+### Variante v2.2 (recommandée) — Pièce générique contrepoids / ressorts arrière
+
+- **Documentation & fichiers** : [tilt-contrepoids-cassette-onward-v2.2/README.md](tilt-contrepoids-cassette-onward-v2.2/README.md)
+- **ADR (choix contrepoids vs ressorts arrière)** : [ADR-0001](../../docs/adr/0001-compensation-tilt-v2-2-contrepoids-vs-ressorts-arriere.md)
+- **Dossier clé USB fablab (UltiMaker S3, CPE 2,85 mm, 3 plateaux)** : [fablab_ultimaker_s3_v2_2/](fablab_ultimaker_s3_v2_2/)
+- **Remplace `piece3_support_ulanzi`** par `piece3_bras_cassette` (`46,9 cm³`, 0 support) compatible au choix avec la cassette Onward (`cassette_corps` + `cassette_couvercle`) ou **2× `B0FKY7Z93B` en série/côté** à l'arrière.
 
 ### Boîtier électronique séparé — Option A (Pi 1 B Rev 2 + PCA9685)
 

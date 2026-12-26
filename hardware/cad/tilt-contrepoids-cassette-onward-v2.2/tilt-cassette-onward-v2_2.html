@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="fr"><head><meta charset="utf-8">
-<title>Patate Tilt — Contrepoids Monobloc Onward (v2.2)</title>
+<title>Patate Tilt v2.2 — 2 pièces (0 support) + attaches ressorts M3</title>
 <style>
 body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:transparent;color:var(--foreground,#e5e7eb);font-size:13px;line-height:1.45}
 .img-wrap{border-radius:8px;overflow:hidden;border:1px solid var(--border,#2e3440);background:#0e1117}
@@ -16,35 +16,35 @@ ul{margin:0;padding-left:16px}li{margin:2px 0}
 .note{margin-top:10px;padding:9px 12px;border-radius:8px;background:var(--card,#1c2128);border:1px solid var(--border,#2e3440);color:var(--muted-foreground,#9aa4b2);font-size:12px}
 code{font-family:ui-monospace,monospace;font-size:11.5px;background:#272e3a;padding:1px 4px;border-radius:4px}
 </style></head><body>
-<div class="img-wrap"><img src="cad_tilt_cassette_onward_v2_2.png" alt="Patate Tilt contrepoids monobloc chargement par le haut v2.2"></div>
+<div class="img-wrap"><img src="cad_tilt_cassette_onward_v2_2.png" alt="Patate Tilt v2.2 — 2 pièces 0 support + attaches ressorts M3"></div>
 <div class="grid">
-<div class="card"><h3>Monobloc — Ouverture par le haut</h3>
-<div class="kpi"><div><div class="lbl">Pièces 3D</div><div class="val ok">2 pièces</div></div>
-<div><div class="lbl">Visserie</div><div class="val ok">2× M4×20</div></div>
-<div><div class="lbl">Centre / axe</div><div class="val sky">94 mm</div></div></div>
-<ul><li><code>piece3_contrepoids_monobloc</code> : plaque Ulanzi + bras alignés + cassette fusionnée</li>
-<li><strong>Chargement par le haut (+Z)</strong> : les plaques reposent sur un fond plein <code>3,2 mm</code> et ne tombent jamais à l'ouverture</li>
-<li><code>cassette_couvercle</code> : couvercle supérieur à jupe de centrage (2,5 mm)</li>
-<li>Logement <code>77,6 × 20,4 × 41,8 mm</code> : 3–4 plaques Onward nominales (place pour 6)</li></ul></div>
-<div class="card"><h3>Équilibrage &amp; Calibration</h3>
-<ul><li>Couple avant (Dell 395 g + Ulanzi ~75 g + avant pièce 3) ≈ <code>2,8 kg·cm</code></li>
-<li>Tare arrière monobloc + couvercle + 2× M4 ≈ <code>0,60 kg·cm</code></li>
-<li><strong>3 plaques Onward</strong> (~195 g à 94 mm) : <strong>≈ <code>2,43 kg·cm</code></strong> (léger résiduel nez bas ~0,37 kg·cm = idéal)</li>
-<li><strong>4 plaques Onward</strong> (~260 g) : <code>3,04 kg·cm</code> (si micro/accessoires ajoutés)</li>
-<li>Mousse EVA derrière la pile contre les vibrations ; réglage fin par rondelles acier</li></ul></div>
-<div class="card"><h3>Impression 3D (PETG conseillé)</h3>
-<ul><li><code>piece3_contrepoids_monobloc.stl</code> : droite sur <code>Z=0</code> (ouverture cassette vers le haut) — <strong>0 support dans la cavité</strong>, supports plateau uniquement sous les bras et le fond plat</li>
-<li><strong>Résistance maximale</strong> : les périmètres FDM filent en continu sur toute la longueur des bras</li>
-<li><code>cassette_couvercle.stl</code> : retourné à plat (<code>Z=0</code>) — <strong>0 support</strong></li>
-<li><strong>0 insert laiton</strong> : 2 écrous prisonniers M4 intégrés dans les parois de 9 mm</li></ul></div>
-<div class="card"><h3>Vérifications CAD (OpenCASCADE)</h3>
+<div class="card"><h3>2 pièces — 0 support partout</h3>
+<div class="kpi"><div><div class="lbl">Supports</div><div class="val ok">0 support</div></div>
+<div><div class="lbl">Positions</div><div class="val sky">88/96/104</div></div>
+<div><div class="lbl">Visserie</div><div class="val">6× M4×20</div></div></div>
+<ul><li><code>piece3_bras_cassette.stl</code> : à plat sur face avant (<code>Z=0</code>), <strong>0 support</strong></li>
+<li><code>cassette_corps.stl</code> : à plat sur fond plein <code>3,2 mm</code>, <strong>ouverture haut</strong>, <strong>0 support</strong></li>
+<li><code>cassette_couvercle.stl</code> : retourné à plat, jupe 2,5 mm, <strong>0 support</strong></li>
+<li>0 entretoise, 0 insert laiton (écrous prisonniers M4 intégrés)</li></ul></div>
+<div class="card"><h3>Option ressorts arrière intégrée</h3>
+<div class="kpi"><div><div class="lbl">Inertie</div><div class="val ok">×1,0</div></div>
+<div><div class="lbl">Course</div><div class="val ok">−45°..+90°</div></div></div>
+<ul><li><strong><code>piece2</code></strong> : 2 trous traversants <strong>M4 (Ø4,5 mm)</strong> dans la colonne pleine (<code>Y=−48, Z=36 / 44</code>) pour tige M4 + entretoise droite</li>
+<li><strong><code>piece3</code></strong> : 3×2 trous <strong>M3 (Ø3,3 mm)</strong> sur les bras arrière (<code>Y=−20 / −28 / −36, Z=+12</code>) + écrous M3 noyés côté interne (0 saillie)</li>
+<li>Ressorts toujours derrière l'axe (<strong>jamais pliés</strong>) : compatible <code>2× B0FKY7Z93B</code> en série/côté (<code>0,00 kg·cm</code> @ <code>0°</code>) ou <code>0,6×6×50 mm</code></li>
+<li>Dévisser 4× M4 pour retirer la cassette — <strong>même pièce générique</strong></li></ul></div>
+<div class="card"><h3>Équilibrage contrepoids</h3>
+<ul><li>Couple avant ≈ <code>2,8 kg·cm</code> · inertie sans lest ≈ <code>22 kg·cm²</code></li>
+<li><strong>3 plaques Onward</strong> (~195 g) : <code>2,47 / 2,67 / 2,89 kg·cm</code> (88 / 96 / 104 mm)</li>
+<li>Inertie avec cassette + 3 plaques : ≈ <code>45 kg·cm²</code> (<strong>×2,05</strong>)</li>
+<li>Place jusqu'à <strong>6 plaques</strong> + mousse EVA derrière la pile</li></ul></div>
+<div class="card"><h3>Vérifications OpenCASCADE</h3>
 <div class="kpi"><div><div class="lbl">Collisions</div><div class="val ok">0.00 mm³</div></div>
-<div><div class="lbl">Course Tilt</div><div class="val ok">−66°..+45°</div></div>
-<div><div class="lbl">Jeu min p2</div><div class="val yel">+6.5 mm</div></div></div>
-<ul><li>Perçages d'axe Tilt (25T + 4×M3 + pivot M4) vérifiés libres (<code>0,00 mm³</code>)</li>
-<li>Montage vertical par le haut sur pièce 2 + MG996R vérifié (<code>0,00 mm³</code>)</li>
-<li>Collisions internes (3 à 6 plaques + mousse + couvercle + vis M4) : <code>0,00 mm³</code></li>
-<li>Course complète <code>−66°..+45°</code> contre pièce 2 &amp; MG996R : <code>0,00 mm³</code></li></ul></div>
+<div><div class="lbl">Jeu min p2</div><div class="val yel">+2.9 mm</div></div>
+<div><div class="lbl">Solides/pièce</div><div class="val ok">1 / 1</div></div></div>
+<ul><li><code>piece2_plateau_bras</code> fusionnée en <strong>1 solide unique</strong> (bug −0,5 mm corrigé !)</li>
+<li>Perçages Tilt (25T + 4×M3 + pivot M4) &amp; ressorts M3 libres (<code>0,00 mm³</code>)</li>
+<li>Avec cassette : <code>−66°..+45°</code> OK (contact +51°) · Sans cassette : <strong><code>−66°..+90°</code></strong></li></ul></div>
 </div>
-<div class="note"><strong>Quincaillerie minimale :</strong> 4 plaques Onward (RONA 35056163 — 3 utilisées + 1 de réserve), <strong>2× vis M4×20 + 2× écrous frein M4</strong> (couvercle), <strong>1× vis M4×16 tête hex + écrou frein</strong> (pivot gauche noyé dans pièce 2), mousse EVA ~10 mm découpée à <code>76 × 38 mm</code>.</div>
+<div class="note"><strong>Quincaillerie (CPE/PETG, 4 périmètres, 30–35 %, 0 support) :</strong> 4 plaques Onward (RONA 35056163), <strong>6× M4×20 + 6× écrous frein M4</strong>, <strong>1× M4×16 tête hex + écrou frein</strong> (pivot gauche noyé dans <code>piece2</code>), mousse EVA <code>76 × 38 mm</code>. Mode ressorts arrière : <strong>4× <code>B0FKY7Z93B</code></strong> (2 en série/côté, <code>Z=36 ↔ Y=−20</code>), tige filetée M4 (~88 mm) + écrous frein + entretoise droite (~22 mm) + 2× vis M3×16 + 4× écrous M3.</div>
 </body></html>
