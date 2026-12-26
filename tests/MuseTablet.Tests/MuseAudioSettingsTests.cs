@@ -1891,9 +1891,11 @@ public sealed class MuseAudioSettingsTests
     [Fact]
     public async Task ProgressiveDisclosure_DynamicVoiceContextNote_RoutesOnlyRelevantDomains_And_KeepsGuideCompact()
     {
-        // 1. Le guide par défaut garde une large marge sous 4096 o (index compact renvoyant aux schémas commands_v2)
+        // 1. Le guide par défaut tient sous la vraie limite dure Muse/SDK pour device.guide
+        //    (4096 o UTF-8, cf. muse-gadget-sdk linux/AGENTS.md) — index compact renvoyant aux schémas commands_v2.
+        //    L'ancien seuil de 3000 o était un budget interne « compact », pas une limite Muse.
         int guideBytes = System.Text.Encoding.UTF8.GetByteCount(MuseCredentialStore.DefaultGuideMarkdown);
-        Assert.True(guideBytes <= 3000, $"DefaultGuideMarkdown should stay compact (<= 3000 B), got {guideBytes} B");
+        Assert.True(guideBytes <= MuseCredentialStore.MaxGuideUtf8Bytes, $"DefaultGuideMarkdown is {guideBytes} B (> {MuseCredentialStore.MaxGuideUtf8Bytes} B SDK limit)");
         Assert.Contains("commands_v2", MuseCredentialStore.DefaultGuideMarkdown, StringComparison.Ordinal);
 
         // 2. Zéro faux positif sur des mots français courants (« petit poisson content sérieux animal »)

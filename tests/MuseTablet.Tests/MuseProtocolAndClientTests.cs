@@ -1457,8 +1457,8 @@ public sealed class MuseProtocolAndClientTests
         Assert.Equal(true, mRes!["ok"]);
         Assert.Equal(2, sentLines.Count);
         Assert.Contains("\"yaw\":-15", sentLines[1]);
-        // head.move pitch=10 est un décalage depuis le repos actif -45 -> envoyé -35.
-        Assert.Contains("\"pitch\":-35", sentLines[1]);
+        // head.move pitch=10 est un décalage depuis le repos actif +45 -> envoyé +55.
+        Assert.Contains("\"pitch\":55", sentLines[1]);
 
         // Gestes : pitch et yaw relatifs à la dernière pose (ici yaw=-15, pitch=-35 après head.move).
         static double[] SentPitches(string line)
@@ -1477,7 +1477,7 @@ public sealed class MuseProtocolAndClientTests
         using JsonDocument nParams = JsonDocument.Parse("""{"gesture":"nod_yes"}""");
         var nRes = await tools.TryExecuteAsync("head.gesture", nParams.RootElement, CancellationToken.None);
         Assert.Equal(true, nRes!["ok"]);
-        Assert.Equal(new[] { -35.0, -44.0, -35.0, -44.0, -35.0 }, SentPitches(sentLines[^1]));
+        Assert.Equal(new[] { 55.0, 46.0, 55.0, 46.0, 55.0 }, SentPitches(sentLines[^1]));
         Assert.Equal(new[] { -15.0, -15.0, -15.0, -15.0, -15.0 }, SentYaws(sentLines[^1]));
 
         // head.move avec yaw seul ne doit pas inclure "pitch" (préserve le Tilt courant).
@@ -1498,11 +1498,11 @@ public sealed class MuseProtocolAndClientTests
         Assert.Equal(true, wRes!["ok"]);
         Assert.Equal("{\"sleep\":false}\n", sentLines[^1]);
 
-        // Vérifie aussi que les pistes sleep / wake_up embarquées ciblent bien -66° et -45° (jamais 0°).
+        // Vérifie aussi que les pistes sleep / wake_up embarquées ciblent bien +24° et +45° (jamais 0°).
         await head.SendMovesAsync(sleepGesture.MovesJson, applyAnchorYaw: false, gestureName: sleepGesture.Name);
-        Assert.Equal(-66.0, SentPitches(sentLines[^1])[^1]);
+        Assert.Equal(24.0, SentPitches(sentLines[^1])[^1]);
         await head.SendMovesAsync(wakeGesture.MovesJson, applyAnchorYaw: false, gestureName: wakeGesture.Name);
-        Assert.Equal(-45.0, SentPitches(sentLines[^1])[^1]);
+        Assert.Equal(45.0, SentPitches(sentLines[^1])[^1]);
 
         // Webapp interactive ouverte : la tête ne doit pas bouger (garde-fou tools).
         int sentBeforeWebApp = sentLines.Count;
