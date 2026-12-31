@@ -483,6 +483,13 @@ internal sealed class MuseTabletForm : Form
                         MuseFaceFramer.CancelActiveSpeakerLook();
                         ResetConversationFaceLook();
                         ClearPendingSpeakerFace();
+                        _wakeListener?.Pause();
+                        AppendLog("WakeWord paused (sleep)");
+                    }
+                    else
+                    {
+                        ResumeWakeWordIfIdle();
+                        AppendLog("WakeWord resume requested (wake up)");
                     }
                     _ = Task.Run(async () =>
                     {
@@ -689,9 +696,24 @@ internal sealed class MuseTabletForm : Form
         }
     }
 
+    internal static bool CanResumeWakeWord(
+        bool faceDown,
+        bool isSleeping,
+        bool recording,
+        bool speaking,
+        bool videoPlaying,
+        bool webSiteOrAppOpen) =>
+        !faceDown && !isSleeping && !recording && !speaking && !videoPlaying && !webSiteOrAppOpen;
+
     private void ResumeWakeWordIfIdle()
     {
-        if (!_faceDown && !_recording && !_speaking && !_webAppOverlay.IsVideoPlaying && !_webAppOverlay.IsWebSiteOrAppOpen)
+        if (CanResumeWakeWord(
+            _faceDown,
+            _renderer.IsSleeping,
+            _recording,
+            _speaking,
+            _webAppOverlay.IsVideoPlaying,
+            _webAppOverlay.IsWebSiteOrAppOpen))
         {
             _wakeListener?.Resume();
         }

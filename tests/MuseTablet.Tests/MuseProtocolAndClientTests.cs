@@ -2633,6 +2633,12 @@ public sealed class MuseProtocolAndClientTests
         Assert.False(MuseTablet.UI.MuseTabletForm.ShouldSendLowBatteryMuseAlert(true, System.Windows.Forms.PowerLineStatus.Offline, 0.08f, true, false));
         Assert.False(MuseTablet.UI.MuseTabletForm.ShouldSendLowBatteryMuseAlert(true, System.Windows.Forms.PowerLineStatus.Offline, 0.08f, false, true));
         Assert.False(MuseTablet.UI.MuseTabletForm.ShouldSendLowBatteryMuseAlert(false, System.Windows.Forms.PowerLineStatus.Offline, 0.05f, false, false));
+
+        // 7. Wake word mis en pause pendant le sommeil (économie batterie)
+        Assert.True(MuseTablet.UI.MuseTabletForm.CanResumeWakeWord(false, false, false, false, false, false));
+        Assert.False(MuseTablet.UI.MuseTabletForm.CanResumeWakeWord(false, true, false, false, false, false));
+        Assert.False(MuseTablet.UI.MuseTabletForm.CanResumeWakeWord(true, false, false, false, false, false));
+        Assert.False(MuseTablet.UI.MuseTabletForm.CanResumeWakeWord(false, false, false, false, false, true));
     }
 
     [Fact]
