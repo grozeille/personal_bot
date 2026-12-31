@@ -157,6 +157,10 @@ internal sealed class MuseTabletForm : Form
     private int _updateApplyInProgress;
     private PowerLineStatus? _lastPowerLine;
     private bool _lowBatteryNotified;
+    private bool _lowBatteryMuseNotified;
+    private int _lowBatteryMuseAlertInProgress;
+    internal const float LowBatteryMuseThreshold = 0.10f;
+    internal const float LowBatteryMuseResetThreshold = 0.20f;
     private readonly object _deferredRepliesLock = new();
     private readonly List<(MuseAssistantReply Reply, DateTime QueuedUtc)> _deferredRepliesWhileRecording = new();
     private readonly HashSet<string> _voiceRepeatedMessageIds = new(StringComparer.Ordinal);
@@ -960,7 +964,9 @@ internal sealed class MuseTabletForm : Form
             {
                 "spotify" => SettingsTab.Spotify,
                 "routines" => SettingsTab.Routines,
+                "tv" => SettingsTab.Tv,
                 "stt" => SettingsTab.Stt,
+                "head" => SettingsTab.Head,
                 _ => SettingsTab.Audio,
             };
             OpenSettings(initialTab);
@@ -1826,7 +1832,7 @@ internal sealed class MuseTabletForm : Form
         _renderer.SettingsPanel.ClearDeleteConfirm();
         _renderer.SettingsPanel.RevealMetaApiKey = false;
         _renderer.SettingsPanel.RevealSpotifyClientId = false;
-        _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify);
+        _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify, _liveLink?.DeviceTools.TvDevices);
         _renderer.SettingsOpen = true;
         AppendLog($"Settings opened (tab={_renderer.SettingsPanel.ActiveTab})");
         _canvas.Invalidate();
@@ -1835,7 +1841,7 @@ internal sealed class MuseTabletForm : Form
     private void HandleSettingsPanelTap(Point at)
     {
         SettingsHit hit = _renderer.SettingsPanel.HitTest(at.X, at.Y, ClientSize.Width, ClientSize.Height);
-        if (hit.Kind is not (SettingsHitKind.RoutineDelete or SettingsHitKind.SpotifyDeleteFavorite))
+        if (hit.Kind is not (SettingsHitKind.RoutineDelete or SettingsHitKind.SpotifyDeleteFavorite or SettingsHitKind.TvSavedDelete))
         {
             _renderer.SettingsPanel.ClearDeleteConfirm();
         }
@@ -1845,6 +1851,27 @@ internal sealed class MuseTabletForm : Form
                 _renderer.SettingsPanel.RevealMetaApiKey = false;
                 _renderer.SettingsPanel.RevealSpotifyClientId = false;
                 _renderer.SettingsOpen = false;
+                break;
+            case SettingsHitKind.TabTv:
+                _renderer.SettingsPanel.RevealMetaApiKey = false;
+                _renderer.SettingsPanel.RevealSpotifyClientId = false;
+                _renderer.SettingsPanel.ActiveTab = SettingsTab.Tv;
+                _renderer.SettingsPanel.SyncTvState(_liveLink?.DeviceTools.TvDevices);
+                break;
+            case SettingsHitKind.TvDetect:
+                DetectTvsInBackground();
+                break;
+            case SettingsHitKind.TvDetectedAdd:
+                AddOrUpdateDetectedTvFromPanel(hit.DeviceNumber);
+                break;
+            case SettingsHitKind.TvSavedPairOrTest:
+                PairOrTestSavedTvFromPanel(hit.TargetId);
+                break;
+            case SettingsHitKind.TvSavedRename:
+                RenameSavedTvFromDialog(hit.TargetId);
+                break;
+            case SettingsHitKind.TvSavedDelete:
+                DeleteSavedTvFromPanel(hit.TargetId);
                 break;
             case SettingsHitKind.TabHead:
                 _renderer.SettingsPanel.RevealMetaApiKey = false;
@@ -1874,24 +1901,24 @@ internal sealed class MuseTabletForm : Form
                 _renderer.SettingsPanel.RevealMetaApiKey = false;
                 _renderer.SettingsPanel.RevealSpotifyClientId = false;
                 _renderer.SettingsPanel.ActiveTab = SettingsTab.Audio;
-                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify);
+                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify, _liveLink?.DeviceTools.TvDevices);
                 break;
             case SettingsHitKind.TabStt:
             case SettingsHitKind.SttToggle:
                 _renderer.SettingsPanel.RevealSpotifyClientId = false;
                 _renderer.SettingsPanel.ActiveTab = SettingsTab.Stt;
-                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify);
+                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify, _liveLink?.DeviceTools.TvDevices);
                 break;
             case SettingsHitKind.TabRoutines:
                 _renderer.SettingsPanel.RevealMetaApiKey = false;
                 _renderer.SettingsPanel.RevealSpotifyClientId = false;
                 _renderer.SettingsPanel.ActiveTab = SettingsTab.Routines;
-                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify);
+                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify, _liveLink?.DeviceTools.TvDevices);
                 break;
             case SettingsHitKind.TabSpotify:
                 _renderer.SettingsPanel.RevealMetaApiKey = false;
                 _renderer.SettingsPanel.ActiveTab = SettingsTab.Spotify;
-                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify);
+                _renderer.SettingsPanel.Refresh(AppendLog, _liveLink?.DeviceTools.Routines, _liveLink?.DeviceTools.Spotify, _liveLink?.DeviceTools.TvDevices);
                 RefreshSpotifyPlaylistNamesInBackground();
                 break;
             case SettingsHitKind.SpotifyPasteClientId:
@@ -1942,6 +1969,18 @@ internal sealed class MuseTabletForm : Form
                 break;
             case SettingsHitKind.PendingDismiss:
                 DismissPendingFromPanel();
+                break;
+            case SettingsHitKind.RoutinesFilterAll:
+                _renderer.SettingsPanel.RoutinesFilter = RoutinesFilterKind.All;
+                _renderer.SettingsPanel.ResetRoutinesScroll();
+                break;
+            case SettingsHitKind.RoutinesFilterRoutines:
+                _renderer.SettingsPanel.RoutinesFilter = RoutinesFilterKind.Routines;
+                _renderer.SettingsPanel.ResetRoutinesScroll();
+                break;
+            case SettingsHitKind.RoutinesFilterCommands:
+                _renderer.SettingsPanel.RoutinesFilter = RoutinesFilterKind.Commands;
+                _renderer.SettingsPanel.ResetRoutinesScroll();
                 break;
             case SettingsHitKind.RoutineToggle:
                 ToggleRoutineFromPanel(hit.TargetId);
@@ -1999,6 +2038,212 @@ internal sealed class MuseTabletForm : Form
                 return;
         }
         _canvas.Invalidate();
+    }
+
+    private void DetectTvsInBackground()
+    {
+        MuseDeviceTools? tools = _liveLink?.DeviceTools;
+        if (tools is null || _renderer.SettingsPanel.TvScanning) return;
+        _renderer.SettingsPanel.TvScanning = true;
+        _renderer.SettingsPanel.TvStatusLine = "Recherche des TV Samsung et Google TV sur le réseau…";
+        _canvas.Invalidate();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                IReadOnlyList<MuseTvDiscoveryEntry> found = await tools.TvDevices
+                    .DiscoverLanTvsAsync(tools.Chromecast, tools.SamsungTv, _appCts.Token)
+                    .ConfigureAwait(false);
+                Ui(() =>
+                {
+                    _renderer.SettingsPanel.TvScanning = false;
+                    _renderer.SettingsPanel.SetDetectedTvs(found);
+                    _renderer.SettingsPanel.TvStatusLine = found.Count == 0
+                        ? "Aucune TV détectée (vérifie qu'elles sont allumées sur le même LAN/Wi-Fi)."
+                        : $"{found.Count} TV détectée(s) — touche « + Ajouter » ou « Mettre à jour ».";
+                    _renderer.SettingsPanel.ShowNotice($"{found.Count} TV détectée(s)");
+                    _canvas.Invalidate();
+                });
+            }
+            catch (Exception ex)
+            {
+                Ui(() =>
+                {
+                    _renderer.SettingsPanel.TvScanning = false;
+                    _renderer.SettingsPanel.TvStatusLine = $"Erreur scan TV : {ex.Message}";
+                    _canvas.Invalidate();
+                });
+            }
+        });
+    }
+
+    private void AddOrUpdateDetectedTvFromPanel(int detectedIndex)
+    {
+        MuseDeviceTools? tools = _liveLink?.DeviceTools;
+        if (tools is null) return;
+        IReadOnlyList<MuseTvDiscoveryEntry> list = _renderer.SettingsPanel.DetectedTvs;
+        if (detectedIndex < 0 || detectedIndex >= list.Count) return;
+        MuseTvDiscoveryEntry entry = list[detectedIndex];
+
+        try
+        {
+            MuseTvDevice saved = tools.TvDevices.Upsert(new MuseTvDevice
+            {
+                Id = entry.AlreadySavedId ?? "",
+                Name = entry.Name,
+                Type = entry.Type,
+                Ip = entry.IpAddress,
+                Mac = entry.MacAddress,
+                AutoPowerOn = entry.Type == MuseTvDevice.TypeSamsung,
+            });
+            _renderer.SettingsPanel.SyncTvState(tools.TvDevices);
+            _renderer.SettingsPanel.ShowNotice($"« {saved.Name} » enregistrée — vérification/association…");
+            _canvas.Invalidate();
+            PairOrTestSavedTvFromPanel(saved.Id);
+        }
+        catch (Exception ex)
+        {
+            _renderer.SettingsPanel.ShowNotice($"Erreur ajout TV : {ex.Message}");
+            _canvas.Invalidate();
+        }
+    }
+
+    private void PairOrTestSavedTvFromPanel(string? tvId)
+    {
+        MuseDeviceTools? tools = _liveLink?.DeviceTools;
+        if (tools is null || string.IsNullOrWhiteSpace(tvId)) return;
+        MuseTvDevice? device = tools.TvDevices.GetById(tvId);
+        if (device is null) return;
+
+        if (device.IsSamsung)
+        {
+            _renderer.SettingsPanel.TvStatusLine = $"Association Samsung « {device.Name} » : accepte le popup sur la TV…";
+            _canvas.Invalidate();
+            _ = Task.Run(async () =>
+            {
+                var (ok, msg, _) = await tools.SamsungTv.PairAsync(device.Ip, device.TokenFile, _appCts.Token).ConfigureAwait(false);
+                if (ok) tools.TvDevices.SetPaired(device.Id, true);
+                Ui(() =>
+                {
+                    _renderer.SettingsPanel.SyncTvState(tools.TvDevices);
+                    _renderer.SettingsPanel.TvStatusLine = msg;
+                    _renderer.SettingsPanel.ShowNotice(msg);
+                    AppendLog($"Settings TV pair Samsung '{device.Name}' ok={ok}: {msg}");
+                    _canvas.Invalidate();
+                });
+            });
+        }
+        else
+        {
+            _renderer.SettingsPanel.TvStatusLine = $"Test ADB sur « {device.Name} » ({device.Ip}:5555)…";
+            _canvas.Invalidate();
+            _ = Task.Run(async () =>
+            {
+                MuseTvLaunchResult res = await tools.AndroidTvAdb.TestConnectionAsync(device.Name, device.Ip, _appCts.Token).ConfigureAwait(false);
+                if (res.Ok) tools.TvDevices.SetPaired(device.Id, true);
+                Ui(() =>
+                {
+                    _renderer.SettingsPanel.SyncTvState(tools.TvDevices);
+                    _renderer.SettingsPanel.TvStatusLine = res.Message;
+                    _renderer.SettingsPanel.ShowNotice(res.Message);
+                    AppendLog($"Settings TV test ADB '{device.Name}' ok={res.Ok}: {res.Message}");
+                    _canvas.Invalidate();
+                });
+            });
+        }
+    }
+
+    private void RenameSavedTvFromDialog(string? tvId)
+    {
+        MuseTvDeviceStore? store = _liveLink?.DeviceTools.TvDevices;
+        if (store is null || string.IsNullOrWhiteSpace(tvId)) return;
+        MuseTvDevice? device = store.GetById(tvId);
+        if (device is null) return;
+
+        using var dlg = new Form
+        {
+            Text = "Renommer la TV",
+            Width = 420,
+            Height = 180,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            TopMost = true,
+            BackColor = Color.FromArgb(20, 26, 40),
+            ForeColor = Color.White,
+        };
+        var label = new Label
+        {
+            Text = "Nom utilisé par Patate (ex. Samsung Frame, Télé du bas) :",
+            Left = 18,
+            Top = 16,
+            Width = 370,
+            Height = 24,
+            Font = new Font("Segoe UI", 10f),
+        };
+        var box = new TextBox
+        {
+            Text = device.Name,
+            Left = 18,
+            Top = 48,
+            Width = 368,
+            Font = new Font("Segoe UI", 13f),
+        };
+        var okBtn = new Button
+        {
+            Text = "Enregistrer",
+            DialogResult = DialogResult.OK,
+            Left = 176,
+            Top = 94,
+            Width = 105,
+            Height = 36,
+            BackColor = Color.FromArgb(46, 98, 200),
+            ForeColor = Color.White,
+            FlatStyle = FlatStyle.Flat,
+        };
+        var cancelBtn = new Button
+        {
+            Text = "Annuler",
+            DialogResult = DialogResult.Cancel,
+            Left = 291,
+            Top = 94,
+            Width = 95,
+            Height = 36,
+            BackColor = Color.FromArgb(45, 52, 68),
+            ForeColor = Color.White,
+            FlatStyle = FlatStyle.Flat,
+        };
+        dlg.Controls.AddRange(new Control[] { label, box, okBtn, cancelBtn });
+        dlg.AcceptButton = okBtn;
+        dlg.CancelButton = cancelBtn;
+
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        MuseTvDevice? updated = store.Rename(device.Id, box.Text);
+        if (updated is not null)
+        {
+            _renderer.SettingsPanel.SyncTvState(store);
+            _renderer.SettingsPanel.ShowNotice($"TV renommée en « {updated.Name} »");
+            _canvas.Invalidate();
+        }
+    }
+
+    private void DeleteSavedTvFromPanel(string? tvId)
+    {
+        MuseTvDeviceStore? store = _liveLink?.DeviceTools.TvDevices;
+        if (store is null || string.IsNullOrWhiteSpace(tvId)) return;
+        if (!_renderer.SettingsPanel.ConsumeOrArmDeleteConfirm("tv:" + tvId))
+        {
+            _renderer.SettingsPanel.ShowNotice("Appuie une 2ᵉ fois pour confirmer la suppression");
+            return;
+        }
+        if (store.Delete(tvId))
+        {
+            _renderer.SettingsPanel.SyncTvState(store);
+            _renderer.SettingsPanel.ShowNotice("TV supprimée");
+            AppendLog($"Settings TV '{tvId}' deleted");
+            _canvas.Invalidate();
+        }
     }
 
     private void EditHeadHostFromDialog()
@@ -5063,6 +5308,7 @@ internal sealed class MuseTabletForm : Form
             if (_lastPowerLine is PowerLineStatus.Offline && line == PowerLineStatus.Online)
             {
                 _lowBatteryNotified = false;
+                _lowBatteryMuseNotified = false;
                 AppendLog($"Power: charger plugged in (battery={pct * 100f:F0}%)");
                 _renderer.WakeUp(_clock.Elapsed);
                 _renderer.SetEmotionFromMuse("happy", _clock.Elapsed, holdSeconds: 5.0);
@@ -5088,6 +5334,40 @@ internal sealed class MuseTabletForm : Form
                 {
                     _lowBatteryNotified = false;
                 }
+
+                if (pct >= LowBatteryMuseResetThreshold)
+                {
+                    _lowBatteryMuseNotified = false;
+                }
+                else if (ShouldSendLowBatteryMuseAlert(hasBattery, line, pct, _lowBatteryMuseNotified, _recording || _speaking || _agentBusy)
+                    && _liveLink is { IsConnected: true } link
+                    && Interlocked.CompareExchange(ref _lowBatteryMuseAlertInProgress, 1, 0) == 0)
+                {
+                    int displayPct = Math.Clamp((int)Math.Round(pct * 100f), 0, 100);
+                    AppendLog($"Power: sending low-battery alert to Muse ({displayPct}%)");
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            string directive = $"Ta batterie est faible ({displayPct} %) et la tablette n'est pas branchée. Préviens gentiment et brièvement à voix haute (1 phrase courte) qu'il faut te recharger bientôt.";
+                            await link.SendSystemDirectiveAsync("Batterie faible", directive, voiceOutput: true, ct: _appCts.Token).ConfigureAwait(false);
+                            Ui(() => _lowBatteryMuseNotified = true);
+                        }
+                        catch (Exception ex)
+                        {
+                            AppendLog($"Power: low-battery Muse alert failed: {ex.Message}");
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref _lowBatteryMuseAlertInProgress, 0);
+                        }
+                    });
+                }
+            }
+            else if (line == PowerLineStatus.Online)
+            {
+                _lowBatteryNotified = false;
+                _lowBatteryMuseNotified = false;
             }
             _lastPowerLine = line;
         }
@@ -5095,6 +5375,18 @@ internal sealed class MuseTabletForm : Form
         {
         }
     }
+
+    internal static bool ShouldSendLowBatteryMuseAlert(
+        bool hasBattery,
+        PowerLineStatus line,
+        float percent,
+        bool alreadyNotified,
+        bool isBusy) =>
+        hasBattery
+        && line == PowerLineStatus.Offline
+        && percent is >= 0f and <= LowBatteryMuseThreshold
+        && !alreadyNotified
+        && !isBusy;
 
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {

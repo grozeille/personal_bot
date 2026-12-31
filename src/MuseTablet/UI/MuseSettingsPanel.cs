@@ -11,6 +11,7 @@ internal enum SettingsTab
     Routines = 2,
     Spotify = 3,
     Head = 4,
+    Tv = 5,
 }
 
 internal enum SettingsHitKind
@@ -59,6 +60,22 @@ internal enum SettingsHitKind
     HeadGoRest,
     HeadGoSleep,
     HeadRelax,
+    TabTv,
+    TvDetect,
+    TvSavedPairOrTest,
+    TvSavedRename,
+    TvSavedDelete,
+    TvDetectedAdd,
+    RoutinesFilterAll,
+    RoutinesFilterRoutines,
+    RoutinesFilterCommands,
+}
+
+internal enum RoutinesFilterKind
+{
+    All = 0,
+    Routines = 1,
+    Commands = 2,
 }
 
 internal readonly record struct SettingsHit(SettingsHitKind Kind, int DeviceNumber, string? TargetId = null);
@@ -84,12 +101,16 @@ internal sealed class MuseSettingsPanel : IDisposable
     internal const float RowGap = 10f;
     internal const float FooterHeight = 34f;
     internal const float PendingBannerHeight = 82f;
+    internal const float RoutinesFilterHeight = 40f;
     internal const float RoutineCardHeight = 148f;
     internal const float RoutineCardGap = 12f;
     internal const int RoutinesScrollColumn = 2;
     internal const int SpotifyPlaylistsScrollColumn = 3;
+    internal const int TvScrollColumn = 4;
     internal const float SpotifyPlaylistRowHeight = 52f;
     internal const float SpotifyPlaylistRowGap = 8f;
+    internal const float TvRowHeight = 82f;
+    internal const float TvRowGap = 10f;
 
     private readonly SKFont _titleFont = new(SKTypeface.Default, 26f);
     private readonly SKFont _subtitleFont = new(SKTypeface.Default, 15f);
@@ -136,7 +157,18 @@ internal sealed class MuseSettingsPanel : IDisposable
     private float _speakerScroll;
     private float _micScroll;
     private float _routineScroll;
+    public RoutinesFilterKind RoutinesFilter { get; set; } = RoutinesFilterKind.All;
+
+    public IReadOnlyList<MuseRoutine> FilteredRoutines => RoutinesFilter switch
+    {
+        RoutinesFilterKind.Routines => Routines.Where(r => !r.IsCommandTrigger).ToList(),
+        RoutinesFilterKind.Commands => Routines.Where(r => r.IsCommandTrigger).ToList(),
+        _ => Routines,
+    };
+
+    public void ResetRoutinesScroll() => _routineScroll = 0f;
     private float _spotifyPlaylistScroll;
+    private float _tvScroll;
     private string? _notice;
     private DateTime _noticeUtc;
     private string? _confirmDeleteRoutineId;
@@ -178,6 +210,25 @@ internal sealed class MuseSettingsPanel : IDisposable
     public string HeadTestStatus { get; set; } = "Touche « Tester » pour vérifier la connexion au Robot Controller";
     public bool HeadTestOk { get; set; }
 
+    // État TV (synchronisé depuis tv-devices.json + scan LAN)
+    public IReadOnlyList<MuseTvDevice> SavedTvs { get; private set; } = Array.Empty<MuseTvDevice>();
+    public IReadOnlyList<MuseTvDiscoveryEntry> DetectedTvs { get; private set; } = Array.Empty<MuseTvDiscoveryEntry>();
+    public bool TvScanning { get; set; }
+    public string TvStatusLine { get; set; } = "Touche « Détecter » pour trouver les TV Samsung et Google TV allumées";
+
+    public void SyncTvState(MuseTvDeviceStore? tvDevices)
+    {
+        if (tvDevices is null) return;
+        SavedTvs = tvDevices.List();
+        _tvScroll = ClampTvScroll(_tvScroll, SavedTvs.Count + DetectedTvs.Count, LastHeight);
+    }
+
+    public void SetDetectedTvs(IReadOnlyList<MuseTvDiscoveryEntry> detected)
+    {
+        DetectedTvs = detected ?? Array.Empty<MuseTvDiscoveryEntry>();
+        _tvScroll = ClampTvScroll(_tvScroll, SavedTvs.Count + DetectedTvs.Count, LastHeight);
+    }
+
     public void SyncHeadState()
     {
         (string host, int port) = MuseHeadController.ResolveEndpoint();
@@ -207,8 +258,8 @@ internal sealed class MuseSettingsPanel : IDisposable
         _routineScroll = ClampRoutineScroll(_routineScroll, Routines.Count, LastHeight, PendingRoutine is not null);
     }
 
-    /// <summary>Ré-énumère les périphériques WinMM (quelques ms) et synchronise l'état STT + routines.</summary>
-    public void Refresh(Action<string>? log = null, MuseRoutineStore? routineStore = null, MuseSpotifyClient? spotify = null)
+    /// <summary>Ré-énumère les périphériques WinMM (quelques ms) et synchronise l'état STT + routines + TV.</summary>
+    public void Refresh(Action<string>? log = null, MuseRoutineStore? routineStore = null, MuseSpotifyClient? spotify = null, MuseTvDeviceStore? tvDevices = null)
     {
         Speakers = MuseAudioSelection.ListSpeakers(log);
         Mics = MuseAudioSelection.ListMics(log);
@@ -217,6 +268,7 @@ internal sealed class MuseSettingsPanel : IDisposable
         SyncSttState();
         SyncSpotifyState(spotify);
         SyncHeadState();
+        SyncTvState(tvDevices);
         if (routineStore is not null)
         {
             DateTime now = DateTime.Now;
@@ -287,11 +339,12 @@ internal sealed class MuseSettingsPanel : IDisposable
 
     public static SKRect TabRect(int width, SettingsTab tab)
     {
-        const float spotifyW = 90f;
-        const float routinesW = 112f;
-        const float sttW = 64f;
-        const float audioW = 76f;
-        const float headW = 68f;
+        const float spotifyW = 80f;
+        const float routinesW = 104f;
+        const float tvW = 48f;
+        const float sttW = 54f;
+        const float audioW = 68f;
+        const float headW = 60f;
         const float gap = 6f;
         float right = width - Margin;
         if (tab == SettingsTab.Spotify)
@@ -303,7 +356,12 @@ internal sealed class MuseSettingsPanel : IDisposable
         {
             return new SKRect(routRight - routinesW, 16f, routRight, 68f);
         }
-        float sttRight = routRight - routinesW - gap;
+        float tvRight = routRight - routinesW - gap;
+        if (tab == SettingsTab.Tv)
+        {
+            return new SKRect(tvRight - tvW, 16f, tvRight, 68f);
+        }
+        float sttRight = tvRight - tvW - gap;
         if (tab == SettingsTab.Stt)
         {
             return new SKRect(sttRight - sttW, 16f, sttRight, 68f);
@@ -315,6 +373,47 @@ internal sealed class MuseSettingsPanel : IDisposable
         }
         float headRight = audioRight - audioW - gap;
         return new SKRect(headRight - headW, 16f, headRight, 68f);
+    }
+
+    // --- Géométrie onglet TV ---
+
+    public static SKRect TvHeaderCardRect(int width) => new(Margin, HeaderY0, width - Margin, HeaderY0 + 78f);
+
+    public static SKRect TvDetectButtonRect(int width)
+    {
+        SKRect card = TvHeaderCardRect(width);
+        return new SKRect(card.Right - 186f, card.Top + 14f, card.Right - 14f, card.Bottom - 14f);
+    }
+
+    public static SKRect TvListViewport(int width, int height)
+    {
+        SKRect header = TvHeaderCardRect(width);
+        float bottom = height - Margin - FooterHeight - 8f;
+        return new SKRect(Margin, header.Bottom + 12f, width - Margin, Math.Max(header.Bottom + 13f, bottom));
+    }
+
+    public SKRect TvRowRect(int index, int width, int height)
+    {
+        SKRect view = TvListViewport(width, height);
+        float y = view.Top + index * (TvRowHeight + TvRowGap) - _tvScroll;
+        return new SKRect(view.Left, y, view.Right - 12f, y + TvRowHeight);
+    }
+
+    public static SKRect TvSavedActionRect(SKRect row, int btnIndex)
+    {
+        // btnIndex: 0 = Associer/Tester, 1 = Renommer, 2 = Supprimer
+        const float h = 42f;
+        float top = row.MidY - h * 0.5f;
+        if (btnIndex == 2) return new SKRect(row.Right - 110f, top, row.Right - 12f, top + h);
+        if (btnIndex == 1) return new SKRect(row.Right - 220f, top, row.Right - 118f, top + h);
+        return new SKRect(row.Right - 354f, top, row.Right - 228f, top + h);
+    }
+
+    public static SKRect TvDetectedAddRect(SKRect row)
+    {
+        const float h = 42f;
+        float top = row.MidY - h * 0.5f;
+        return new SKRect(row.Right - 156f, top, row.Right - 12f, top + h);
     }
 
     // --- Géométrie onglet Tête ---
@@ -555,12 +654,21 @@ internal sealed class MuseSettingsPanel : IDisposable
         return new SKRect(dismiss.Left - 118f, dismiss.Top, dismiss.Left - 10f, dismiss.Bottom);
     }
 
+    public static SKRect RoutinesFilterRect(int width, int index, bool hasPending)
+    {
+        float top = hasPending ? HeaderY0 + PendingBannerHeight + 10f : HeaderY0;
+        const float gap = 10f;
+        float w = (width - 2 * Margin - 2 * gap) / 3f;
+        float x0 = Margin + index * (w + gap);
+        return new SKRect(x0, top, x0 + w, top + RoutinesFilterHeight);
+    }
+
     public SKRect RoutinesViewport(int width, int height) =>
         RoutinesViewport(width, height, PendingRoutine is not null);
 
     public static SKRect RoutinesViewport(int width, int height, bool hasPending)
     {
-        float top = hasPending ? HeaderY0 + PendingBannerHeight + 12f : HeaderY0;
+        float top = (hasPending ? HeaderY0 + PendingBannerHeight + 10f : HeaderY0) + RoutinesFilterHeight + 10f;
         float bottom = height - Margin - FooterHeight - 8f;
         return new SKRect(Margin, top, width - Margin, Math.Max(top + 60f, bottom));
     }
@@ -628,6 +736,10 @@ internal sealed class MuseSettingsPanel : IDisposable
         {
             return SpotifyPlaylistsViewport(width, height).Contains(x, y) ? SpotifyPlaylistsScrollColumn : -1;
         }
+        if (ActiveTab == SettingsTab.Tv)
+        {
+            return TvListViewport(width, height).Contains(x, y) ? TvScrollColumn : -1;
+        }
         if (ActiveTab == SettingsTab.Stt || ActiveTab == SettingsTab.Head) return -1;
         for (int col = 0; col < 2; col++)
         {
@@ -645,10 +757,12 @@ internal sealed class MuseSettingsPanel : IDisposable
         if (TabRect(width, SettingsTab.Head).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabHead, -1);
         if (TabRect(width, SettingsTab.Audio).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabAudio, -1);
         if (TabRect(width, SettingsTab.Stt).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabStt, -1);
+        if (TabRect(width, SettingsTab.Tv).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabTv, -1);
         if (TabRect(width, SettingsTab.Routines).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabRoutines, -1);
         if (TabRect(width, SettingsTab.Spotify).Contains(x, y)) return new SettingsHit(SettingsHitKind.TabSpotify, -1);
 
         if (ActiveTab == SettingsTab.Head) return HitTestHeadTab(x, y, width);
+        if (ActiveTab == SettingsTab.Tv) return HitTestTvTab(x, y, width, height);
         if (ActiveTab == SettingsTab.Routines) return HitTestRoutinesTab(x, y, width, height);
         if (ActiveTab == SettingsTab.Stt) return HitTestSttTab(x, y, width, height);
         if (ActiveTab == SettingsTab.Spotify) return HitTestSpotifyTab(x, y, width, height);
@@ -670,6 +784,35 @@ internal sealed class MuseSettingsPanel : IDisposable
             float itemTop = ListY0 + index * (ItemHeight + ItemGap) - scroll;
             if (y > itemTop + ItemHeight) return new SettingsHit(SettingsHitKind.None, -1);
             return new SettingsHit(col == 0 ? SettingsHitKind.Speaker : SettingsHitKind.Mic, list[index].DeviceNumber);
+        }
+        return new SettingsHit(SettingsHitKind.None, -1);
+    }
+
+    private SettingsHit HitTestTvTab(float x, float y, int width, int height)
+    {
+        if (TvDetectButtonRect(width).Contains(x, y)) return new SettingsHit(SettingsHitKind.TvDetect, -1);
+        SKRect view = TvListViewport(width, height);
+        if (!view.Contains(x, y)) return new SettingsHit(SettingsHitKind.None, -1);
+
+        int idx = (int)Math.Floor((y - view.Top + _tvScroll) / (TvRowHeight + TvRowGap));
+        int total = SavedTvs.Count + DetectedTvs.Count;
+        if (idx < 0 || idx >= total) return new SettingsHit(SettingsHitKind.None, -1);
+        SKRect row = TvRowRect(idx, width, height);
+        if (!row.Contains(x, y)) return new SettingsHit(SettingsHitKind.None, -1);
+
+        if (idx < SavedTvs.Count)
+        {
+            MuseTvDevice d = SavedTvs[idx];
+            if (TvSavedActionRect(row, 0).Contains(x, y)) return new SettingsHit(SettingsHitKind.TvSavedPairOrTest, idx, d.Id);
+            if (TvSavedActionRect(row, 1).Contains(x, y)) return new SettingsHit(SettingsHitKind.TvSavedRename, idx, d.Id);
+            if (TvSavedActionRect(row, 2).Contains(x, y)) return new SettingsHit(SettingsHitKind.TvSavedDelete, idx, d.Id);
+            return new SettingsHit(SettingsHitKind.None, -1);
+        }
+
+        int dIdx = idx - SavedTvs.Count;
+        if (TvDetectedAddRect(row).Contains(x, y))
+        {
+            return new SettingsHit(SettingsHitKind.TvDetectedAdd, dIdx, DetectedTvs[dIdx].IpAddress);
         }
         return new SettingsHit(SettingsHitKind.None, -1);
     }
@@ -736,24 +879,30 @@ internal sealed class MuseSettingsPanel : IDisposable
 
     private SettingsHit HitTestRoutinesTab(float x, float y, int width, int height)
     {
-        if (PendingRoutine is not null)
+        bool hasPending = PendingRoutine is not null;
+        if (hasPending)
         {
             if (PendingDeliverRect(width).Contains(x, y))
-                return new SettingsHit(SettingsHitKind.PendingDeliver, -1, PendingRoutine.RoutineId);
+                return new SettingsHit(SettingsHitKind.PendingDeliver, -1, PendingRoutine!.RoutineId);
             if (PendingDismissRect(width).Contains(x, y))
-                return new SettingsHit(SettingsHitKind.PendingDismiss, -1, PendingRoutine.RoutineId);
+                return new SettingsHit(SettingsHitKind.PendingDismiss, -1, PendingRoutine!.RoutineId);
         }
+
+        if (RoutinesFilterRect(width, 0, hasPending).Contains(x, y)) return new SettingsHit(SettingsHitKind.RoutinesFilterAll, -1);
+        if (RoutinesFilterRect(width, 1, hasPending).Contains(x, y)) return new SettingsHit(SettingsHitKind.RoutinesFilterRoutines, -1);
+        if (RoutinesFilterRect(width, 2, hasPending).Contains(x, y)) return new SettingsHit(SettingsHitKind.RoutinesFilterCommands, -1);
 
         SKRect view = RoutinesViewport(width, height);
         if (!view.Contains(x, y)) return new SettingsHit(SettingsHitKind.None, -1);
 
+        IReadOnlyList<MuseRoutine> visible = FilteredRoutines;
         int index = (int)Math.Floor((y - view.Top + _routineScroll) / (RoutineCardHeight + RoutineCardGap));
-        if (index < 0 || index >= Routines.Count) return new SettingsHit(SettingsHitKind.None, -1);
+        if (index < 0 || index >= visible.Count) return new SettingsHit(SettingsHitKind.None, -1);
 
         SKRect card = RoutineCardRect(index, width, height);
         if (!card.Contains(x, y)) return new SettingsHit(SettingsHitKind.None, -1);
 
-        MuseRoutine r = Routines[index];
+        MuseRoutine r = visible[index];
         if (RoutineActionRect(card, 0).Contains(x, y)) return new SettingsHit(SettingsHitKind.RoutineToggle, index, r.Id);
         if (RoutineActionRect(card, 1).Contains(x, y)) return new SettingsHit(SettingsHitKind.RoutineTest, index, r.Id);
         if (RoutineActionRect(card, 2).Contains(x, y)) return new SettingsHit(SettingsHitKind.RoutineDelete, index, r.Id);
@@ -765,7 +914,12 @@ internal sealed class MuseSettingsPanel : IDisposable
         LastHeight = height;
         if (column == RoutinesScrollColumn)
         {
-            _routineScroll = ClampRoutineScroll(_routineScroll - dy, Routines.Count, height, PendingRoutine is not null);
+            _routineScroll = ClampRoutineScroll(_routineScroll - dy, FilteredRoutines.Count, height, PendingRoutine is not null);
+            return;
+        }
+        if (column == TvScrollColumn)
+        {
+            _tvScroll = ClampTvScroll(_tvScroll - dy, SavedTvs.Count + DetectedTvs.Count, height);
             return;
         }
         if (column == SpotifyPlaylistsScrollColumn)
@@ -795,6 +949,13 @@ internal sealed class MuseSettingsPanel : IDisposable
         return Math.Clamp(value, 0f, Math.Max(0f, contentH - view.Height));
     }
 
+    private static float ClampTvScroll(float value, int count, int height)
+    {
+        SKRect view = TvListViewport(800, height);
+        float contentH = count * (TvRowHeight + TvRowGap) - TvRowGap;
+        return Math.Clamp(value, 0f, Math.Max(0f, contentH - view.Height));
+    }
+
     private static float ClampSpotifyPlaylistScroll(float value, int count, int height)
     {
         SKRect view = SpotifyPlaylistsViewport(800, height);
@@ -819,8 +980,9 @@ internal sealed class MuseSettingsPanel : IDisposable
         string subtitle = ActiveTab switch
         {
             SettingsTab.Head => "Adresse IP du Robot Controller et tests moteurs",
+            SettingsTab.Tv => "Détecte et associe tes TV Samsung et Google TV",
             SettingsTab.Spotify => "Spotify Premium (lecture seule — playlists protégées)",
-            SettingsTab.Routines => "Active, teste ou supprime les routines de Patate",
+            SettingsTab.Routines => "Routines planifiées et outils / commandes à la demande",
             SettingsTab.Stt => "Reconnaissance vocale : Local, Meta Voice et repli Muse WAV",
             _ => "Touche un appareil pour basculer sans redémarrer",
         };
@@ -832,6 +994,11 @@ internal sealed class MuseSettingsPanel : IDisposable
         if (ActiveTab == SettingsTab.Head)
         {
             DrawHeadTab(canvas, width, height);
+            return;
+        }
+        if (ActiveTab == SettingsTab.Tv)
+        {
+            DrawTvTab(canvas, width, height);
             return;
         }
         if (ActiveTab == SettingsTab.Spotify)
@@ -892,9 +1059,136 @@ internal sealed class MuseSettingsPanel : IDisposable
         DrawSingleTab(canvas, TabRect(width, SettingsTab.Head), "Tête", ActiveTab == SettingsTab.Head, orangeDot: false);
         DrawSingleTab(canvas, TabRect(width, SettingsTab.Audio), "Audio", ActiveTab == SettingsTab.Audio, orangeDot: false);
         DrawSingleTab(canvas, TabRect(width, SettingsTab.Stt), "STT", ActiveTab == SettingsTab.Stt, orangeDot: false);
+        DrawSingleTab(canvas, TabRect(width, SettingsTab.Tv), "TV", ActiveTab == SettingsTab.Tv, orangeDot: false);
         string routLabel = Routines.Count > 0 ? $"Routines ({Routines.Count})" : "Routines";
         DrawSingleTab(canvas, TabRect(width, SettingsTab.Routines), routLabel, ActiveTab == SettingsTab.Routines, orangeDot: PendingRoutine is not null);
         DrawSingleTab(canvas, TabRect(width, SettingsTab.Spotify), "Spotify", ActiveTab == SettingsTab.Spotify, orangeDot: false);
+    }
+
+    private void DrawTvTab(SKCanvas canvas, int width, int height)
+    {
+        SKRect hdr = TvHeaderCardRect(width);
+        canvas.DrawRoundRect(hdr, 16f, 16f, _idleBgPaint);
+        canvas.DrawRoundRect(hdr, 16f, 16f, _idleBorderPaint);
+
+        SKRect detectBtn = TvDetectButtonRect(width);
+        float maxW = Math.Max(120f, detectBtn.Left - hdr.Left - 28f);
+        canvas.DrawText($"TV enregistrées ({SavedTvs.Count}) · Détectées ({DetectedTvs.Count})",
+            hdr.Left + 16f, hdr.Top + 31f, SKTextAlign.Left, _cardTitleFont, _whitePaint);
+        canvas.DrawText(Ellipsize(TvStatusLine, _subtitleFont, maxW),
+            hdr.Left + 16f, hdr.Bottom - 16f, SKTextAlign.Left, _subtitleFont, _mutedPaint);
+
+        canvas.DrawRoundRect(detectBtn, 12f, 12f, TvScanning ? _orangeBannerBgPaint : _activeBgPaint);
+        canvas.DrawRoundRect(detectBtn, 12f, 12f, TvScanning ? _orangeBorderPaint : _activeBorderPaint);
+        canvas.DrawText(TvScanning ? "Scan en cours…" : "Détecter les TV",
+            detectBtn.MidX, detectBtn.MidY + 6f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+
+        SKRect view = TvListViewport(width, height);
+        int total = SavedTvs.Count + DetectedTvs.Count;
+        if (total == 0)
+        {
+            canvas.DrawText("Aucune TV enregistrée", view.MidX, view.MidY - 12f, SKTextAlign.Center, _cardTitleFont, _whitePaint);
+            canvas.DrawText("Allume ta Samsung Frame ou Google TV puis touche « Détecter les TV ».",
+                view.MidX, view.MidY + 18f, SKTextAlign.Center, _subtitleFont, _mutedPaint);
+        }
+        else
+        {
+            canvas.Save();
+            canvas.ClipRect(view, SKClipOperation.Intersect, antialias: true);
+            try
+            {
+                for (int i = 0; i < total; i++)
+                {
+                    SKRect row = TvRowRect(i, width, height);
+                    if (row.Bottom < view.Top || row.Top > view.Bottom) continue;
+                    if (i < SavedTvs.Count)
+                    {
+                        DrawSavedTvRow(canvas, SavedTvs[i], row);
+                    }
+                    else
+                    {
+                        DrawDetectedTvRow(canvas, DetectedTvs[i - SavedTvs.Count], row);
+                    }
+                }
+            }
+            finally
+            {
+                canvas.Restore();
+            }
+
+            float contentH = total * (TvRowHeight + TvRowGap) - TvRowGap;
+            if (contentH > view.Height)
+            {
+                float frac = view.Height / contentH;
+                float thumbH = Math.Max(28f, view.Height * frac);
+                float maxScroll = contentH - view.Height;
+                float thumbY = view.Top + (maxScroll > 0 ? (_tvScroll / maxScroll) * (view.Height - thumbH) : 0f);
+                canvas.DrawRoundRect(new SKRect(view.Right - 7f, thumbY, view.Right - 1f, thumbY + thumbH), 3f, 3f, _scrollPaint);
+            }
+        }
+
+        string footer = _notice is not null && (DateTime.UtcNow - _noticeUtc).TotalSeconds < 5.0
+            ? _notice
+            : "Sauvegardé dans tv-devices.json — aucune IP/MAC à coder en dur";
+        canvas.DrawText(Ellipsize(footer, _footerFont, width - 2 * Margin), width * 0.5f, height - Margin - 8f, SKTextAlign.Center, _footerFont, _mutedPaint);
+    }
+
+    private void DrawSavedTvRow(SKCanvas canvas, MuseTvDevice d, SKRect row)
+    {
+        canvas.DrawRoundRect(row, 14f, 14f, _idleBgPaint);
+        canvas.DrawRoundRect(row, 14f, 14f, d.Paired ? _onBorderPaint : _activeBorderPaint);
+
+        SKRect pairBtn = TvSavedActionRect(row, 0);
+        float textMaxW = Math.Max(100f, pairBtn.Left - row.Left - 24f);
+        string typeTag = d.IsSamsung ? "Samsung" : "Google TV";
+        canvas.DrawText(Ellipsize($"{d.Name}  [{typeTag}]", _itemFont, textMaxW),
+            row.Left + 14f, row.Top + 31f, SKTextAlign.Left, _itemFont, _whitePaint);
+
+        string wolBadge = !string.IsNullOrWhiteSpace(d.Mac) ? $"WoL {d.Mac}" : "Sans MAC";
+        string pairBadge = d.IsSamsung
+            ? (d.Paired ? "Token OK" : "À associer")
+            : (d.Paired ? "ADB OK" : "ADB à tester");
+        string meta = $"{d.Ip}  ·  {wolBadge}  ·  {pairBadge}";
+        canvas.DrawText(Ellipsize(meta, _footerFont, textMaxW),
+            row.Left + 14f, row.Top + 57f, SKTextAlign.Left, _footerFont, d.Paired ? _okTextPaint : _mutedPaint);
+
+        canvas.DrawRoundRect(pairBtn, 10f, 10f, d.Paired ? _chipBgPaint : _activeBgPaint);
+        canvas.DrawRoundRect(pairBtn, 10f, 10f, d.Paired ? _onBorderPaint : _activeBorderPaint);
+        canvas.DrawText(d.IsSamsung ? (d.Paired ? "Réassocier" : "Associer") : "Tester ADB",
+            pairBtn.MidX, pairBtn.MidY + 5f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+
+        SKRect renBtn = TvSavedActionRect(row, 1);
+        canvas.DrawRoundRect(renBtn, 10f, 10f, _chipBgPaint);
+        canvas.DrawRoundRect(renBtn, 10f, 10f, _idleBorderPaint);
+        canvas.DrawText("Renommer", renBtn.MidX, renBtn.MidY + 5f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+
+        SKRect delBtn = TvSavedActionRect(row, 2);
+        bool armed = IsDeleteArmed("tv:" + d.Id);
+        canvas.DrawRoundRect(delBtn, 10f, 10f, armed ? _dangerConfirmBgPaint : _resetBgPaint);
+        canvas.DrawRoundRect(delBtn, 10f, 10f, armed ? _dangerConfirmBorderPaint : _resetBorderPaint);
+        canvas.DrawText(armed ? "Confirmer ?" : "Suppr.", delBtn.MidX, delBtn.MidY + 5f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+    }
+
+    private void DrawDetectedTvRow(SKCanvas canvas, MuseTvDiscoveryEntry e, SKRect row)
+    {
+        canvas.DrawRoundRect(row, 14f, 14f, _fieldBgPaint);
+        canvas.DrawRoundRect(row, 14f, 14f, e.AlreadySavedId is null ? _orangeBorderPaint : _idleBorderPaint);
+
+        SKRect addBtn = TvDetectedAddRect(row);
+        float textMaxW = Math.Max(100f, addBtn.Left - row.Left - 24f);
+        string typeTag = e.Type == MuseTvDevice.TypeSamsung ? "Samsung" : "Google TV";
+        canvas.DrawText(Ellipsize($"Détectée : {e.Name}  [{typeTag}]", _itemFont, textMaxW),
+            row.Left + 14f, row.Top + 31f, SKTextAlign.Left, _itemFont, _whitePaint);
+
+        string macText = string.IsNullOrWhiteSpace(e.MacAddress) ? "MAC inconnue" : $"MAC {e.MacAddress}";
+        string stateText = e.AlreadySavedId is not null ? "Déjà enregistrée (MAJ IP/MAC)" : "Nouvelle TV détectée";
+        canvas.DrawText(Ellipsize($"{e.IpAddress}  ·  {macText}  ·  {stateText}", _footerFont, textMaxW),
+            row.Left + 14f, row.Top + 57f, SKTextAlign.Left, _footerFont, e.AlreadySavedId is null ? _warnPaint : _mutedPaint);
+
+        canvas.DrawRoundRect(addBtn, 10f, 10f, e.AlreadySavedId is null ? _onBgPaint : _chipBgPaint);
+        canvas.DrawRoundRect(addBtn, 10f, 10f, e.AlreadySavedId is null ? _onBorderPaint : _idleBorderPaint);
+        canvas.DrawText(e.AlreadySavedId is null ? "+ Ajouter" : "Mettre à jour",
+            addBtn.MidX, addBtn.MidY + 5f, SKTextAlign.Center, _cardActionFont, _whitePaint);
     }
 
     private void DrawHeadTab(SKCanvas canvas, int width, int height)
@@ -1290,11 +1584,25 @@ internal sealed class MuseSettingsPanel : IDisposable
             canvas.DrawText("Ignorer", dismiss.MidX, dismiss.MidY + 6f, SKTextAlign.Center, _cardActionFont, _whitePaint);
         }
 
+        bool hasPending = PendingRoutine is not null;
+        int routineCount = Routines.Count(r => !r.IsCommandTrigger);
+        int commandCount = Routines.Count(r => r.IsCommandTrigger);
+        DrawSingleTab(canvas, RoutinesFilterRect(width, 0, hasPending), $"Toutes ({Routines.Count})", RoutinesFilter == RoutinesFilterKind.All, orangeDot: false);
+        DrawSingleTab(canvas, RoutinesFilterRect(width, 1, hasPending), $"Routines ({routineCount})", RoutinesFilter == RoutinesFilterKind.Routines, orangeDot: false);
+        DrawSingleTab(canvas, RoutinesFilterRect(width, 2, hasPending), $"Outils ({commandCount})", RoutinesFilter == RoutinesFilterKind.Commands, orangeDot: false);
+
         SKRect view = RoutinesViewport(width, height);
-        if (Routines.Count == 0)
+        IReadOnlyList<MuseRoutine> visible = FilteredRoutines;
+        if (visible.Count == 0)
         {
-            canvas.DrawText("Aucune routine configurée", view.MidX, view.MidY - 12f, SKTextAlign.Center, _cardTitleFont, _whitePaint);
-            canvas.DrawText("Dis à Patate « ajoute une routine à 8h30 » pour en créer une !", view.MidX, view.MidY + 18f, SKTextAlign.Center, _subtitleFont, _mutedPaint);
+            string emptyTitle = RoutinesFilter == RoutinesFilterKind.Commands
+                ? "Aucun outil / commande configuré"
+                : "Aucune routine configurée";
+            string emptySub = RoutinesFilter == RoutinesFilterKind.Commands
+                ? "Dis à Patate « apprends que … veut dire … » pour en créer un !"
+                : "Dis à Patate « ajoute une routine à 8h30 » pour en créer une !";
+            canvas.DrawText(emptyTitle, view.MidX, view.MidY - 12f, SKTextAlign.Center, _cardTitleFont, _whitePaint);
+            canvas.DrawText(emptySub, view.MidX, view.MidY + 18f, SKTextAlign.Center, _subtitleFont, _mutedPaint);
         }
         else
         {
@@ -1303,10 +1611,10 @@ internal sealed class MuseSettingsPanel : IDisposable
             try
             {
                 int first = Math.Max(0, (int)Math.Floor(_routineScroll / (RoutineCardHeight + RoutineCardGap)) - 1);
-                int last = Math.Min(Routines.Count - 1, first + (int)Math.Ceiling(view.Height / (RoutineCardHeight + RoutineCardGap)) + 2);
+                int last = Math.Min(visible.Count - 1, first + (int)Math.Ceiling(view.Height / (RoutineCardHeight + RoutineCardGap)) + 2);
                 for (int i = first; i <= last; i++)
                 {
-                    DrawRoutineCard(canvas, Routines[i], RoutineCardRect(i, width, height));
+                    DrawRoutineCard(canvas, visible[i], RoutineCardRect(i, width, height));
                 }
             }
             finally
@@ -1314,7 +1622,7 @@ internal sealed class MuseSettingsPanel : IDisposable
                 canvas.Restore();
             }
 
-            float contentH = Routines.Count * (RoutineCardHeight + RoutineCardGap) - RoutineCardGap;
+            float contentH = visible.Count * (RoutineCardHeight + RoutineCardGap) - RoutineCardGap;
             if (contentH > view.Height)
             {
                 float frac = view.Height / contentH;
@@ -1327,24 +1635,27 @@ internal sealed class MuseSettingsPanel : IDisposable
 
         string footer = _notice is not null && (DateTime.UtcNow - _noticeUtc).TotalSeconds < 5.0
             ? _notice
-            : "Dis à Patate « ajoute une routine à … » pour en créer ou modifier une";
+            : "Routines = horaire / TV YouTube · Outils = commandes à la demande";
         canvas.DrawText(footer, width * 0.5f, height - Margin - 8f, SKTextAlign.Center, _footerFont, _mutedPaint);
     }
 
     private void DrawRoutineCard(SKCanvas canvas, MuseRoutine r, SKRect card)
     {
+        bool isTool = r.IsCommandTrigger;
         canvas.DrawRoundRect(card, 16f, 16f, _idleBgPaint);
-        canvas.DrawRoundRect(card, 16f, 16f, r.Enabled ? _activeBorderPaint : _idleBorderPaint);
+        canvas.DrawRoundRect(card, 16f, 16f, r.Enabled ? (isTool ? _orangeBorderPaint : _activeBorderPaint) : _idleBorderPaint);
 
-        string baseTime = r.IsEventTrigger
-            ? "TV YouTube"
-            : (string.IsNullOrWhiteSpace(r.ExpiresAt) ? r.Time : $"{r.Time}  ·  exp. {r.ExpiresAt}");
-        string timePill = r.IsQueuedDelivery ? $"{baseTime}  ·  file" : baseTime;
+        string baseTime = isTool
+            ? "Outil"
+            : (r.IsEventTrigger
+                ? "TV YouTube"
+                : (string.IsNullOrWhiteSpace(r.ExpiresAt) ? r.Time : $"{r.Time}  ·  exp. {r.ExpiresAt}"));
+        string timePill = r.IsQueuedDelivery && !isTool ? $"{baseTime}  ·  file" : baseTime;
         float pillW = _subtitleFont.MeasureText(timePill) + 22f;
         var pillRect = new SKRect(card.Right - 14f - pillW, card.Top + 12f, card.Right - 14f, card.Top + 40f);
-        canvas.DrawRoundRect(pillRect, 10f, 10f, _pillBgPaint);
+        canvas.DrawRoundRect(pillRect, 10f, 10f, isTool && r.Enabled ? _orangeBannerBgPaint : _pillBgPaint);
         canvas.DrawText(timePill, pillRect.MidX, pillRect.MidY + 5f, SKTextAlign.Center, _subtitleFont,
-            r.Enabled ? _whitePaint : _idleTextPaint);
+            r.Enabled ? (isTool ? _warnPaint : _whitePaint) : _idleTextPaint);
 
         string title = string.IsNullOrWhiteSpace(r.Label) ? r.Id : r.Label;
         float titleMaxW = Math.Max(100f, pillRect.Left - card.Left - 26f);
@@ -1352,9 +1663,11 @@ internal sealed class MuseSettingsPanel : IDisposable
             card.Left + 16f, card.Top + 32f, SKTextAlign.Left, _cardTitleFont,
             r.Enabled ? _whitePaint : _idleTextPaint);
 
-        string meta = FormatDaysFrench(r.Days);
-        if (r.RequireLight) meta += "  ·  Lumière requise";
-        if (!string.IsNullOrWhiteSpace(r.LastFiredDate)) meta += $"  ·  Dernière : {r.LastFiredDate}";
+        string meta = isTool
+            ? (r.Triggers.Count > 0 ? $"Déclencheurs : {string.Join(", ", r.Triggers)}" : "Commande à la demande")
+            : FormatDaysFrench(r.Days);
+        if (!isTool && r.RequireLight) meta += "  ·  Lumière requise";
+        if (!isTool && !string.IsNullOrWhiteSpace(r.LastFiredDate)) meta += $"  ·  Dernière : {r.LastFiredDate}";
         canvas.DrawText(Ellipsize(meta, _subtitleFont, card.Width - 32f),
             card.Left + 16f, card.Top + 56f, SKTextAlign.Left, _subtitleFont, _mutedPaint);
 
@@ -1368,8 +1681,8 @@ internal sealed class MuseSettingsPanel : IDisposable
             SKTextAlign.Center, _cardActionFont, r.Enabled ? _whitePaint : _idleTextPaint);
 
         SKRect testBtn = RoutineActionRect(card, 1);
-        canvas.DrawRoundRect(testBtn, 12f, 12f, _activeBgPaint);
-        canvas.DrawText("Tester", testBtn.MidX, testBtn.MidY + 5f, SKTextAlign.Center, _cardActionFont, _whitePaint);
+        canvas.DrawRoundRect(testBtn, 12f, 12f, isTool ? _orangeButtonBgPaint : _activeBgPaint);
+        canvas.DrawText(isTool ? "Lancer" : "Tester", testBtn.MidX, testBtn.MidY + 5f, SKTextAlign.Center, _cardActionFont, _whitePaint);
 
         SKRect delBtn = RoutineActionRect(card, 2);
         bool armed = IsDeleteArmed(r.Id);

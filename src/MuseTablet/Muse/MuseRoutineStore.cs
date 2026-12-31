@@ -45,10 +45,18 @@ internal sealed class MuseRoutine
     public string Prompt { get; set; } = "";
 
     /// <summary>
-    /// Déclencheur : `"schedule"` (horaire, défaut) ou `"tv_youtube"` (quand YouTube tourne sur une Google TV).
+    /// Déclencheur : `"schedule"` (horaire, défaut), `"tv_youtube"` (quand YouTube tourne sur une Google TV)
+    /// ou `"command"` (automation/skill à la demande invoquée par Muse via ses phrases déclencheurs).
     /// </summary>
     [JsonPropertyName("trigger")]
     public string Trigger { get; set; } = "schedule";
+
+    /// <summary>
+    /// Phrases ou mots-clés déclencheurs pour une automation `trigger="command"`
+    /// (ex. `["démarrer roblox", "jouer à roblox"]`).
+    /// </summary>
+    [JsonPropertyName("triggers")]
+    public List<string> Triggers { get; set; } = new();
 
     /// <summary>
     /// Mode de livraison : `"immediate"` (parle ou visage orange, défaut) ou `"queue"` (silencieux -> boîte à messages inbox).
@@ -69,7 +77,8 @@ internal sealed class MuseRoutine
     [JsonPropertyName("last_event_key")]
     public string? LastEventKey { get; set; }
 
-    public bool IsEventTrigger => !string.Equals(Trigger, "schedule", StringComparison.OrdinalIgnoreCase);
+    public bool IsCommandTrigger => string.Equals(Trigger, MuseRoutineStore.TriggerCommand, StringComparison.OrdinalIgnoreCase);
+    public bool IsEventTrigger => string.Equals(Trigger, MuseRoutineStore.TriggerTvYouTube, StringComparison.OrdinalIgnoreCase);
     public bool IsQueuedDelivery => string.Equals(Delivery, "queue", StringComparison.OrdinalIgnoreCase);
 
     public MuseRoutine Clone() => new()
@@ -85,6 +94,7 @@ internal sealed class MuseRoutine
         Enabled = Enabled,
         Prompt = Prompt,
         Trigger = Trigger,
+        Triggers = new List<string>(Triggers),
         Delivery = Delivery,
         CooldownMinutes = CooldownMinutes,
         LastFiredDate = LastFiredDate,
@@ -150,6 +160,7 @@ internal sealed class MuseRoutineStore
     public const string MorningBriefingId = "briefing-matin";
     public const string TriggerSchedule = "schedule";
     public const string TriggerTvYouTube = "tv_youtube";
+    public const string TriggerCommand = "command";
     public const string DeliveryImmediate = "immediate";
     public const string DeliveryQueue = "queue";
     public const int DefaultExpiresAfterMinutes = 120;
@@ -199,7 +210,8 @@ internal sealed class MuseRoutineStore
         int? expiresAfterMinutes = null,
         string? trigger = null,
         string? delivery = null,
-        int? cooldownMinutes = null)
+        int? cooldownMinutes = null,
+        IReadOnlyList<string>? triggers = null)
     {
         string cleanId = SanitizeId(id);
         if (string.IsNullOrEmpty(cleanId)) throw new ArgumentException("Identifiant de routine invalide.", nameof(id));
@@ -260,6 +272,10 @@ internal sealed class MuseRoutineStore
             existing.Days = normDays;
             existing.Prompt = prompt.Trim();
             if (trigger is not null || string.IsNullOrWhiteSpace(existing.Trigger)) existing.Trigger = normTrigger;
+            if (triggers is not null)
+            {
+                existing.Triggers = NormalizeTriggers(triggers);
+            }
             if (delivery is not null || string.IsNullOrWhiteSpace(existing.Delivery)) existing.Delivery = normDelivery;
             if (cooldownMinutes.HasValue) existing.CooldownMinutes = Math.Clamp(cooldownMinutes.Value, 1, 1440);
             if (enabled.HasValue) existing.Enabled = enabled.Value;
@@ -279,8 +295,45 @@ internal sealed class MuseRoutineStore
         return s switch
         {
             "tv_youtube" or "youtube" or "youtube_tv" or "tv.youtube" => TriggerTvYouTube,
+            "command" or "cmd" or "skill" or "manual" or "automation" or "voice" => TriggerCommand,
             _ => TriggerSchedule,
         };
+    }
+
+    public static List<string> NormalizeTriggers(IReadOnlyList<string>? raw)
+    {
+        var result = new List<string>();
+        if (raw is null) return result;
+        foreach (string item in raw)
+        {
+            if (string.IsNullOrWhiteSpace(item)) continue;
+            foreach (string part in item.Split(new[] { ',', ';', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string trimmed = part.Trim();
+                if (trimmed.Length > 0 && !result.Any(x => string.Equals(x, trimmed, StringComparison.OrdinalIgnoreCase)))
+                {
+                    result.Add(trimmed);
+                }
+            }
+        }
+        return result;
+    }
+
+    /// <summary>Index compact des automations à la demande (`trigger="command"`), sans injecter les prompts complets.</summary>
+    public string? BuildCommandIndex()
+    {
+        lock (_lock)
+        {
+            EnsureLoadedLocked();
+            List<MuseRoutine> cmds = _routines.Where(r => r.Enabled && r.IsCommandTrigger).ToList();
+            if (cmds.Count == 0) return null;
+            var entries = cmds.Select(r =>
+            {
+                string hints = r.Triggers.Count > 0 ? string.Join("/", r.Triggers) : r.Label;
+                return $"{r.Id} ({hints})";
+            });
+            return string.Join(", ", entries);
+        }
     }
 
     public static string NormalizeDelivery(string? raw)
@@ -388,7 +441,7 @@ internal sealed class MuseRoutineStore
             foreach (MuseRoutine r in _routines)
             {
                 if (!r.Enabled) continue;
-                if (r.IsEventTrigger) continue;
+                if (r.IsEventTrigger || r.IsCommandTrigger) continue;
                 if (string.Equals(r.LastFiredDate, today, StringComparison.Ordinal)) continue;
                 if (r.RequireLight && !r.IsQueuedDelivery && isAmbientDark) continue;
                 if (!TryNormalizeTime(r.Time, out _, out TimeSpan schedTime)) continue;

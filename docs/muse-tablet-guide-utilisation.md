@@ -12,7 +12,10 @@
   - **Au tactile** : tap court sur le visage EVE, ou clic sur le bouton **Parler** (icône micro en haut à droite des overlays Web/Spotify).
 - **Transcription (STT) & voix** :
   - Chaîne automatique configurable dans **Paramètres → STT** : serveur PC local Whisper CUDA (`MuseSttServer`) ↔ Meta Voice ASR (avec compteur & plafond quotidien) → fallback WAV natif Muse.
-  - Patate répond toujours avec la **même voix Muse** (pitch `1.28x`), y compris en secours via `VoiceRepeat` si Muse répond en texte seul. Le texte affiché est nettoyé (suppression du markdown `**` et des caractères de contrôle).
+  - Patate répond toujours avec la **même voix Muse** (pitch `1.28x` par défaut ; tonalités via `voice.set_tone` : `tres_grave`, `patate`, `ecureuil`, **`helium` `2.35x`**, `robot`), y compris en secours via `VoiceRepeat` si Muse répond en texte seul. Le texte affiché est nettoyé (suppression du markdown `**` et des caractères de contrôle).
+- **Diagnostics locaux (`device.battery`, `head.get_pose`)** :
+  - **`device.battery`** : retourne le pourcentage exact de la tablette, secteur/en charge, état batterie faible et autonomie restante estimée. Alerte visuelle (`Tired`) à `<= 15 %` débranchée, et **alerte vocale proactive envoyée à Muse à `<= 10 %`** (anti-spam réinitialisé au branchement ou à `>= 20 %`).
+  - **`head.get_pose`** : lit en lecture seule les angles actuels `yaw` (pan) / `pitch` (tilt) / `roll`, l'offset par rapport au repos actif (`+45°`), les limites et si les moteurs sont coupés (`relaxed`).
 - **Gestes & capteurs sur le visage EVE** :
   - **Caresser** l'écran → `Love` + son `wow` ; **chatouiller** → `Laugh` + `giggle`.
   - **Secouer** la tablette → `Dizzy` + `oops`.
@@ -92,24 +95,30 @@
 
 ---
 
-## 6. Chromecast & Google TV (« Télé du haut » / « Télé du bas »)
+## 6. TV Samsung Frame & Google TV (« Télé du haut » / « Télé du bas »)
 
+- **Registre local (`tv-devices.json`) & détection automatique** (voir [docs/samsung-frame.md](samsung-frame.md)) :
+  - Géré depuis **Paramètres → TV** (zéro IP/MAC codée en dur) : bouton **Détecter les TV** (Samsung `:8001/api/v2/` + Google TV `:8008` + récupération **MAC** via ARP / `wifiMac`), **+ Ajouter / Associer** (token dédié `samsung-<id>-token.txt` par TV Samsung, test ADB `5555` pour Google TV), **Renommer** et **Suppr.** (2 taps). Migration transparente depuis `samsung-frame.json`.
+- **Outils TV génériques (`tv.list_devices`, `tv.switch_input`, `tv.launch_app`, `tv.now_playing`, `tv.launch_show`)** :
+  - **`tv.list_devices`** : liste les TV enregistrées (nom, type, IP, présence MAC WoL, état d'association).
+  - **`tv.switch_input(input, device?, power_on=true)`** : vérifie `PowerState` sur la Samsung ciblée ; si déjà `on` (ou `Unknown`), bascule directement sans paquet d'allumage. Sinon, tente **Wake-on-LAN** (MAC enregistrée), puis `KEY_POWER` uniquement en `standby` confirmé avec token existant (jamais de popup de pairing ni d'extinction accidentelle). Canaux après réveil : `com.samsung.tv.mobilebff` puis repli télécommande `KEY_HDMIn`.
+  - **`tv.launch_app(device, app)`** : lance une app (`moonlight`, `steamlink`, `youtube`, `netflix`, `crunchyroll` → `com.crunchyroll.crunchyroid`) via ADB sur une Google TV enregistrée.
+  - **`tv.now_playing` / `tv.launch_show`** : détection lecture (notamment YouTube enfant) et deep-link Netflix/Crunchyroll.
+  - Les raccourcis `game.play_roblox` (PC/HDMI2) et `game.play_switch` (Moonlight + HDMI1) réutilisent le même helper `PowerOnAndSwitchSamsungAsync` (timeout `60 s`).
 - **Caster une image (`cast.list_devices`, `cast.show_image`, `cast.stop`)** :
   - Permet d'afficher une image de Patate directement sur *Télé du haut* ou *Télé du bas* en Google Cast v2 natif (en filtrant les groupes Cast parasites).
-- **Contrôle Google TV via ADB (`tv.now_playing`, `tv.launch_show`)** :
-  - **Détection de lecture** : identifie l'application et le contenu en cours (notamment YouTube enfant) via `dumpsys media_session`.
-  - **Lancement direct** : ouvre une série/épisode sur **Netflix** ou **Crunchyroll** directement sur la TV par deep-link ADB.
 - **Invariant UX à préserver** :
   - Sur Netflix, privilégier le **profil enfant** (et non le profil adulte).
 
 ---
 
-## 7. Routines & boîte à messages différés (`inbox`)
+## 7. Routines, outils à la demande & boîte à messages différés (`inbox`)
 
-- **Routines génériques (`routine.list`, `routine.set`, `routine.delete`)** :
-  - **Planifiées (`schedule`)** : ex. *Briefing du matin* à `07:15`, expirant à `08:00` (heure d'école), avec garde chambre sombre et détection de présence.
-  - **Événementielles (`tv_youtube`)** : déclenchées automatiquement lorsqu'une vidéo YouTube enfant est détectée sur la TV pour proposer une alternative plus intéressante.
-  - Chaque routine peut soit **parler immédiatement**, soit **mettre son message en file d'attente** (`inbox`).
+- **Routines & Outils (`routine.list`, `routine.set`, `routine.delete`)** :
+  - **Planifiées (`trigger="schedule"`)** : ex. *Briefing du matin* à `07:15`, expirant à `08:00` (heure d'école), avec garde chambre sombre et détection de présence.
+  - **Événementielles (`trigger="tv_youtube"`)** : déclenchées automatiquement lorsqu'une vidéo YouTube enfant est détectée sur la TV pour proposer une alternative plus intéressante.
+  - **Outils / commandes à la demande (`trigger="command"` + `triggers`)** : ex. *Jouer à Roblox*, *Lancer Crunchyroll*, *Lancer Netflix* — jamais déclenchés par horaire, index compact injecté uniquement si au moins un outil existe, exécutables manuellement via **`Lancer`** (sans notion d'heure, jour ou lumière).
+  - Chaque routine planifiée/événementielle peut soit **parler immédiatement**, soit **mettre son message en file d'attente** (`inbox`).
 - **Boîte à messages (`inbox.list`, `inbox.add`, `inbox.consume`)** :
   - Lorsqu'un ou plusieurs messages attendent, EVE affiche un **indicateur visuel orange clignotant** qui invite à cliquer.
   - Si personne ne clique mais qu'une discussion a lieu, Patate propose à la fin : *« J'ai des messages pour toi, veux-tu les écouter ? »*.
@@ -121,9 +130,11 @@
 ## 8. Paramètres tactiles & maintenance
 
 - **Accès** : icône **engrenage** en haut à droite du visage EVE, ou à la voix (*« montre-moi les paramètres »* → `ui.show_settings`).
-- **4 onglets natifs SkiaSharp** :
-  1. **Audio** : choix Speaker (A2DP) / Micro (Intel SST) à chaud avec refresh auto `WM_DEVICECHANGE`, boutons *Tester le son*, *Reset audio* (`--reset-audio` sans UAC), *Reconnecter* et *MAJ Velopack* (`P:\MuseMaj`).
-  2. **STT** : ordre des fournisseurs (PC Whisper CUDA ↔ Meta Voice ASR), affichage de la conso / quota Meta ASR, test wake word.
-  3. **Routines** : liste des routines actives, bannière des messages en attente, suppression sécurisée en **2 taps**.
-  4. **Spotify** : connexion OAuth PKCE embarquée (avec bouton *Coller* pour le `Client ID`), liste scrollable des playlists favorites avec boutons **Lire** et **Suppr** (2 taps) et noms mis en cache.
+- **6 onglets natifs SkiaSharp** :
+  1. **Tête** : adresse IP du Robot Controller et tests rapides moteurs (`Repos`, `Dormir`, `Couper PWM`).
+  2. **Audio** : choix Speaker (A2DP) / Micro (Intel SST) à chaud avec refresh auto `WM_DEVICECHANGE`, boutons *Tester le son*, *Reset audio* (`--reset-audio` sans UAC), *Reconnecter* et *MAJ Velopack* (`P:\MuseMaj`).
+  3. **STT** : ordre des fournisseurs (PC Whisper CUDA ↔ Meta Voice ASR), affichage de la conso / quota Meta ASR, test wake word.
+  4. **TV** : détection LAN des TV Samsung et Google TV, association token Samsung / test ADB Google TV, renommage et suppression sécurisée en **2 taps**.
+  5. **Routines** : filtres **`Toutes` / `Routines` / `Outils`**, cartes visuellement distinctes (heure/événement vs badge orange `Outil` + bouton **`Lancer`**), bannière des messages en attente, suppression en **2 taps**.
+  6. **Spotify** : connexion OAuth PKCE embarquée (avec bouton *Coller* pour le `Client ID`), liste scrollable des playlists favorites avec boutons **Lire** et **Suppr** (2 taps) et noms mis en cache.
 - **Sortie de l'application** : bouton `×` en haut à gauche en **double-tap** (évite les fermetures accidentelles par un enfant).

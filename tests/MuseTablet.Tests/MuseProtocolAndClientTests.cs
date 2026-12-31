@@ -1640,6 +1640,491 @@ public sealed class MuseProtocolAndClientTests
     }
 
     [Fact]
+    public void MuseSamsungTvClient_MacWolAndPowerStateHelpers_ParseAndBuildCorrectly()
+    {
+        Assert.True(MuseSamsungTvClient.TryParseMacAddress("AA:BB:CC:DD:EE:FF", out byte[] mac1));
+        Assert.Equal(new byte[] { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF }, mac1);
+        Assert.True(MuseSamsungTvClient.TryParseMacAddress("aa-bb-cc-dd-ee-ff", out byte[] mac2));
+        Assert.Equal(mac1, mac2);
+        Assert.True(MuseSamsungTvClient.TryParseMacAddress("aabb.ccdd.eeff", out byte[] mac3));
+        Assert.Equal(mac1, mac3);
+        Assert.False(MuseSamsungTvClient.TryParseMacAddress("", out _));
+        Assert.False(MuseSamsungTvClient.TryParseMacAddress("00:00:00:00:00:00", out _));
+        Assert.False(MuseSamsungTvClient.TryParseMacAddress("FF:FF:FF:FF:FF:FF", out _));
+        Assert.False(MuseSamsungTvClient.TryParseMacAddress("ZZ:BB:CC:DD:EE:FF", out _));
+        Assert.False(MuseSamsungTvClient.TryParseMacAddress("AA:BB:CC:DD:EE", out _));
+
+        byte[] packet = MuseSamsungTvClient.BuildMagicPacket(mac1);
+        Assert.Equal(102, packet.Length);
+        Assert.All(packet[..6], b => Assert.Equal(0xFF, b));
+        for (int rep = 0; rep < 16; rep++)
+        {
+            Assert.Equal(mac1, packet[(6 + rep * 6)..(6 + (rep + 1) * 6)]);
+        }
+
+        IReadOnlyList<System.Net.IPAddress> targets = MuseSamsungTvClient.BuildWolBroadcastAddresses("192.168.0.66");
+        Assert.Contains(System.Net.IPAddress.Broadcast, targets);
+        Assert.Contains(System.Net.IPAddress.Parse("192.168.0.255"), targets);
+
+        Assert.Equal(new Uri("http://192.168.0.66:8001/api/v2/"), MuseSamsungTvClient.BuildDeviceInfoUri("192.168.0.66"));
+        Assert.Equal(MuseSamsungPowerState.On, MuseSamsungTvClient.ParsePowerStateFromDeviceInfo("{\"device\":{\"PowerState\":\"on\"}}"));
+        Assert.Equal(MuseSamsungPowerState.Standby, MuseSamsungTvClient.ParsePowerStateFromDeviceInfo("{\"device\":{\"powerState\":\"standby\"}}"));
+        Assert.Equal(MuseSamsungPowerState.Standby, MuseSamsungTvClient.ParsePowerStateFromDeviceInfo("{\"device\":{\"PowerState\":\"off\"}}"));
+        Assert.Equal(MuseSamsungPowerState.Unknown, MuseSamsungTvClient.ParsePowerStateFromDeviceInfo("{\"device\":{\"name\":\"Frame\"}}"));
+        Assert.Equal(MuseSamsungPowerState.Unknown, MuseSamsungTvClient.ParsePowerStateFromDeviceInfo("not-json"));
+    }
+
+    [Fact]
+    public async Task MuseSamsungTvClient_AutoPowerOn_HandlesAlreadyOnStandbyDeepSleepAndFallbacks()
+    {
+        static string NewTempDir()
+        {
+            string d = Path.Combine(Path.GetTempPath(), "muse-samsung-pwr-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(d);
+            return d;
+        }
+
+        string d1 = NewTempDir();
+        string d2 = NewTempDir();
+        string d3 = NewTempDir();
+        string d4 = NewTempDir();
+        string d5 = NewTempDir();
+        string d6 = NewTempDir();
+        string d7 = NewTempDir();
+        string d8 = NewTempDir();
+        try
+        {
+            // 1. Déjà allumée : aucun WoL, aucun KEY_POWER, aucun délai, pas de double bascule, message inchangé.
+            {
+                int wol = 0, pwr = 0, delays = 0, bff = 0, remote = 0;
+                var client = new MuseSamsungTvClient(
+                    stateDirectory: d1,
+                    probePowerStateOverride: (_, _) => Task.FromResult(MuseSamsungPowerState.On),
+                    sendWolOverride: (_, _, _, _) => { wol++; return Task.CompletedTask; },
+                    sendPowerKeyOverride: (_, _) => { pwr++; return Task.FromResult(true); },
+                    delayOverride: (_, _) => { delays++; return Task.CompletedTask; },
+                    mobileBffOverride: (ip, hdmi, _) => { bff++; return Task.FromResult(new MuseSamsungSwitchResult(true, "BFF OK", ip, hdmi)); },
+                    remoteSwitchOverride: (ip, hdmi, _) => { remote++; return Task.FromResult(new MuseSamsungSwitchResult(true, "REMOTE OK", ip, hdmi)); });
+                MuseSamsungSwitchResult res = await client.SwitchInputAsync("192.168.0.66", 2);
+                Assert.True(res.Ok);
+                Assert.Equal("BFF OK", res.Message);
+                Assert.Equal(0, wol);
+                Assert.Equal(0, pwr);
+                Assert.Equal(0, delays);
+                Assert.Equal(1, bff);
+                Assert.Equal(0, remote);
+            }
+
+            // 2. Veille profonde (injoignable) + MAC configurée : WoL -> poll -> On -> MobileBFF échoue -> repli télécommande.
+            {
+                File.WriteAllText(Path.Combine(d2, "samsung-frame.json"), "{\"mac\":\"AA:BB:CC:DD:EE:FF\",\"wolPort\":9,\"wakeTimeoutSeconds\":6}");
+                int probes = 0, wol = 0, pwr = 0, bff = 0, remote = 0;
+                var events = new List<string>();
+                var client = new MuseSamsungTvClient(
+                    stateDirectory: d2,
+                    probePowerStateOverride: (_, _) =>
+                    {
+                        probes++;
+                        return Task.FromResult(probes < 3 ? MuseSamsungPowerState.Unreachable : MuseSamsungPowerState.On);
+                    },
+                    sendWolOverride: (mac, ip, port, _) =>
+                    {
+                        wol++;
+                        events.Add("wol");
+                        Assert.Equal(9, port);
+                        Assert.Equal("192.168.0.66", ip);
+                        return Task.CompletedTask;
+                    },
+                    sendPowerKeyOverride: (_, _) => { pwr++; events.Add("key_power"); return Task.FromResult(true); },
+                    delayOverride: (_, _) => Task.CompletedTask,
+                    mobileBffOverride: (ip, hdmi, _) =>
+                    {
+                        bff++;
+                        events.Add("bff");
+                        return Task.FromResult(new MuseSamsungSwitchResult(false, "BFF fail", ip, hdmi));
+                    },
+                    remoteSwitchOverride: (ip, hdmi, _) =>
+                    {
+                        remote++;
+                        events.Add("remote");
+                        return Task.FromResult(new MuseSamsungSwitchResult(true, "REMOTE OK", ip, hdmi));
+                    });
+                MuseSamsungSwitchResult res = await client.SwitchInputAsync("192.168.0.66", 2);
+                Assert.True(res.Ok);
+                Assert.Equal(1, wol);
+                Assert.Equal(0, pwr);
+                Assert.Equal(1, bff);
+                Assert.Equal(1, remote);
+                Assert.Equal(new[] { "wol", "bff", "remote" }, events);
+                Assert.Contains("Wake-on-LAN", res.Message);
+            }
+
+            // 3. Mode Art / standby sans MAC mais avec token enregistré : KEY_POWER une fois, puis MobileBFF.
+            {
+                File.WriteAllText(Path.Combine(d3, "samsung-frame-token.txt"), "saved-token");
+                int probes = 0, wol = 0, pwr = 0, bff = 0;
+                var client = new MuseSamsungTvClient(
+                    stateDirectory: d3,
+                    probePowerStateOverride: (_, _) =>
+                    {
+                        probes++;
+                        return Task.FromResult(probes == 1 ? MuseSamsungPowerState.Standby : MuseSamsungPowerState.On);
+                    },
+                    sendWolOverride: (_, _, _, _) => { wol++; return Task.CompletedTask; },
+                    sendPowerKeyOverride: (_, _) => { pwr++; return Task.FromResult(true); },
+                    delayOverride: (_, _) => Task.CompletedTask,
+                    mobileBffOverride: (ip, hdmi, _) => { bff++; return Task.FromResult(new MuseSamsungSwitchResult(true, "BFF OK", ip, hdmi)); },
+                    remoteSwitchOverride: (ip, hdmi, _) => Task.FromResult(new MuseSamsungSwitchResult(true, "REMOTE OK", ip, hdmi)));
+                MuseSamsungSwitchResult res = await client.SwitchInputAsync("192.168.0.66", 2);
+                Assert.True(res.Ok);
+                Assert.Equal(0, wol);
+                Assert.Equal(1, pwr);
+                Assert.Equal(1, bff);
+                Assert.Contains("KEY_POWER", res.Message);
+            }
+
+            // 4. Mode Art / standby + MAC : WoL suffit à passer à On -> pas de KEY_POWER.
+            {
+                File.WriteAllText(Path.Combine(d4, "samsung-frame.json"), "{\"mac\":\"11:22:33:44:55:66\"}");
+                File.WriteAllText(Path.Combine(d4, "samsung-frame-token.txt"), "saved-token");
+                int probes = 0, wol = 0, pwr = 0;
+                var client = new MuseSamsungTvClient(
+                    stateDirectory: d4,
+                    probePowerStateOverride: (_, _) =>
+                    {
+                        probes++;
+                        return Task.FromResult(probes == 1 ? MuseSamsungPowerState.Standby : MuseSamsungPowerState.On);
+                    },
+                    sendWolOverride: (_, _, _, _) => { wol++; return Task.CompletedTask; },
+                    sendPowerKeyOverride: (_, _) => { pwr++; return Task.FromResult(true); },
+                    delayOverride: (_, _) => Task.CompletedTask,
+                    mobileBffOverride: (ip, hdmi, _) => Task.FromResult(new MuseSamsungSwitchResult(true, "BFF OK", ip, hdmi)));
+                MuseSamsungSwitchResult res = await client.SwitchInputAsync("192.168.0.66", 2);
+                Assert.True(res.Ok);
+                Assert.Equal(1, wol);
+                Assert.Equal(0, pwr);
+            }
+
+            // 5. Standby sans MAC et sans token : aucun KEY_POWER (pas de popup de pairing), rappel samsung-frame.json en cas d'échec.
+            {
+                int wol = 0, pwr = 0;
+                var client = new MuseSamsungTvClient(
+                    stateDirectory: d5,
+                    probePowerStateOverride: (_, _) => Task.FromResult(MuseSamsungPowerState.Standby),
+                    sendWolOverride: (_, _, _, _) => { wol++; return Task.CompletedTask; },
+                    sendPowerKeyOverride: (_, _) => { pwr++; return Task.FromResult(true); },
+                    delayOverride: (_, _) => Task.CompletedTask,
+                    mobileBffOverride: (ip, hdmi, _) => Task.FromResult(new MuseSamsungSwitchResult(false, "BFF fail", ip, hdmi)),
+                    remoteSwitchOverride: (ip, hdmi, _) => Task.FromResult(new MuseSamsungSwitchResult(false, "Remote fail", ip, hdmi)));
+                MuseSamsungSwitchResult res = await client.SwitchInputAsync("192.168.0.66", 2);
+                Assert.False(res.Ok);
+                Assert.Equal(0, wol);
+                Assert.Equal(0, pwr);
+                Assert.Contains("samsung-frame.json", res.Message);
+            }
+
+            // 6. Veille profonde + MAC : se réveille en Standby, puis KEY_POWER grâce au token enregistré.
+            {
+                File.WriteAllText(Path.Combine(d6, "samsung-frame.json"), "{\"mac\":\"AA:BB:CC:DD:EE:FF\",\"wakeTimeoutSeconds\":6}");
+                File.WriteAllText(Path.Combine(d6, "samsung-frame-token.txt"), "saved-token");
+                int probes = 0, wol = 0, pwr = 0;
+                var client = new MuseSamsungTvClient(
+                    stateDirectory: d6,
+                    probePowerStateOverride: (_, _) =>
+                    {
+                        probes++;
+                        return Task.FromResult(probes switch
+                        {
+                            1 => MuseSamsungPowerState.Unreachable,
+                            2 => MuseSamsungPowerState.Standby,
+                            _ => MuseSamsungPowerState.On,
+                        });
+                    },
+                    sendWolOverride: (_, _, _, _) => { wol++; return Task.CompletedTask; },
+                    sendPowerKeyOverride: (_, _) => { pwr++; return Task.FromResult(true); },
+                    delayOverride: (_, _) => Task.CompletedTask,
+                    mobileBffOverride: (ip, hdmi, _) => Task.FromResult(new MuseSamsungSwitchResult(true, "BFF OK", ip, hdmi)));
+                MuseSamsungSwitchResult res = await client.SwitchInputAsync("192.168.0.66", 2);
+                Assert.True(res.Ok);
+                Assert.Equal(1, wol);
+                Assert.Equal(1, pwr);
+                Assert.Contains("Wake-on-LAN et KEY_POWER", res.Message);
+            }
+
+            // 7. Etat Unknown (HTTP 8001 sans PowerState) : aucun WoL, aucun KEY_POWER, aucun délai.
+            {
+                File.WriteAllText(Path.Combine(d7, "samsung-frame.json"), "{\"mac\":\"AA:BB:CC:DD:EE:FF\"}");
+                File.WriteAllText(Path.Combine(d7, "samsung-frame-token.txt"), "saved-token");
+                int wol = 0, pwr = 0, delays = 0;
+                var client = new MuseSamsungTvClient(
+                    stateDirectory: d7,
+                    probePowerStateOverride: (_, _) => Task.FromResult(MuseSamsungPowerState.Unknown),
+                    sendWolOverride: (_, _, _, _) => { wol++; return Task.CompletedTask; },
+                    sendPowerKeyOverride: (_, _) => { pwr++; return Task.FromResult(true); },
+                    delayOverride: (_, _) => { delays++; return Task.CompletedTask; },
+                    mobileBffOverride: (ip, hdmi, _) => Task.FromResult(new MuseSamsungSwitchResult(true, "BFF OK", ip, hdmi)));
+                MuseSamsungSwitchResult res = await client.SwitchInputAsync("192.168.0.66", 2);
+                Assert.True(res.Ok);
+                Assert.Equal(0, wol);
+                Assert.Equal(0, pwr);
+                Assert.Equal(0, delays);
+            }
+
+            // 8. autoPowerOn=false : aucune sonde d'alimentation, aucun WoL, aucun KEY_POWER.
+            {
+                File.WriteAllText(Path.Combine(d7, "samsung-frame.json"), "{\"mac\":\"AA:BB:CC:DD:EE:FF\",\"autoPowerOn\":false}");
+                int wol = 0, pwr = 0, probes = 0;
+                var client = new MuseSamsungTvClient(
+                    stateDirectory: d7,
+                    probePowerStateOverride: (_, _) => { probes++; return Task.FromResult(MuseSamsungPowerState.Standby); },
+                    sendWolOverride: (_, _, _, _) => { wol++; return Task.CompletedTask; },
+                    sendPowerKeyOverride: (_, _) => { pwr++; return Task.FromResult(true); },
+                    delayOverride: (_, _) => Task.CompletedTask,
+                    mobileBffOverride: (ip, hdmi, _) => Task.FromResult(new MuseSamsungSwitchResult(true, "BFF OK", ip, hdmi)));
+                MuseSamsungSwitchResult res = await client.SwitchInputAsync("192.168.0.66", 2);
+                Assert.True(res.Ok);
+                Assert.Equal(0, probes);
+                Assert.Equal(0, wol);
+                Assert.Equal(0, pwr);
+            }
+
+            // 9. Repli IP de samsung-frame.json dans game.play_roblox quand Cast mDNS ne voit pas la TV éteinte.
+            {
+                File.WriteAllText(Path.Combine(d8, "samsung-frame.json"), "{\"ip\":\"192.168.0.66\",\"mac\":\"AA:BB:CC:DD:EE:FF\"}");
+                var cast = new MuseChromecastClient(discoverOverride: _ => Task.FromResult<IReadOnlyList<MuseCastDevice>>(Array.Empty<MuseCastDevice>()));
+                var switchedIps = new List<(string Ip, int Hdmi)>();
+                var samsung = new MuseSamsungTvClient(
+                    stateDirectory: d8,
+                    switchOverride: (ip, hdmi, _) =>
+                    {
+                        switchedIps.Add((ip, hdmi));
+                        return Task.FromResult(new MuseSamsungSwitchResult(true, "HDMI2 OK", ip, hdmi));
+                    });
+                var imac = new MuseImacClient(stateDirectory: d8, runOverride: (_, _) => Task.FromResult("RUNNING"));
+                var tools = new MuseDeviceTools(chromecastClient: cast, samsungTvClient: samsung, imacClient: imac);
+                using JsonDocument empty = JsonDocument.Parse("{}");
+                var res = await tools.TryExecuteAsync("game.play_roblox", empty.RootElement, CancellationToken.None);
+                Assert.Equal(true, res!["ok"]);
+                Assert.Single(switchedIps);
+                Assert.Equal(("192.168.0.66", 2), switchedIps[0]);
+            }
+        }
+        finally
+        {
+            foreach (string d in new[] { d1, d2, d3, d4, d5, d6, d7, d8 })
+            {
+                try { Directory.Delete(d, recursive: true); } catch { }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task MuseTvDeviceStore_DiscoveryMigrationArpAndGenericTools_WorkEndToEnd()
+    {
+        string dirLegacy = Path.Combine(Path.GetTempPath(), "muse-tv-leg-" + Guid.NewGuid().ToString("N"));
+        string dirMain = Path.Combine(Path.GetTempPath(), "muse-tv-main-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dirLegacy);
+        Directory.CreateDirectory(dirMain);
+        try
+        {
+            // 1. Migration transparente depuis samsung-frame.json + token existant.
+            File.WriteAllText(Path.Combine(dirLegacy, "samsung-frame.json"),
+                "{\"ip\":\"192.168.0.66\",\"mac\":\"aa-bb-cc-dd-ee-ff\",\"autoPowerOn\":true,\"wolPort\":9,\"wakeTimeoutSeconds\":12}");
+            File.WriteAllText(Path.Combine(dirLegacy, "samsung-frame-token.txt"), "legacy-token");
+            var legacyStore = new MuseTvDeviceStore(dirLegacy);
+            MuseTvDevice? migrated = legacyStore.Resolve(null, MuseTvDevice.TypeSamsung);
+            Assert.NotNull(migrated);
+            Assert.Equal("192.168.0.66", migrated!.Ip);
+            Assert.Equal("AA:BB:CC:DD:EE:FF", migrated.Mac);
+            Assert.Equal("samsung-frame-token.txt", migrated.TokenFile);
+            Assert.True(migrated.Paired);
+
+            // 2. Parsing ARP + ParseDeviceInfo (wifiMac)
+            string arp = """
+                Interface: 192.168.0.52 --- 0x5
+                  Internet Address      Physical Address      Type
+                  192.168.0.66          aa-bb-cc-dd-ee-ff     dynamic
+                  192.168.0.22          11-22-33-44-55-66     dynamic
+                """;
+            Assert.Equal("AA:BB:CC:DD:EE:FF", MuseTvDeviceStore.ParseMacFromArpOutput(arp, "192.168.0.66"));
+            Assert.Equal("11:22:33:44:55:66", MuseTvDeviceStore.ParseMacFromArpOutput(arp, "192.168.0.22"));
+            Assert.Null(MuseTvDeviceStore.ParseMacFromArpOutput(arp, "192.168.0.99"));
+
+            MuseSamsungDeviceInfo? info = MuseSamsungTvClient.ParseDeviceInfo(
+                "{\"name\":\"65\\\" The Frame\",\"device\":{\"modelName\":\"QN65LS03C\",\"PowerState\":\"on\",\"wifiMac\":\"70:11:22:33:44:55\"}}");
+            Assert.NotNull(info);
+            Assert.Equal("65\" The Frame", info!.Name);
+            Assert.Equal("QN65LS03C", info.ModelName);
+            Assert.Equal(MuseSamsungPowerState.On, info.PowerState);
+            Assert.Equal("70:11:22:33:44:55", info.WifiMac);
+
+            // 3. Upsert, MAJ IP par MAC (DHCP), Rename, Discovery matching & Delete.
+            var store = new MuseTvDeviceStore(
+                dirMain,
+                discoverOverride: _ => Task.FromResult<IReadOnlyList<MuseTvDiscoveryEntry>>(new[]
+                {
+                    new MuseTvDiscoveryEntry("The Frame", MuseTvDevice.TypeSamsung, "192.168.0.77", "AA:BB:CC:DD:EE:FF", "QN65LS03C", MuseSamsungPowerState.On),
+                    new MuseTvDiscoveryEntry("Télé du bas", MuseTvDevice.TypeGoogleTv, "192.168.0.22", "11:22:33:44:55:66", "Google TV", MuseSamsungPowerState.On),
+                }));
+
+            MuseTvDevice sam = store.Upsert(new MuseTvDevice
+            {
+                Name = "TV Salon",
+                Type = MuseTvDevice.TypeSamsung,
+                Ip = "192.168.0.66",
+                Mac = "aa:bb:cc:dd:ee:ff",
+            });
+            Assert.Equal("AA:BB:CC:DD:EE:FF", sam.Mac);
+            Assert.Equal($"samsung-{sam.Id}-token.txt", sam.TokenFile);
+
+            // MAJ IP par MAC (même appareil, nouvelle IP DHCP)
+            MuseTvDevice samUpdated = store.Upsert(new MuseTvDevice
+            {
+                Name = "TV Salon",
+                Type = MuseTvDevice.TypeSamsung,
+                Ip = "192.168.0.77",
+                Mac = "AA:BB:CC:DD:EE:FF",
+            });
+            Assert.Equal(sam.Id, samUpdated.Id);
+            Assert.Equal("192.168.0.77", samUpdated.Ip);
+            Assert.Single(store.List());
+
+            MuseTvDevice gtv = store.Upsert(new MuseTvDevice
+            {
+                Name = "Télé du bas",
+                Type = MuseTvDevice.TypeGoogleTv,
+                Ip = "192.168.0.22",
+                Mac = "11:22:33:44:55:66",
+            });
+            Assert.NotNull(store.Rename(gtv.Id, "Google Salon"));
+            Assert.Equal("Google Salon", store.Resolve("google salon", MuseTvDevice.TypeGoogleTv)?.Name);
+
+            IReadOnlyList<MuseTvDiscoveryEntry> disc = await store.DiscoverLanTvsAsync();
+            Assert.Equal(2, disc.Count);
+            Assert.All(disc, d => Assert.NotNull(d.AlreadySavedId));
+            Assert.Contains("TV Salon (samsung)", store.BuildContextSummary());
+            Assert.Contains("Google Salon (google_tv)", store.BuildContextSummary());
+
+            // 4. Outils génériques tv.list_devices, tv.switch_input(device, power_on=false), tv.launch_app.
+            int probes = 0, bff = 0;
+            var samsung = new MuseSamsungTvClient(
+                stateDirectory: dirMain,
+                probePowerStateOverride: (_, _) => { probes++; return Task.FromResult(MuseSamsungPowerState.Standby); },
+                mobileBffOverride: (ip, hdmi, _) =>
+                {
+                    bff++;
+                    Assert.Equal("192.168.0.77", ip);
+                    Assert.Equal(1, hdmi);
+                    return Task.FromResult(new MuseSamsungSwitchResult(true, "HDMI1 OK", ip, hdmi));
+                });
+            var adbCalls = new List<(string Ip, string Cmd)>();
+            var adb = new MuseAndroidTvAdbClient(shellOverride: (ip, cmd, _) =>
+            {
+                adbCalls.Add((ip, cmd));
+                return Task.FromResult(cmd.StartsWith("pm list packages", StringComparison.Ordinal)
+                    ? "package:com.crunchyroll.crunchyroid\n"
+                    : "Events injected: 1\n");
+            });
+            var cast = new MuseChromecastClient(discoverOverride: _ => Task.FromResult<IReadOnlyList<MuseCastDevice>>(Array.Empty<MuseCastDevice>()));
+            var routines = new MuseRoutineStore(dirMain);
+            var tools = new MuseDeviceTools(
+                appsDirectory: Path.Combine(dirMain, "apps"),
+                routineStore: routines,
+                chromecastClient: cast,
+                androidTvAdbClient: adb,
+                samsungTvClient: samsung,
+                tvDeviceStore: store);
+
+            using JsonDocument empty = JsonDocument.Parse("{}");
+            var listRes = await tools.TryExecuteAsync("tv.list_devices", empty.RootElement, CancellationToken.None);
+            Assert.Equal(true, listRes!["ok"]);
+            Assert.Equal(2, ((Dictionary<string, object?>)listRes["payload"]!)["count"]);
+
+            using JsonDocument swJson = JsonDocument.Parse("{\"device\":\"TV Salon\",\"input\":\"hdmi1\",\"power_on\":false}");
+            var swRes = await tools.TryExecuteAsync("tv.switch_input", swJson.RootElement, CancellationToken.None);
+            Assert.Equal(true, swRes!["ok"]);
+            Assert.Equal(0, probes); // power_on=false saute la sonde d'allumage
+            Assert.Equal(1, bff);
+
+            using JsonDocument appJson = JsonDocument.Parse("{\"device\":\"Google Salon\",\"app\":\"crunchyroll\"}");
+            var appRes = await tools.TryExecuteAsync("tv.launch_app", appJson.RootElement, CancellationToken.None);
+            Assert.Equal(true, appRes!["ok"]);
+            Assert.Contains(adbCalls, c => c.Ip == "192.168.0.22");
+
+            // 5. Automation à la demande (trigger="command") : pas de time requis, jamais tirée par FindNextDue, index compact.
+            using JsonDocument cmdJson = JsonDocument.Parse(
+                "{\"id\":\"demarrer-roblox\",\"label\":\"Démarrer Roblox\",\"trigger\":\"command\",\"triggers\":\"démarrer roblox, jouer à roblox\",\"prompt\":\"Allume TV Salon sur HDMI1 puis lance Roblox.\"}");
+            var cmdRes = await tools.TryExecuteAsync("routine.set", cmdJson.RootElement, CancellationToken.None);
+            Assert.Equal(true, cmdRes!["ok"]);
+            Assert.Null(routines.FindNextDue(DateTime.Now, isAmbientDark: false));
+            string? idx = routines.BuildCommandIndex();
+            Assert.NotNull(idx);
+            Assert.Contains("demarrer-roblox", idx);
+            Assert.Contains("démarrer roblox", idx);
+
+            var rList = await tools.TryExecuteAsync("routine.list", empty.RootElement, CancellationToken.None);
+            Assert.Equal(true, rList!["ok"]);
+
+            // 6. Onglet TV dans MuseSettingsPanel (pas de chevauchement d'onglets à 1024 px + hit testing).
+            var tabs = new[]
+            {
+                MuseTablet.UI.SettingsTab.Head,
+                MuseTablet.UI.SettingsTab.Audio,
+                MuseTablet.UI.SettingsTab.Stt,
+                MuseTablet.UI.SettingsTab.Tv,
+                MuseTablet.UI.SettingsTab.Routines,
+                MuseTablet.UI.SettingsTab.Spotify,
+            };
+            for (int i = 0; i < tabs.Length; i++)
+            {
+                SkiaSharp.SKRect r1 = MuseTablet.UI.MuseSettingsPanel.TabRect(1024, tabs[i]);
+                for (int j = i + 1; j < tabs.Length; j++)
+                {
+                    SkiaSharp.SKRect r2 = MuseTablet.UI.MuseSettingsPanel.TabRect(1024, tabs[j]);
+                    Assert.False(r1.IntersectsWith(r2), $"Tabs {tabs[i]} and {tabs[j]} overlap!");
+                }
+            }
+            using var panel = new MuseTablet.UI.MuseSettingsPanel();
+            panel.ActiveTab = MuseTablet.UI.SettingsTab.Tv;
+            panel.SyncTvState(store);
+            panel.SetDetectedTvs(new[]
+            {
+                new MuseTvDiscoveryEntry("TV Chambre", MuseTvDevice.TypeGoogleTv, "192.168.0.88", "22:33:44:55:66:77", "Google TV", MuseSamsungPowerState.On),
+            });
+            SkiaSharp.SKRect detectRect = MuseTablet.UI.MuseSettingsPanel.TvDetectButtonRect(1024);
+            Assert.Equal(MuseTablet.UI.SettingsHitKind.TvDetect, panel.HitTest(detectRect.MidX, detectRect.MidY, 1024, 600).Kind);
+            SkiaSharp.SKRect savedRow = panel.TvRowRect(0, 1024, 600);
+            SkiaSharp.SKRect pairBtn = MuseTablet.UI.MuseSettingsPanel.TvSavedActionRect(savedRow, 0);
+            Assert.Equal(MuseTablet.UI.SettingsHitKind.TvSavedPairOrTest, panel.HitTest(pairBtn.MidX, pairBtn.MidY, 1024, 600).Kind);
+            SkiaSharp.SKRect detRow = panel.TvRowRect(2, 1024, 600);
+            SkiaSharp.SKRect addBtn = MuseTablet.UI.MuseSettingsPanel.TvDetectedAddRect(detRow);
+            Assert.Equal(MuseTablet.UI.SettingsHitKind.TvDetectedAdd, panel.HitTest(addBtn.MidX, addBtn.MidY, 1024, 600).Kind);
+
+            // 7. Filtre Outils / Routines dans l'onglet Routines.
+            routines.Upsert("briefing-test", "07:15", new[] { "mon" }, "Météo.", trigger: "schedule");
+            IReadOnlyList<MuseRoutine> allRoutines = routines.List();
+            int expectedTools = allRoutines.Count(r => r.IsCommandTrigger);
+            int expectedScheduled = allRoutines.Count(r => !r.IsCommandTrigger);
+            panel.ActiveTab = MuseTablet.UI.SettingsTab.Routines;
+            panel.SetRoutines(allRoutines, null);
+            Assert.Equal(allRoutines.Count, panel.FilteredRoutines.Count);
+            SkiaSharp.SKRect filterCmd = MuseTablet.UI.MuseSettingsPanel.RoutinesFilterRect(1024, 2, hasPending: false);
+            Assert.Equal(MuseTablet.UI.SettingsHitKind.RoutinesFilterCommands, panel.HitTest(filterCmd.MidX, filterCmd.MidY, 1024, 600).Kind);
+            panel.RoutinesFilter = MuseTablet.UI.RoutinesFilterKind.Commands;
+            Assert.Equal(expectedTools, panel.FilteredRoutines.Count);
+            Assert.All(panel.FilteredRoutines, r => Assert.True(r.IsCommandTrigger));
+            panel.RoutinesFilter = MuseTablet.UI.RoutinesFilterKind.Routines;
+            Assert.Equal(expectedScheduled, panel.FilteredRoutines.Count);
+            Assert.All(panel.FilteredRoutines, r => Assert.False(r.IsCommandTrigger));
+        }
+        finally
+        {
+            try { Directory.Delete(dirLegacy, recursive: true); } catch { }
+            try { Directory.Delete(dirMain, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
     public async Task MuseImacClient_WindowsPlatform_UsesEncodedPowerShellCommands()
     {
         string dir = Path.Combine(Path.GetTempPath(), "muse-imac-win-" + Guid.NewGuid().ToString("N"));
@@ -2049,6 +2534,108 @@ public sealed class MuseProtocolAndClientTests
     }
 
     [Fact]
+    public async Task HeadGetPose_ParsesCurrentAnglesLimitsAndOfflineState()
+    {
+        var head = new MuseHeadController(
+            tcpSender: (_, _, line, _) =>
+            {
+                Assert.Contains("\"ping\":1", line);
+                return Task.FromResult("""{"ok": true, "pong": true, "relaxed": false, "state": {"yaw": -12.5, "pitch": 58.0, "roll": 0.0}, "limits": {"pitch_min": 24.0, "pitch_max": 90.0}}""");
+            },
+            endpointResolver: () => ("127.0.0.1", 9080));
+        var tools = new MuseDeviceTools(headController: head);
+
+        using JsonDocument emptyDoc = JsonDocument.Parse("{}");
+        var res = await tools.TryExecuteAsync("head.get_pose", emptyDoc.RootElement, CancellationToken.None);
+        Assert.Equal(true, res!["ok"]);
+        var payload = Assert.IsType<Dictionary<string, object?>>(res["payload"]);
+        Assert.Equal(true, payload["head_connected"]);
+        Assert.Equal(-12.5, payload["yaw"]);
+        Assert.Equal(58.0, payload["pitch"]);
+        Assert.Equal(13.0, payload["pitch_offset_from_rest"]);
+        Assert.Equal(0.0, payload["roll"]);
+        Assert.Equal(false, payload["relaxed"]);
+        var limits = Assert.IsType<Dictionary<string, object?>>(payload["limits"]);
+        Assert.Equal(24.0, limits["pitch_min"]);
+        Assert.Equal(90.0, limits["pitch_max"]);
+        Assert.Contains("58.0°", payload["message"]!.ToString());
+
+        // Hors ligne -> ok=false propre
+        var offlineHead = new MuseHeadController(
+            tcpSender: (_, _, _, _) => throw new System.Net.Sockets.SocketException(10061),
+            endpointResolver: () => ("127.0.0.1", 9080));
+        var offlineTools = new MuseDeviceTools(headController: offlineHead);
+        var offRes = await offlineTools.TryExecuteAsync("head.get_pose", emptyDoc.RootElement, CancellationToken.None);
+        Assert.Equal(false, offRes!["ok"]);
+        Assert.Equal(false, offRes["head_connected"]);
+
+        // Déclaré dans commands_v2 + hint d'intention
+        string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r-pose", "gadget-test", "Patate"));
+        Assert.Contains("\"head.get_pose\"", regJson);
+        var store = new MuseCredentialStore(Path.Combine(Path.GetTempPath(), "muse-pose-test-" + Guid.NewGuid().ToString("N")));
+        var link = new MuseLiveLink(store, new MuseApiClient(new HttpClient()), new MuseAvatarSync(store), deviceTools: tools);
+        string hint = link.BuildVoiceContextNote(userTranscript: "Quelle est la position actuelle du moteur pan et pitch ?");
+        Assert.Contains("head.get_pose", hint);
+    }
+
+    [Fact]
+    public async Task DeviceBattery_ReportsPercentChargingLowAndNoBatteryStates()
+    {
+        using JsonDocument emptyDoc = JsonDocument.Parse("{}");
+
+        // 1. Sur secteur, en charge (78 %)
+        var chargingTools = new MuseDeviceTools(batteryProvider: () => new DeviceBatterySnapshot(true, 78, true, true, false));
+        var chargingRes = await chargingTools.TryExecuteAsync("device.battery", emptyDoc.RootElement, CancellationToken.None);
+        Assert.Equal(true, chargingRes!["ok"]);
+        var cp = Assert.IsType<Dictionary<string, object?>>(chargingRes["payload"]);
+        Assert.Equal(true, cp["has_battery"]);
+        Assert.Equal(78, cp["percent"]);
+        Assert.Equal(true, cp["plugged_in"]);
+        Assert.Equal(true, cp["charging"]);
+        Assert.Equal(false, cp["is_low"]);
+        Assert.Contains("78 %", cp["message"]!.ToString());
+        Assert.Contains("en charge", cp["message"]!.ToString());
+
+        // 2. Débranchée avec autonomie estimée (42 %, 95 min)
+        var discTools = new MuseDeviceTools(batteryProvider: () => new DeviceBatterySnapshot(true, 42, false, false, false, 95));
+        var discRes = await discTools.TryExecuteAsync("device.battery", emptyDoc.RootElement, CancellationToken.None);
+        var dp = Assert.IsType<Dictionary<string, object?>>(discRes!["payload"]);
+        Assert.Equal(95, dp["remaining_minutes"]);
+        Assert.Contains("1 h 35", dp["message"]!.ToString());
+
+        // 3. Batterie faible (12 %)
+        var lowTools = new MuseDeviceTools(batteryProvider: () => new DeviceBatterySnapshot(true, 12, false, false, true, 18));
+        var lowRes = await lowTools.TryExecuteAsync("device.battery", emptyDoc.RootElement, CancellationToken.None);
+        var lp = Assert.IsType<Dictionary<string, object?>>(lowRes!["payload"]);
+        Assert.Equal(true, lp["is_low"]);
+        Assert.Contains("Batterie faible", lp["message"]!.ToString());
+        Assert.Contains("18 min", lp["message"]!.ToString());
+
+        // 4. Aucune batterie détectée (secteur)
+        var noneTools = new MuseDeviceTools(batteryProvider: () => new DeviceBatterySnapshot(false, null, true, null, false));
+        var noneRes = await noneTools.TryExecuteAsync("device.battery", emptyDoc.RootElement, CancellationToken.None);
+        var np = Assert.IsType<Dictionary<string, object?>>(noneRes!["payload"]);
+        Assert.Equal(false, np["has_battery"]);
+        Assert.Contains("Aucune batterie", np["message"]!.ToString());
+
+        // 5. Enregistré dans commands_v2 et routé par BuildVoiceContextNote
+        string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r-bat", "gadget-test", "Patate"));
+        Assert.Contains("\"device.battery\"", regJson);
+        var store = new MuseCredentialStore(Path.Combine(Path.GetTempPath(), "muse-bat-test-" + Guid.NewGuid().ToString("N")));
+        var link = new MuseLiveLink(store, new MuseApiClient(new HttpClient()), new MuseAvatarSync(store), deviceTools: chargingTools);
+        string hint = link.BuildVoiceContextNote(userTranscript: "C'est quoi ton niveau de batterie ?");
+        Assert.Contains("device.battery", hint);
+
+        // 6. Règle d'alerte proactive à Muse à <= 10 % (hors secteur, non occupé, non déjà notifié)
+        Assert.True(MuseTablet.UI.MuseTabletForm.ShouldSendLowBatteryMuseAlert(true, System.Windows.Forms.PowerLineStatus.Offline, 0.10f, false, false));
+        Assert.False(MuseTablet.UI.MuseTabletForm.ShouldSendLowBatteryMuseAlert(true, System.Windows.Forms.PowerLineStatus.Offline, 0.11f, false, false));
+        Assert.False(MuseTablet.UI.MuseTabletForm.ShouldSendLowBatteryMuseAlert(true, System.Windows.Forms.PowerLineStatus.Online, 0.05f, false, false));
+        Assert.False(MuseTablet.UI.MuseTabletForm.ShouldSendLowBatteryMuseAlert(true, System.Windows.Forms.PowerLineStatus.Offline, 0.08f, true, false));
+        Assert.False(MuseTablet.UI.MuseTabletForm.ShouldSendLowBatteryMuseAlert(true, System.Windows.Forms.PowerLineStatus.Offline, 0.08f, false, true));
+        Assert.False(MuseTablet.UI.MuseTabletForm.ShouldSendLowBatteryMuseAlert(false, System.Windows.Forms.PowerLineStatus.Offline, 0.05f, false, false));
+    }
+
+    [Fact]
     public async Task SilentStop_PreservesSpeechDuringActiveWebAppTurn_AndFiresActionEvent()
     {
         DateTime now = new(2026, 12, 25, 19, 20, 0, DateTimeKind.Utc);
@@ -2145,6 +2732,13 @@ public sealed class MuseProtocolAndClientTests
         Assert.Equal("ecureuil", ecureuilPayload["tone"]);
         Assert.Equal(1.78f, ecureuilPayload["pitch"]);
 
+        using JsonDocument heliumDoc = JsonDocument.Parse("""{"tone":"hélium"}""");
+        var rHelium = await tools.TryExecuteAsync("voice.set_tone", heliumDoc.RootElement, CancellationToken.None);
+        Assert.Equal(true, rHelium!["ok"]);
+        var heliumPayload = Assert.IsType<Dictionary<string, object?>>(rHelium["payload"]);
+        Assert.Equal("helium", heliumPayload["tone"]);
+        Assert.Equal(2.35f, heliumPayload["pitch"]);
+
         using JsonDocument robotDoc = JsonDocument.Parse("""{"tone":"ordinateur"}""");
         var rRobot = await tools.TryExecuteAsync("voice.set_tone", robotDoc.RootElement, CancellationToken.None);
         Assert.Equal(true, rRobot!["ok"]);
@@ -2167,6 +2761,7 @@ public sealed class MuseProtocolAndClientTests
         {
             ("tres_grave", 0.76f, 0.0f, 0.0f),
             ("ecureuil", 1.78f, 0.0f, 0.0f),
+            ("helium", 2.35f, 0.0f, 0.0f),
             ("robot", 1.0f, 0.0f, 165.0f),
             ("patate", 1.28f, 0.0f, 0.0f),
         }, events);

@@ -218,16 +218,36 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             parts.Add(
                 "[Index outils MuseTablet (détails dans `commands_v2`) : " +
                 "`camera.capture` (UNIQUEMENT si photo/selfie explicite ou objet/dessin montré -> améliore par IA + `ui.show_image`), " +
-                "`uno.new_game` (JAMAIS de webapp pour le Uno), `face.set_expression`, `head.look_at_face` (« regarde-moi » = tourne la tête SANS photo)/`head.move`/`head.gesture` (OBLIGATOIRE si demandé), `sound.play(sound=\"prout\")`, `voice.set_tone(tone=\"tres_grave\"|\"patate\"|\"ecureuil\"|\"robot\")`, " +
+                "`uno.new_game` (JAMAIS de webapp pour le Uno), `face.set_expression`, `head.look_at_face` (« regarde-moi » = tourne la tête SANS photo)/`head.move`/`head.gesture`/`head.get_pose` (OBLIGATOIRE si demandé), `sound.play(sound=\"prout\")`, `voice.set_tone(tone=\"tres_grave\"|\"patate\"|\"ecureuil\"|\"helium\"|\"robot\")`, " +
                 "`patate.sing`, `spotify.play_story`/`play`/`control`/`add_favorite_playlist`, " +
-                "`ui.open_url`/`ui.show_html`/`ui.get_logs`/`ui.show_games`/`ui.show_image`/`ui.show_video`/`ui.show_settings`, `printer.print_image`, `cast.show_image`, `tv.now_playing`/`tv.launch_show`/`tv.switch_input`/`tv.launch_app`, `game.play_roblox`/`game.play_switch`, " +
-                "`routine.list`/`set`/`delete`, `inbox.add`/`list`/`consume`. Ne mentionne jamais cette note.]");
+                "`ui.open_url`/`ui.show_html`/`ui.get_logs`/`ui.show_games`/`ui.show_image`/`ui.show_video`/`ui.show_settings`, `printer.print_image`, `cast.show_image`, `tv.list_devices`/`tv.now_playing`/`tv.launch_show`/`tv.switch_input`/`tv.launch_app`, `game.play_roblox`/`game.play_switch`, " +
+                "`routine.list`/`set`/`delete`, `inbox.add`/`list`/`consume`, `device.battery`. Ne mentionne jamais cette note.]");
         }
 
         int pendingInbox = _tools.Inbox.CountActive(DateTime.UtcNow);
         if (pendingInbox > 0)
         {
             parts.Add($"[Boîte à messages : {pendingInbox} message(s) en attente -> appelle `inbox.list` ou `inbox.consume` si on demande d'écouter les messages.]");
+        }
+        string? commandIndex = _tools.Routines.BuildCommandIndex();
+        if (!string.IsNullOrWhiteSpace(commandIndex))
+        {
+            parts.Add($"[Commandes apprises (appelle `routine.list` pour lire leur prompt complet avant d'exécuter) : {commandIndex}.]");
+        }
+        if (!string.IsNullOrWhiteSpace(userTranscript))
+        {
+            string normUt = NormalizeForIntentMatch(userTranscript);
+            if (normUt.Contains("tv", StringComparison.Ordinal) || normUt.Contains("tele", StringComparison.Ordinal)
+                || normUt.Contains("samsung", StringComparison.Ordinal) || normUt.Contains("hdmi", StringComparison.Ordinal)
+                || normUt.Contains("roblox", StringComparison.Ordinal) || normUt.Contains("switch", StringComparison.Ordinal)
+                || normUt.Contains("crunchyroll", StringComparison.Ordinal) || normUt.Contains("netflix", StringComparison.Ordinal))
+            {
+                string? tvSummary = _tools.TvDevices.BuildContextSummary();
+                if (!string.IsNullOrWhiteSpace(tvSummary))
+                {
+                    parts.Add($"[{tvSummary}]");
+                }
+            }
         }
 
         parts.Add("[Confidentialité : n'accède JAMAIS aux mails ni au calendrier/agenda, SAUF pour l'école et le service de garde.]");
@@ -295,37 +315,46 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`printer.print_image(url?, color?, copies?)` (version coloriage = génère N&B contours noirs nets sur fond blanc pur, affiche via `ui.show_image`, puis imprime `color=false`)");
         }
 
-        if (HasWordPrefix(words, "tele", "chromecast", "netflix", "crunchyroll", "youtube", "episod")
-            || HasExactWord(words, "tv", "cast", "caster", "serie", "series", "anime", "animes"))
+        if (HasWordPrefix(words, "tele", "chromecast", "netflix", "crunchyroll", "youtube", "episod", "samsung", "roblox", "allum")
+            || HasExactWord(words, "tv", "cast", "caster", "serie", "series", "anime", "animes", "hdmi", "hdmi1", "hdmi2", "hdmi3", "hdmi4", "switch"))
         {
             hints.Add(
-                "`cast.show_image(device, url?, title?)`/`list_devices`/`stop` (« Télé du haut » / « Télé du bas »), " +
-                "`tv.now_playing(device?)`/`launch_show(device, url, platform?, title?)` (Netflix/Crunchyroll)");
+                "`tv.list_devices()`, `tv.switch_input(input, device?, power_on?)` (allume automatiquement la TV Samsung si éteinte/en veille), " +
+                "`cast.show_image(device, url?, title?)`/`list_devices`/`stop`, " +
+                "`tv.now_playing(device?)`/`launch_app(device, app)`/`launch_show(device, url, platform?, title?)` (Google TV)");
         }
 
-        if (HasWordPrefix(words, "boug", "tourn", "pench", "hoch", "secou", "visag", "grimac", "prout", "bruit", "regard", "dorm", "dodo", "reveill")
-            || HasExactWord(words, "tete", "gauche", "droite", "face", "pete", "peter", "pet", "son", "sons", "dors", "nuit"))
+        if (HasWordPrefix(words, "boug", "tourn", "pench", "hoch", "secou", "visag", "grimac", "prout", "bruit", "regard", "dorm", "dodo", "reveill", "posit", "angl", "inclin", "orient", "moteur", "servo")
+            || HasExactWord(words, "tete", "gauche", "droite", "face", "pete", "peter", "pet", "son", "sons", "dors", "nuit", "pan", "tilt", "pitch", "yaw"))
         {
             hints.Add(
                 "`head.look_at_face()` (OBLIGATOIRE pour « regarde-moi » / « tourne-toi vers moi » / « trouve mon visage » : tourne Pan+Tilt vers le visage SANS prendre de photo — n'appelle JAMAIS `camera.capture` pour ça), " +
-                "`head.move(yaw?, pitch?, roll?)` / `head.gesture(gesture)` (OBLIGATOIRE dès qu'on demande de bouger la tête ; `nod_yes` et `shake_no` font déjà 2 mouvements en UN SEUL appel — ne les appelle JAMAIS deux fois ; éveillée, Patate garde sa dernière pose pan/tilt ; repos actif par défaut = pitch -45, dors -> head.gesture sleep, réveille-toi -> wake_up, regarder à gauche/droite = head.move yaw seul, le pitch actuel est conservé automatiquement), " +
+                "`head.get_pose()` (OBLIGATOIRE pour connaître la position actuelle des moteurs pan/yaw et tilt/pitch, les limites et si les moteurs sont coupés), " +
+                "`head.move(yaw?, pitch?, roll?)` / `head.gesture(gesture)` (OBLIGATOIRE dès qu'on demande de bouger la tête ; `nod_yes` et `shake_no` font déjà 2 mouvements en UN SEUL appel — ne les appelle JAMAIS deux fois ; éveillée, Patate garde sa dernière pose pan/tilt ; repos actif par défaut = pitch +45, dors -> head.gesture sleep, réveille-toi -> wake_up, regarder à gauche/droite = head.move yaw seul, le pitch actuel est conservé automatiquement), " +
                 "`face.set_expression(emotion)`, `sound.play(sound=\"prout\")` (vrai WAV, jamais imité à la bouche)");
         }
 
-        if (HasWordPrefix(words, "tonalit", "grave", "aigu", "ecureuil", "chipmunk", "ogre", "souris", "robot", "ordinat", "droid", "vocod")
+        if (HasWordPrefix(words, "batteri", "charg", "pourcent", "autonomi", "branch", "debranch", "secteur")
+            || HasExactWord(words, "pile", "piles", "energie", "jus"))
+        {
+            hints.Add("`device.battery()` (niveau de batterie exact de la tablette en %, secteur/en charge, autonomie restante)");
+        }
+
+        if (HasWordPrefix(words, "tonalit", "grave", "aigu", "ecureuil", "chipmunk", "helium", "moustiq", "lutin", "ogre", "souris", "robot", "ordinat", "droid", "vocod")
             || HasExactWord(words, "voix", "ton", "ordi"))
         {
             hints.Add(
-                "`voice.set_tone(tone=\"tres_grave\"|\"patate\"|\"ecureuil\"|\"robot\")` (OBLIGATOIRE dès qu'on demande de parler plus grave/aigu/normal/écureuil/robot/ordinateur ; s'applique immédiatement à ta réponse et reste actif jusqu'au prochain changement)");
+                "`voice.set_tone(tone=\"tres_grave\"|\"patate\"|\"ecureuil\"|\"helium\"|\"robot\")` (OBLIGATOIRE dès qu'on demande de parler plus grave/aigu/très aigu/hélium/normal/écureuil/robot/ordinateur ; s'applique immédiatement à ta réponse et reste actif jusqu'au prochain changement)");
         }
 
-        if (HasWordPrefix(words, "routin", "rappel", "messag", "notif", "boit", "ecout")
+        if (HasWordPrefix(words, "routin", "rappel", "messag", "notif", "boit", "ecout", "automati", "apprend", "command")
             || norm.Contains("chaque matin", StringComparison.Ordinal)
             || norm.Contains("chaque jour", StringComparison.Ordinal)
-            || norm.Contains("tous les jours", StringComparison.Ordinal))
+            || norm.Contains("tous les jours", StringComparison.Ordinal)
+            || norm.Contains("veut dire", StringComparison.Ordinal))
         {
             hints.Add(
-                "`routine.list`/`set(id, prompt, trigger=\"schedule\"|\"tv_youtube\", delivery=\"immediate\"|\"queue\", time?, days?)`/`delete`, " +
+                "`routine.list`/`set(id, prompt, trigger=\"schedule\"|\"tv_youtube\"|\"command\", triggers?, delivery=\"immediate\"|\"queue\", time?, days?)`/`delete`, " +
                 "`inbox.add`/`list`/`consume` (OBLIGATOIRE d'appeler `inbox.consume` quand on demande d'écouter les messages)");
         }
 
@@ -608,7 +637,14 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         string eventBlock = string.IsNullOrWhiteSpace(eventContext) ? "" : $" Contexte événement : {eventContext}.";
 
         string routineMsg;
-        if (queuedMode)
+        if (routine.IsCommandTrigger)
+        {
+            routineMsg =
+                $"{contextNote}\n" +
+                $"[Outil / commande « {routine.Label} » (id={routine.Id}) lancé manuellement : exécute la consigne suivante puis confirme brièvement à voix haute en français ce qui a réussi ou échoué.\n" +
+                $"Consigne : {routine.Prompt}]";
+        }
+        else if (queuedMode)
         {
             routineMsg =
                 $"{contextNote}\n" +
@@ -1331,9 +1367,11 @@ internal sealed class MuseLiveLink : IAsyncDisposable
             try
             {
                 using var invokeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                invokeCts.CancelAfter(command is "ui.show_video" or "spotify.play" or "spotify.play_story" or "patate.sing"
-                    ? TimeSpan.FromSeconds(45)
-                    : (command is "camera.capture" or "head.look_at_face" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" or "tv.now_playing" or "tv.launch_show" or "spotify.search" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15)));
+                invokeCts.CancelAfter(command is "tv.switch_input" or "game.play_roblox" or "game.play_switch"
+                    ? TimeSpan.FromSeconds(60)
+                    : (command is "ui.show_video" or "spotify.play" or "spotify.play_story" or "patate.sing"
+                        ? TimeSpan.FromSeconds(45)
+                        : (command is "camera.capture" or "head.look_at_face" or "printer.print_image" or "cast.show_image" or "cast.stop" or "cast.list_devices" or "tv.now_playing" or "tv.launch_show" or "tv.launch_app" or "spotify.search" ? TimeSpan.FromSeconds(25) : TimeSpan.FromSeconds(15))));
                 result = await ExecuteCommandAsync(command, root, invokeCts.Token).ConfigureAwait(false);
                 bool okFlag = result.TryGetValue("ok", out object? okObj) && okObj is true;
                 string? detail = null;
@@ -1997,6 +2035,13 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         },
                         ["timeout_ms"] = 15000,
                     },
+                    ["device.battery"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Get the tablet's current battery percentage, whether it is plugged in/charging, low-battery status, and estimated remaining minutes when on battery.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
                     ["uno.new_game"] = new Dictionary<string, object?>
                     {
                         ["description"] = "Start a new Uno Express game and display the Uno card table on the tablet screen (8 secret cards dealt to Patate).",
@@ -2274,10 +2319,10 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["voice.set_tone"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Change Patate's speaking voice immediately (applied starting on this very reply and kept until changed again). Allowed presets: 'tres_grave' (very deep voice, pitch 0.76), 'patate' (default normal Patate voice, pitch 1.28), 'ecureuil' (funny high-pitched squirrel/chipmunk voice, pitch 1.78), 'robot' (cute computer channel vocoder at 165 Hz).",
+                        ["description"] = "Change Patate's speaking voice immediately (applied starting on this very reply and kept until changed again). Allowed presets: 'tres_grave' (very deep voice, pitch 0.76), 'patate' (default normal Patate voice, pitch 1.28), 'ecureuil' (funny high-pitched squirrel/chipmunk voice, pitch 1.78), 'helium' (ultra high-pitched squeaky helium voice, higher than ecureuil, pitch 2.35), 'robot' (cute computer channel vocoder at 165 Hz).",
                         ["required"] = new Dictionary<string, object?>
                         {
-                            ["tone"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Voice tone preset: 'tres_grave', 'patate', 'ecureuil', or 'robot'." },
+                            ["tone"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Voice tone preset: 'tres_grave', 'patate', 'ecureuil', 'helium', or 'robot'." },
                         },
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 5000,
@@ -2323,6 +2368,13 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 20000,
                     },
+                    ["head.get_pose"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Read the current motorized robot head position (pan/yaw, tilt/pitch, roll in degrees, offset from active rest +45°, axis limits, and whether motors are relaxed/off in sleep mode). Safe read-only query.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
                     ["conversation.stop"] = new Dictionary<string, object?>
                     {
                         ["description"] = "End the active voice conversation and return the tablet immediately to wake-word standby (no follow-up listening). Call with silent=false (default) when the user says 'bye bye', 'au revoir', 'stop', 'bonne nuit' and reply briefly 'Bye bye !'. Call with silent=true ONLY when the audio is a false wake-word trigger, background noise, TV, gibberish, or conversation not addressed to you — the tablet immediately suppresses any spoken reply and returns silently to standby. NEVER call silent=true after playing a game turn, calling webapp.call_action, or announcing a move/reply (use silent=false or let the turn finish normally).",
@@ -2339,7 +2391,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>
                         {
-                            ["tab"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Initial tab to display: 'audio' (default), 'stt', 'routines', or 'spotify'." },
+                            ["tab"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Initial tab to display: 'audio' (default), 'stt', 'tv', 'routines', 'spotify', or 'head'." },
                         },
                         ["timeout_ms"] = 5000,
                     },
@@ -2352,15 +2404,16 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["routine.set"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Create or update a local automation routine stored on the tablet (routines.json). Supports scheduled routines (trigger='schedule' with time/days) AND event-driven routines (trigger='tv_youtube' when a Google TV plays YouTube), plus delivery mode ('immediate' to speak now/orange pending face, or 'queue' to run silently and queue a notification in Patate's inbox for later).",
+                        ["description"] = "Create or update a local automation/routine stored on the tablet (routines.json). Supports scheduled routines (trigger='schedule' with time/days), event-driven routines (trigger='tv_youtube' when a Google TV plays YouTube), AND on-demand command skills/automations (trigger='command' with triggers=['démarrer roblox', ...] and a prompt Patate executes when asked), plus delivery mode ('immediate' or 'queue').",
                         ["required"] = new Dictionary<string, object?>
                         {
-                            ["id"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short slug identifier (e.g. 'briefing-matin', 'veille-anime', 'youtube-tv')." },
-                            ["prompt"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Instruction executed by Patate when the routine triggers." },
+                            ["id"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short slug identifier (e.g. 'briefing-matin', 'demarrer-roblox', 'lancer-crunchyroll')." },
+                            ["prompt"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Instruction executed by Patate when the routine/command triggers." },
                         },
                         ["optional"] = new Dictionary<string, object?>
                         {
-                            ["trigger"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'schedule' (default, time-based) or 'tv_youtube' (triggered when a Google TV plays a YouTube video for >= 90s; passes TV name, video title & channel)." },
+                            ["trigger"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'schedule' (default, time-based), 'tv_youtube' (Google TV playing YouTube >= 90s), or 'command' (on-demand skill/automation invoked by voice)." },
+                            ["triggers"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Comma-separated or array of voice trigger phrases for trigger='command' (e.g. 'démarrer roblox, jouer à roblox')." },
                             ["delivery"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'immediate' (default, speak now or orange pending face) or 'queue' (run silently and queue message into inbox with blinking notification badge, offered at end of conversation or on tap)." },
                             ["time"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Local time in HH:mm format (required for trigger='schedule', e.g. '07:15', '17:00')." },
                             ["days"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'weekdays', 'weekend', 'daily', 'once', or comma-separated/array of day names (mon..sun)." },
@@ -2441,16 +2494,24 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         },
                         ["timeout_ms"] = 25000,
                     },
+                    ["tv.list_devices"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "List all registered Samsung and Google TV devices saved in Settings -> TV (tv-devices.json) with their name, type, IP, Wake-on-LAN MAC availability, and pairing status.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
                     ["tv.switch_input"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Switch the Samsung Frame TV (downstairs) to a specific HDMI input via its network remote API (first use shows an authorization popup on the TV to accept with its remote). Known wiring: hdmi1 = Google TV (« Télé du bas » streamer), hdmi2 = iMac.",
+                        ["description"] = "Power on a registered Samsung TV if it is off/in standby (Wake-on-LAN using saved MAC and/or KEY_POWER when safe) and switch it to a specific HDMI input (MobileBFF first, remote fallback). Uses the TV saved in Settings -> TV (or falls back to the Frame).",
                         ["required"] = new Dictionary<string, object?>
                         {
                             ["input"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Target input: 'hdmi1', 'hdmi2', 'hdmi3' or 'hdmi4'." },
                         },
                         ["optional"] = new Dictionary<string, object?>
                         {
-                            ["device"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional TV name (physical Samsung Frame; defaulting to the Frame)." },
+                            ["device"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional TV name or id registered in Settings -> TV (defaults to the default Samsung TV)." },
+                            ["power_on"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Whether to wake the TV first if off/in standby (default true)." },
                         },
                         ["timeout_ms"] = 60000,
                     },

@@ -31,6 +31,14 @@ internal sealed record MuseCameraCaptureResult(
     double? FinalYaw = null,
     double? FinalPitch = null);
 
+internal sealed record DeviceBatterySnapshot(
+    bool HasBattery,
+    int? Percent,
+    bool? PluggedIn,
+    bool? Charging,
+    bool IsLow,
+    int? RemainingMinutes = null);
+
 /// <summary>
 /// Exécuteur des outils locaux exposés par MuseTablet à Meta Muse (via link.register / commands_v2) :
 /// - Heure locale, localisation WinRT et météo Open-Meteo + guide d'habillement (LocalContextTools)
@@ -62,6 +70,7 @@ internal sealed class MuseDeviceTools
     private readonly Func<string, CancellationToken, Task<MuseCameraCaptureResult>> _cameraCapturer;
     private readonly Func<string, bool, CancellationToken, Task<MuseCameraCaptureResult?>> _framedCameraCapturer;
     private readonly Func<CancellationToken, Task<MuseSpeakerLookResult?>> _speakerLookRunner;
+    private readonly Func<DeviceBatterySnapshot> _batteryProvider;
     private readonly MuseHeadController _head;
     private readonly MuseRoutineStore _routines;
     private readonly MuseUrlSafetyFilter _urlFilter;
@@ -69,6 +78,7 @@ internal sealed class MuseDeviceTools
     private readonly MuseChromecastClient _cast;
     private readonly MuseAndroidTvAdbClient _adb;
     private readonly MuseSamsungTvClient _samsung;
+    private readonly MuseTvDeviceStore _tvDevices;
     private readonly MuseImacClient _imac;
     private readonly MuseInboxStore _inbox;
     private readonly MuseSpotifyClient _spotify;
@@ -93,6 +103,7 @@ internal sealed class MuseDeviceTools
     public MuseChromecastClient Chromecast => _cast;
     public MuseAndroidTvAdbClient AndroidTvAdb => _adb;
     public MuseSamsungTvClient SamsungTv => _samsung;
+    public MuseTvDeviceStore TvDevices => _tvDevices;
     public MuseImacClient Imac => _imac;
     public MuseInboxStore Inbox => _inbox;
     public MuseSpotifyClient Spotify => _spotify;
@@ -154,7 +165,9 @@ internal sealed class MuseDeviceTools
         MuseInboxStore? inboxStore = null,
         MuseSpotifyClient? spotifyClient = null,
         Func<string, bool, CancellationToken, Task<MuseCameraCaptureResult?>>? framedCameraCapturer = null,
-        Func<CancellationToken, Task<MuseSpeakerLookResult?>>? speakerLookRunner = null)
+        Func<CancellationToken, Task<MuseSpeakerLookResult?>>? speakerLookRunner = null,
+        MuseTvDeviceStore? tvDeviceStore = null,
+        Func<DeviceBatterySnapshot>? batteryProvider = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -168,6 +181,7 @@ internal sealed class MuseDeviceTools
         _head = headController ?? new MuseHeadController();
         _framedCameraCapturer = framedCameraCapturer ?? ((facing, allowHeadMove, ct) => DefaultCaptureFramedCameraAsync(facing, _head, allowHeadMove, DiagnosticLog, ct));
         _speakerLookRunner = speakerLookRunner ?? (ct => MuseFaceFramer.LookAtSpeakerAsync(_head, ct, DiagnosticLog, adjustPitch: true, wideSweep: true));
+        _batteryProvider = batteryProvider ?? ReadSystemBattery;
         string stateDir = Path.GetDirectoryName(_appsDir) ?? MuseCredentialStore.DefaultStateDirectory;
         _routines = routineStore ?? new MuseRoutineStore(stateDir);
         _urlFilter = urlSafetyFilter ?? new MuseUrlSafetyFilter(stateDir);
@@ -175,6 +189,7 @@ internal sealed class MuseDeviceTools
         _cast = chromecastClient ?? new MuseChromecastClient();
         _adb = androidTvAdbClient ?? new MuseAndroidTvAdbClient(stateDir);
         _samsung = samsungTvClient ?? new MuseSamsungTvClient(stateDir);
+        _tvDevices = tvDeviceStore ?? new MuseTvDeviceStore(stateDir);
         _imac = imacClient ?? new MuseImacClient(stateDir);
         _inbox = inboxStore ?? new MuseInboxStore(stateDir);
         _spotify = spotifyClient ?? new MuseSpotifyClient(stateDir, rng: _rng);
@@ -252,6 +267,9 @@ internal sealed class MuseDeviceTools
                     ["weather"] = summary,
                 });
             }
+
+            case "device.battery":
+                return HandleDeviceBattery();
 
             case "uno.new_game":
                 return HandleUnoNewGame(paramsEl);
@@ -332,6 +350,9 @@ internal sealed class MuseDeviceTools
             case "cast.stop":
                 return await HandleCastStopAsync(paramsEl, ct).ConfigureAwait(false);
 
+            case "tv.list_devices":
+                return HandleTvListDevices();
+
             case "tv.now_playing":
                 return await HandleTvNowPlayingAsync(paramsEl, ct).ConfigureAwait(false);
 
@@ -404,6 +425,9 @@ internal sealed class MuseDeviceTools
             case "head.look_at_face":
                 return await HandleHeadLookAtFaceAsync(ct).ConfigureAwait(false);
 
+            case "head.get_pose":
+                return await HandleHeadGetPoseAsync(ct).ConfigureAwait(false);
+
             case "conversation.stop":
             {
                 bool silent = ReadBool(paramsEl, "silent") ?? false;
@@ -451,6 +475,81 @@ internal sealed class MuseDeviceTools
         }
     }
 
+    private static DeviceBatterySnapshot ReadSystemBattery()
+    {
+        try
+        {
+            PowerStatus ps = SystemInformation.PowerStatus;
+            bool hasBattery = (ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0
+                && ps.BatteryLifePercent is >= 0f and <= 1f;
+            int? percent = hasBattery
+                ? Math.Clamp((int)Math.Round(ps.BatteryLifePercent * 100f), 0, 100)
+                : null;
+            bool? pluggedIn = ps.PowerLineStatus switch
+            {
+                PowerLineStatus.Online => true,
+                PowerLineStatus.Offline => false,
+                _ => null,
+            };
+            bool? charging = hasBattery ? (ps.BatteryChargeStatus & BatteryChargeStatus.Charging) != 0 : null;
+            bool isLow = hasBattery
+                && pluggedIn != true
+                && ((ps.BatteryChargeStatus & (BatteryChargeStatus.Low | BatteryChargeStatus.Critical)) != 0
+                    || percent is <= 15);
+            int? remainingMinutes = hasBattery && pluggedIn == false && ps.BatteryLifeRemaining > 0
+                ? Math.Max(1, (int)Math.Round(ps.BatteryLifeRemaining / 60.0))
+                : null;
+            return new DeviceBatterySnapshot(hasBattery, percent, pluggedIn, charging, isLow, remainingMinutes);
+        }
+        catch
+        {
+            return new DeviceBatterySnapshot(false, null, null, null, false, null);
+        }
+    }
+
+    private Dictionary<string, object?> HandleDeviceBattery()
+    {
+        DeviceBatterySnapshot snap = _batteryProvider();
+        string message = FormatBatteryMessage(snap);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["has_battery"] = snap.HasBattery,
+            ["percent"] = snap.Percent,
+            ["plugged_in"] = snap.PluggedIn,
+            ["charging"] = snap.Charging,
+            ["is_low"] = snap.IsLow,
+            ["remaining_minutes"] = snap.RemainingMinutes,
+            ["message"] = message,
+        });
+    }
+
+    internal static string FormatBatteryMessage(DeviceBatterySnapshot snap)
+    {
+        if (!snap.HasBattery || !snap.Percent.HasValue)
+        {
+            return snap.PluggedIn == true
+                ? "Aucune batterie détectée (alimentation secteur)."
+                : "Impossible de lire le niveau de batterie.";
+        }
+
+        string powerState = snap.PluggedIn switch
+        {
+            true => snap.Charging == true ? "sur secteur (en charge)" : "sur secteur",
+            false => "débranchée (sur batterie)",
+            _ => "état d'alimentation inconnu",
+        };
+        string prefix = snap.IsLow ? $"Batterie faible : {snap.Percent.Value} %" : $"Batterie à {snap.Percent.Value} %";
+        string eta = "";
+        if (snap.PluggedIn == false && snap.RemainingMinutes is > 0)
+        {
+            int mins = snap.RemainingMinutes.Value;
+            eta = mins >= 60
+                ? $" (environ {mins / 60} h {mins % 60:00} restantes)"
+                : $" (environ {mins} min restantes)";
+        }
+        return $"{prefix}, {powerState}{eta}.";
+    }
+
     private Dictionary<string, object?> HandleRoutineList()
     {
         IReadOnlyList<MuseRoutine> list = _routines.List();
@@ -470,6 +569,7 @@ internal sealed class MuseDeviceTools
                 ["id"] = r.Id,
                 ["label"] = r.Label,
                 ["trigger"] = r.Trigger,
+                ["triggers"] = r.Triggers,
                 ["delivery"] = r.Delivery,
                 ["time"] = r.Time,
                 ["days"] = r.Days,
@@ -493,6 +593,24 @@ internal sealed class MuseDeviceTools
         string? label = ReadString(paramsEl, "label");
         string? trigger = ReadString(paramsEl, "trigger");
         string? delivery = ReadString(paramsEl, "delivery");
+        var triggers = new List<string>();
+        if (paramsEl.ValueKind == JsonValueKind.Object && paramsEl.TryGetProperty("triggers", out JsonElement triggersEl))
+        {
+            if (triggersEl.ValueKind == JsonValueKind.String && triggersEl.GetString() is { } ts)
+            {
+                triggers.Add(ts);
+            }
+            else if (triggersEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in triggersEl.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && item.GetString() is { } t)
+                    {
+                        triggers.Add(t);
+                    }
+                }
+            }
+        }
         int? cooldownMinutes = ReadInt(paramsEl, "cooldown_minutes");
         bool? enabled = ReadBool(paramsEl, "enabled");
         bool? requireLight = ReadBool(paramsEl, "require_light");
@@ -522,15 +640,18 @@ internal sealed class MuseDeviceTools
         {
             MuseRoutine saved = _routines.Upsert(
                 id, time, days, prompt, label, enabled, requireLight, windowMinutes, expiresAt, expiresAfterMinutes,
-                trigger, delivery, cooldownMinutes);
-            string whenDesc = saved.IsEventTrigger
-                ? $"événement « {saved.Trigger} »"
-                : $"{saved.Time} ({string.Join(", ", saved.Days)})";
+                trigger, delivery, cooldownMinutes, triggers.Count > 0 ? triggers : null);
+            string whenDesc = saved.IsCommandTrigger
+                ? (saved.Triggers.Count > 0 ? $"commande à la demande ({string.Join(", ", saved.Triggers)})" : "commande à la demande")
+                : (saved.IsEventTrigger
+                    ? $"événement « {saved.Trigger} »"
+                    : $"{saved.Time} ({string.Join(", ", saved.Days)})");
             string modeDesc = saved.IsQueuedDelivery ? "en file d'attente (notification)" : "immédiat";
             return Ok(new Dictionary<string, object?>
             {
                 ["id"] = saved.Id,
                 ["trigger"] = saved.Trigger,
+                ["triggers"] = saved.Triggers,
                 ["delivery"] = saved.Delivery,
                 ["time"] = saved.Time,
                 ["days"] = saved.Days,
@@ -641,14 +762,37 @@ internal sealed class MuseDeviceTools
             case "squirrel":
             case "aigu":
             case "aigue":
-            case "tres aigu":
-            case "tres aigue":
             case "souris":
             case "petite voix":
             case "high":
                 toneId = "ecureuil";
                 label = "Écureuil";
                 pitchFactor = 1.78f;
+                robotMix = 0.0f;
+                vocoderFreqHz = 0.0f;
+                return true;
+
+            case "helium":
+            case "tres aigu":
+            case "tres aigue":
+            case "tres tres aigu":
+            case "tres tres aigue":
+            case "super aigu":
+            case "super aigue":
+            case "ultra aigu":
+            case "ultra aigue":
+            case "plus aigu":
+            case "plus aigue":
+            case "squeaky":
+            case "moustique":
+            case "puce":
+            case "fourmi":
+            case "lutin":
+            case "schtroumpf":
+            case "mini":
+                toneId = "helium";
+                label = "Hélium";
+                pitchFactor = 2.35f;
                 robotMix = 0.0f;
                 vocoderFreqHz = 0.0f;
                 return true;
@@ -687,7 +831,7 @@ internal sealed class MuseDeviceTools
             return new Dictionary<string, object?>
             {
                 ["ok"] = false,
-                ["error"] = $"Tonalité inconnue '{rawTone}'. Choix disponibles : tres_grave, patate, ecureuil, robot.",
+                ["error"] = $"Tonalité inconnue '{rawTone}'. Choix disponibles : tres_grave, patate, ecureuil, helium, robot.",
             };
         }
 
@@ -1136,8 +1280,38 @@ internal sealed class MuseDeviceTools
         return false;
     }
 
+    private Dictionary<string, object?> HandleTvListDevices()
+    {
+        IReadOnlyList<MuseTvDevice> list = _tvDevices.List();
+        return Ok(new Dictionary<string, object?>
+        {
+            ["count"] = list.Count,
+            ["devices"] = list.Select(d => new Dictionary<string, object?>
+            {
+                ["id"] = d.Id,
+                ["name"] = d.Name,
+                ["type"] = d.Type,
+                ["ip"] = d.Ip,
+                ["has_mac"] = !string.IsNullOrWhiteSpace(d.Mac),
+                ["auto_power_on"] = d.AutoPowerOn,
+                ["paired"] = d.Paired,
+            }).ToList(),
+            ["message"] = list.Count == 0
+                ? "Aucune TV enregistrée dans Paramètres → TV."
+                : $"{list.Count} TV enregistrée(s) : {string.Join(", ", list.Select(d => $"{d.Name} ({d.Type})"))}",
+        });
+    }
+
     private async Task<(MuseCastDevice? Target, IReadOnlyList<MuseCastDevice> Devices)> ResolveTvDeviceAsync(string? deviceQuery, CancellationToken ct)
     {
+        // Vérifie d'abord les Google TV nommées dans Paramètres → TV (tv-devices.json).
+        MuseTvDevice? saved = _tvDevices.Resolve(deviceQuery, MuseTvDevice.TypeGoogleTv);
+        if (saved is not null && !string.IsNullOrWhiteSpace(saved.Ip))
+        {
+            var castFromSaved = new MuseCastDevice(saved.Name, saved.Ip, 8009, "Google TV");
+            return (castFromSaved, new[] { castFromSaved });
+        }
+
         IReadOnlyList<MuseCastDevice> devices = await _cast.DiscoverDevicesAsync(forceRefresh: false, ct).ConfigureAwait(false);
         MuseCastDevice? target = MuseChromecastClient.ResolveDevice(devices, deviceQuery);
         if (target is null && !string.IsNullOrWhiteSpace(deviceQuery))
@@ -1146,6 +1320,18 @@ internal sealed class MuseDeviceTools
             target = MuseChromecastClient.ResolveDevice(devices, deviceQuery);
         }
         return (target, devices);
+    }
+
+    private async Task<(MuseCastDevice? Device, MuseTvDevice? SavedConfig)> ResolveSamsungTargetAsync(string? deviceQuery, CancellationToken ct)
+    {
+        MuseTvDevice? saved = _tvDevices.Resolve(deviceQuery, MuseTvDevice.TypeSamsung);
+        if (saved is not null && !string.IsNullOrWhiteSpace(saved.Ip))
+        {
+            return (new MuseCastDevice(saved.Name, saved.Ip, 8009, "Samsung TV"), saved);
+        }
+
+        MuseCastDevice? frame = await ResolveFrameDeviceAsync(ct).ConfigureAwait(false);
+        return (frame, saved);
     }
 
     private async Task<MuseCastDevice?> ResolveFrameDeviceAsync(CancellationToken ct)
@@ -1157,7 +1343,53 @@ internal sealed class MuseDeviceTools
             devices = await _cast.DiscoverDevicesAsync(forceRefresh: true, ct).ConfigureAwait(false);
             frame = devices.FirstOrDefault(d => d.Name.Contains("Frame", StringComparison.OrdinalIgnoreCase));
         }
+        if (frame is null)
+        {
+            // En veille profonde, la Frame peut ne plus répondre au mDNS/Cast :
+            // repli sur l'IP configurée dans tv-devices.json / samsung-frame.json.
+            MuseTvDevice? savedSamsung = _tvDevices.Resolve(null, MuseTvDevice.TypeSamsung);
+            if (savedSamsung is not null && !string.IsNullOrWhiteSpace(savedSamsung.Ip))
+            {
+                frame = new MuseCastDevice(savedSamsung.Name, savedSamsung.Ip.Trim(), 8009, "Samsung Frame");
+            }
+            else
+            {
+                MuseSamsungFrameConfig cfg = _samsung.LoadConfig();
+                if (!string.IsNullOrWhiteSpace(cfg.Ip))
+                {
+                    frame = new MuseCastDevice("Samsung Frame", cfg.Ip.Trim(), 8009, "Samsung Frame");
+                }
+            }
+        }
         return frame;
+    }
+
+    private async Task<(bool Ok, string Name, string Ip, string Message)> PowerOnAndSwitchSamsungAsync(
+        string? deviceQuery,
+        int hdmi,
+        bool powerOn,
+        CancellationToken ct)
+    {
+        (MuseCastDevice? target, MuseTvDevice? saved) = await ResolveSamsungTargetAsync(deviceQuery, ct).ConfigureAwait(false);
+        if (target is null)
+        {
+            string label = string.IsNullOrWhiteSpace(deviceQuery) ? "TV Samsung Frame" : $"TV Samsung « {deviceQuery} »";
+            return (false, label, "", $"{label} introuvable sur le réseau (ajoute-la dans Paramètres → TV ou vérifie qu'elle est allumée sur le même Wi-Fi/LAN).");
+        }
+
+        MuseSamsungFrameConfig? cfg = saved?.ToSamsungConfig();
+        if (cfg is not null && !powerOn)
+        {
+            cfg.AutoPowerOn = false;
+        }
+        else if (cfg is null && !powerOn)
+        {
+            cfg = _samsung.LoadConfig();
+            cfg.AutoPowerOn = false;
+        }
+
+        MuseSamsungSwitchResult res = await _samsung.SwitchInputAsync(target.IpAddress, hdmi, cfg, saved?.TokenFile, ct).ConfigureAwait(false);
+        return (res.Ok, target.Name, target.IpAddress, res.Message);
     }
 
     private static Dictionary<string, object?> GameStepsError(List<string> steps) => new()
@@ -1184,33 +1416,29 @@ internal sealed class MuseDeviceTools
             };
         }
 
-        MuseCastDevice? frame = await ResolveFrameDeviceAsync(ct).ConfigureAwait(false);
-        if (frame is null)
+        string? deviceQuery = ReadString(paramsEl, "device") ?? ReadString(paramsEl, "tv");
+        bool powerOn = ReadBool(paramsEl, "power_on") ?? true;
+        (bool ok, string name, string ip, string message) = await PowerOnAndSwitchSamsungAsync(deviceQuery, hdmi, powerOn, ct).ConfigureAwait(false);
+        if (!ok)
         {
-            return new Dictionary<string, object?>
+            var err = new Dictionary<string, object?>
             {
                 ["ok"] = false,
-                ["error"] = "TV Samsung Frame introuvable sur le réseau (allume-la et vérifie qu'elle est sur le même Wi-Fi/LAN).",
-            };
-        }
-
-        MuseSamsungSwitchResult res = await _samsung.SwitchInputAsync(frame.IpAddress, hdmi, ct).ConfigureAwait(false);
-        if (!res.Ok)
-        {
-            return new Dictionary<string, object?>
-            {
-                ["ok"] = false,
-                ["error"] = res.Message,
-                ["device"] = frame.Name,
-                ["ip"] = frame.IpAddress,
+                ["error"] = message,
                 ["input"] = hdmi,
             };
+            if (!string.IsNullOrWhiteSpace(ip))
+            {
+                err["device"] = name;
+                err["ip"] = ip;
+            }
+            return err;
         }
         return Ok(new Dictionary<string, object?>
         {
-            ["message"] = res.Message,
-            ["device"] = frame.Name,
-            ["ip"] = frame.IpAddress,
+            ["message"] = message,
+            ["device"] = name,
+            ["ip"] = ip,
             ["input"] = hdmi,
         });
     }
@@ -1274,21 +1502,15 @@ internal sealed class MuseDeviceTools
         steps.Add($"iMac : {imac.Message}");
         if (!imac.Ok) return GameStepsError(steps);
 
-        MuseCastDevice? frame = await ResolveFrameDeviceAsync(ct).ConfigureAwait(false);
-        if (frame is null)
-        {
-            steps.Add("Samsung Frame introuvable sur le réseau (TV non basculée).");
-            return GameStepsError(steps);
-        }
-        MuseSamsungSwitchResult sw = await _samsung.SwitchInputAsync(frame.IpAddress, 2, ct).ConfigureAwait(false);
-        steps.Add(sw.Message);
-        if (!sw.Ok) return GameStepsError(steps);
+        (bool swOk, string tvName, _, string swMsg) = await PowerOnAndSwitchSamsungAsync(null, 2, powerOn: true, ct).ConfigureAwait(false);
+        steps.Add(swMsg);
+        if (!swOk) return GameStepsError(steps);
 
         return Ok(new Dictionary<string, object?>
         {
             ["message"] = string.Join(" ", steps),
             ["steps"] = steps,
-            ["device"] = frame.Name,
+            ["device"] = tvName,
             ["input"] = 2,
         });
     }
@@ -1317,15 +1539,9 @@ internal sealed class MuseDeviceTools
         steps.Add(moon.Message);
         if (!moon.Ok) return GameStepsError(steps);
 
-        MuseCastDevice? frame = await ResolveFrameDeviceAsync(ct).ConfigureAwait(false);
-        if (frame is null)
-        {
-            steps.Add("Samsung Frame introuvable sur le réseau (Moonlight lancé, entrée HDMI1 non confirmée).");
-            return GameStepsError(steps);
-        }
-        MuseSamsungSwitchResult sw = await _samsung.SwitchInputAsync(frame.IpAddress, 1, ct).ConfigureAwait(false);
-        steps.Add(sw.Message);
-        if (!sw.Ok) return GameStepsError(steps);
+        (bool swOk, _, _, string swMsg) = await PowerOnAndSwitchSamsungAsync(null, 1, powerOn: true, ct).ConfigureAwait(false);
+        steps.Add(swMsg);
+        if (!swOk) return GameStepsError(steps);
 
         return Ok(new Dictionary<string, object?>
         {
@@ -3595,6 +3811,74 @@ internal sealed class MuseDeviceTools
             ["head_connected"] = headRes.Connected,
             ["target"] = headRes.Target,
             ["detail"] = headRes.ReplyOrReason,
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleHeadGetPoseAsync(CancellationToken ct)
+    {
+        MuseHeadCommandResult res = await _head.PingAsync(ct).ConfigureAwait(false);
+        if (!res.Connected)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["head_connected"] = false,
+                ["target"] = res.Target,
+                ["error"] = $"Contrôleur de tête injoignable ({res.ReplyOrReason}).",
+            };
+        }
+
+        double yaw = 0.0;
+        double pitch = MuseHeadController.ActiveRestPitchDeg;
+        double roll = 0.0;
+        bool relaxed = false;
+        double pitchMin = MuseHeadController.MinPitchDeg;
+        double pitchMax = MuseHeadController.MaxPitchDeg;
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(res.ReplyOrReason);
+            JsonElement root = doc.RootElement;
+            if (root.TryGetProperty("state", out JsonElement st) && st.ValueKind == JsonValueKind.Object)
+            {
+                if (st.TryGetProperty("yaw", out JsonElement y) && y.TryGetDouble(out double yd)) yaw = yd;
+                if (st.TryGetProperty("pitch", out JsonElement p) && p.TryGetDouble(out double pd)) pitch = pd;
+                if (st.TryGetProperty("roll", out JsonElement r) && r.TryGetDouble(out double rd)) roll = rd;
+            }
+            if (root.TryGetProperty("relaxed", out JsonElement rel) && (rel.ValueKind is JsonValueKind.True or JsonValueKind.False))
+            {
+                relaxed = rel.GetBoolean();
+            }
+            if (root.TryGetProperty("limits", out JsonElement lim) && lim.ValueKind == JsonValueKind.Object)
+            {
+                if (lim.TryGetProperty("pitch_min", out JsonElement pmin) && pmin.TryGetDouble(out double pminVal)) pitchMin = pminVal;
+                if (lim.TryGetProperty("pitch_max", out JsonElement pmax) && pmax.TryGetDouble(out double pmaxVal)) pitchMax = pmaxVal;
+            }
+        }
+        catch
+        {
+        }
+
+        double pitchOffset = Math.Round(pitch - MuseHeadController.ActiveRestPitchDeg, 1);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["head_connected"] = true,
+            ["target"] = res.Target,
+            ["yaw"] = Math.Round(yaw, 1),
+            ["pitch"] = Math.Round(pitch, 1),
+            ["pitch_offset_from_rest"] = pitchOffset,
+            ["roll"] = Math.Round(roll, 1),
+            ["relaxed"] = relaxed,
+            ["limits"] = new Dictionary<string, object?>
+            {
+                ["yaw_min"] = -90.0,
+                ["yaw_max"] = 90.0,
+                ["pitch_min"] = Math.Round(pitchMin, 1),
+                ["pitch_max"] = Math.Round(pitchMax, 1),
+            },
+            ["message"] = string.Create(
+                CultureInfo.InvariantCulture,
+                $"Position actuelle de la tête : pan (yaw) {yaw:F1}° (+ = gauche, - = droite), tilt (pitch) {pitch:F1}° (0°=horizon, +45°=repos actif, +90°=plafond, écart au repos {pitchOffset:+0.0;-0.0;0.0}°), roll {roll:F1}°, moteurs {(relaxed ? "coupés (sommeil)" : "actifs")}."),
         });
     }
 

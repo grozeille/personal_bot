@@ -21,7 +21,7 @@ internal sealed class MuseVoiceNoteClient
     public const float DefaultRobotMix = 0.0f;     // Effet robot désactivé par défaut (ajustable via --robot 0..1)
     private static readonly string[] TerminalStatuses = { "completed", "failed", "errored", "cancelled", "canceled" };
 
-    /// <summary>Facteur de transposition de hauteur (1.0 = normal, 1.15 = plus aigu naturel type Patate, plage 0.5..2.0).</summary>
+    /// <summary>Facteur de transposition de hauteur (1.0 = normal, 1.28 = Patate, 2.35 = Hélium, plage 0.5..2.8).</summary>
     public float PitchFactor { get; set; } = DefaultPitchFactor;
 
     /// <summary>Dosage de l'effet petit robot (0.0 = aucun, 0.24 = léger timbre robot mignon, 1.0 = fort).</summary>
@@ -500,7 +500,7 @@ internal sealed class MuseVoiceNoteClient
             return pcm16;
         }
 
-        float stretch = Math.Clamp(pitchFactor, 0.5f, 2.0f);
+        float stretch = Math.Clamp(pitchFactor, 0.5f, 2.8f);
         float[] src = new float[n];
         for (int i = 0; i < n; i++)
         {

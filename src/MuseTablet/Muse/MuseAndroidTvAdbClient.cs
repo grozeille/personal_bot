@@ -143,6 +143,23 @@ internal sealed class MuseAndroidTvAdbClient
         return false;
     }
 
+    public async Task<MuseTvLaunchResult> TestConnectionAsync(string deviceName, string ipAddress, CancellationToken ct = default)
+    {
+        try
+        {
+            string outText = await RunShellAsync(ipAddress, "echo MUSE_ADB_OK", ct).ConfigureAwait(false);
+            if (outText.Contains("MUSE_ADB_OK", StringComparison.Ordinal))
+            {
+                return new MuseTvLaunchResult(true, $"ADB OK sur « {deviceName} » ({ipAddress}).", deviceName, ipAddress);
+            }
+            return new MuseTvLaunchResult(false, $"Réponse ADB inattendue sur « {deviceName} » ({ipAddress}).", deviceName, ipAddress);
+        }
+        catch (Exception ex)
+        {
+            return new MuseTvLaunchResult(false, $"ADB injoignable sur « {deviceName} » ({ipAddress}) : {ex.Message}", deviceName, ipAddress);
+        }
+    }
+
     public async Task<MuseTvNowPlaying> GetNowPlayingAsync(string deviceName, string ipAddress, CancellationToken ct = default)
     {
         try
@@ -210,7 +227,7 @@ internal sealed class MuseAndroidTvAdbClient
             "steamlink" or "steam" or "steam-link" => "com.valvesoftware.steamlink",
             "youtube" => "com.google.android.youtube.tv",
             "netflix" => "com.netflix.ninja",
-            "crunchyroll" => "com.crunchyroid",
+            "crunchyroll" => "com.crunchyroll.crunchyroid",
             _ => Regex.IsMatch(app.Trim(), @"^[A-Za-z][A-Za-z0-9_.]*$") ? app.Trim() : null,
         };
     }
