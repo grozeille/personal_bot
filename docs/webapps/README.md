@@ -12,8 +12,10 @@ Regroupées ici le 23 déc. 2026 (avant : `docs/spec-*.md`).
   — branchement vocal de patate-uno et conduite vocale de Patate (texte à
   coller dans ses instructions permanentes).
 
-`docs/spec-muse-charm.md` reste à la racine de `docs/` : c'est la spec
-matériel/architecture de la tablette, pas une WebApp.
+La spec matériel/architecture de la tablette n'est pas une WebApp : elle
+vit dans [`docs/muse-tablet-architecture-et-suivi.md`](../muse-tablet-architecture-et-suivi.md)
+(ADR + suivi) et [`docs/muse-tablet-guide-utilisation.md`](../muse-tablet-guide-utilisation.md).
+(Y figurait autrefois `docs/spec-muse-charm.md`, fichier supprimé.)
 
 Convention de construction des webapps (fichier unique, atlas WebP
 base64, viewport, actions vocales, source git) :

@@ -1,7 +1,7 @@
 # MuseTablet — Architecture, décisions d'implantation et suivi
 
-> Document de référence technique et de reprise pour la branche **`main`** (mis à jour le **24 décembre 2026**, basé sur `2628e2c`).  
-> L’ancienne architecture à IA locale (`TabletApp`, `LocalVoiceServer`, `CharmAvatarServer`, `TtsBench`) a été supprimée de `main` et archivée sur **`old_version`** (`02d14e5`).  
+> Document de référence technique et de reprise pour la branche **`main`** (mis à jour le **24 décembre 2026**, basé sur `05e9065` + correctif guide/test du même jour ; suite relancée : **104/104 verts** — voir §6.1/§7).  
+> L’ancienne architecture à IA locale (`TabletApp`, `LocalVoiceServer`, `CharmAvatarServer`, `TtsBench`) a été supprimée de `main` et archivée sur **`old_version`** (`02d14e5`). Les docs `docs/tablette.md`, `docs/tablette-ssh.md` et `docs/debug-audio.md` ont été réalignées sur MuseTablet le 24 déc. 2026 (elles décrivaient encore l'ancienne app locale : IP `.34`, `P:\RobotMaj`, `TabletApp.exe`).
 > Voir aussi : [Guide d'utilisation des fonctionnalités (voix, tactile, invariants UX)](muse-tablet-guide-utilisation.md) et [README technique `src/MuseTablet`](../src/MuseTablet/README.md).
 
 ---
@@ -15,7 +15,7 @@
 - **Architecture autonome Muse-only** : les 15 fichiers `.cs` et 3 assets jadis liés depuis `src/TabletApp/` ont été rapatriés dans `src/MuseTablet/` (`EveFace/`, `Skills/`, `Vision/`, `Uno/`, `Assets/`). `src/MuseTablet/MuseTablet.csproj` n'a plus aucune dépendance externe.
 - **Audit matinal automatisé (Orca)** : automation `Audit logs tablette Patate` (`25e01e3e-ff22-4e6e-8f9e-31275e5341d2`) planifiée tous les jours à **07:00** (`America/Toronto`, `antigravity` / `gemini-helium`, effort `xhigh`, session fraîche, lecture seule, precheck SSH sur `192.168.0.52`).
 - **Contraintes de sécurité & confidentialité** :
-  - `MuseCredentialStore.DefaultGuideMarkdown` doit rester **≤ 4096 octets UTF-8** (limite serveur Muse).
+  - `MuseCredentialStore.DefaultGuideMarkdown` doit rester **≤ 4096 octets UTF-8** : c'est la **vraie limite dure Muse/SDK** pour `device.guide` (« at most 4096 bytes… Only the 4096-byte limit is checked », `facebookincubator/muse-gadget-sdk`, `linux/AGENTS.md`), appliquée en local par `MuseCredentialStore.MaxGuideUtf8Bytes` + `TruncateUtf8`. Le seuil **3000 o** qu'imposait un seul test (`ProgressiveDisclosure_...KeepsGuideCompact`) était un **budget interne « compact »** inventé lors du chantier *progressive disclosure* (`271d739`), **pas** une limite Muse — il a été aligné sur `MaxGuideUtf8Bytes` (4096) le 24 déc. 2026. Le guide fait aujourd'hui **3489 o** (marge ~600 o sous le plafond ; au-delà, `TruncateUtf8` couperait silencieusement) et la consigne caméra a retrouvé « ombres nettoyées » (voir §7.3).
   - Ne jamais commiter ni logguer `SPOTIFY_CLIENTID`, `spotify.json`, `pairing.json`, `identity.json`, `sdk_token`, `adbkey`, `audio-prefs.json` ou `publish-musetablet/`.
   - Ne jamais lancer `MuseTablet.exe` sur le PC avec une copie du `pairing.json` de la tablette (le `refresh_token` Meta Muse est à usage unique).
 
@@ -142,15 +142,23 @@
 
 ## 6. Stratégie de tests et couverture actuelle
 
-### 6.1 Suite active : `tests/MuseTablet.Tests/` (**69 tests automatisés**, 100 % verts)
+### 6.1 Suite active : `tests/MuseTablet.Tests/` (**104 tests, 100 % verts** — relancés le 24 déc. 2026 après correctif guide/test)
 
-| Fichier de tests | Nb | Domaines couverts |
+| Fichier de tests | Nb (`[Fact]`/`[Theory]`) | Domaines couverts |
 |---|---:|---|
-| `MuseProtocolAndClientTests.cs` | **30** | Cryptographie `X25519` (vecteurs RFC 7748 + rejet point nul), `Noise_XX` AEAD + anti-altération, fragmentation `NoiseTransport`, `CredentialStore`, rafraîchissement 401 `MuseApiClient`, `MuseAvatarSync`, cycle `MuseVoiceCall`/barge-in, `MuseVoiceNoteClient` (WAV/TTS/pitch/robot), `MuseLiveLink` (register, guide ≤ 4096 o, side-chat, dédup, fallback Lettres 404, contexte Uno), `OpenWakeWordEngine`, `LooksLikeQuestion`, `MuseDeviceTools` (heure/lieu/météo/Uno/WebApp/Image/Vidéo/Prout/Caméra/Tête), hystérésis `LightSensor`, normalisation audio / filtre langues non supportées, ring buffer `wake-debug`. |
-| `MuseAudioSettingsTests.cs` | **30** | Persistance/repli `audio-prefs.json`, sélection speaker A2DP / micro interne, migration `guide.md`, panneau Paramètres (4 onglets `Audio`/`STT`/`Routines`/`Spotify`, hit-test, scroll, anti-rebond `WM_DEVICECHANGE`, rendu SkiaSharp), STT multi-fournisseurs (priorité, fallback croisé, plafond Meta ASR, archive 24 h), routines (`schedule`, `tv_youtube`, noirceur, expiration, présence, suppression 2-taps), `conversation.stop(silent)`, gain adaptatif wake word & détection 502 VM, wrap sous-titres, filtre URL child-safe & `ui.get_logs`, `MuseImagePrinter`, `MuseChromecastClient`, `MuseAndroidTvAdbClient`, `MuseInboxStore`, `MuseSpotifyClient` (PKCE, scopes lecture seule, recherche histoires, favoris, pagination, fullscreen, volume), `MuseSpotifyConversationDucking`, `LooksLikeWorkingHandoff`, `UnoTurnCompleted`, délais 10 min / 30 min. |
+| `MuseProtocolAndClientTests.cs` | **36** | Cryptographie `X25519` (vecteurs RFC 7748 + rejet point nul), `Noise_XX` AEAD + anti-altération, fragmentation `NoiseTransport`, `CredentialStore`, rafraîchissement 401 `MuseApiClient`, `MuseAvatarSync`, cycle `MuseVoiceCall`/barge-in, `MuseVoiceNoteClient` (WAV/TTS/pitch/robot), `MuseLiveLink` (register, guide ≤ 4096 o, side-chat, dédup, fallback Lettres 404, contexte Uno), `OpenWakeWordEngine`, `LooksLikeQuestion`, `MuseDeviceTools` (heure/lieu/météo/Uno/WebApp/Image/Vidéo/Prout/Caméra/Tête), hystérésis `LightSensor`, normalisation audio / filtre langues non supportées, ring buffer `wake-debug`. |
+| `MuseAudioSettingsTests.cs` | **34** | Persistance/repli `audio-prefs.json`, sélection speaker A2DP / micro interne, migration `guide.md`, panneau Paramètres (4 onglets `Audio`/`STT`/`Routines`/`Spotify`, hit-test, scroll, anti-rebond `WM_DEVICECHANGE`, rendu SkiaSharp), STT multi-fournisseurs (priorité, fallback croisé, plafond Meta ASR, archive 24 h), routines (`schedule`, `tv_youtube`, noirceur, expiration, présence, suppression 2-taps), `conversation.stop(silent)`, gain adaptatif wake word & détection 502 VM, wrap sous-titres, filtre URL child-safe & `ui.get_logs`, `MuseImagePrinter`, `MuseChromecastClient`, `MuseAndroidTvAdbClient`, `MuseInboxStore`, `MuseSpotifyClient` (PKCE, scopes lecture seule, recherche histoires, favoris, pagination, fullscreen, volume), `MuseSpotifyConversationDucking`, `LooksLikeWorkingHandoff`, `UnoTurnCompleted`, délais 10 min / 30 min, `ProgressiveDisclosure` (voir échecs ci-dessous), spillover caméra + trace agent. |
+| `MuseFaceFramingTests.cs` | **19** | Cadrage visage ONNX YuNet, cadrage caméra, prédiction FOV / attente servo. |
+| `MusePetStoreTests.cs` | **6** | Store compagnon (`patate-pet` : étoiles/jauges/accessoires — voir `docs/idees-beep-boop.md`). |
 | `MuseUpdateTests.cs` | **9** | Cycle Velopack `CheckAsync` / `DownloadAndApply`, résilience NAS hors-ligne, défaut `P:\MuseMaj` (5 min), layout & hit-test des boutons Reconnecter / MAJ. |
 
-> **Projets de tests legacy (intacts, hors périmètre `MuseTablet`)** : `tests/LocalVoiceServer.Tests/` (55 tests) et `tests/TabletApp.Tests/` (32 tests).
+> **Correctif du 24 déc. 2026 (les 2 échecs historiques sont résolus)** : la suite était à 102/104 à cause de désyncs guide/test —
+> 1. `ProgressiveDisclosure_...` imposait un budget interne de 3000 o alors que la vraie limite Muse/SDK est **4096 o** (§1) : seuil du test aligné sur `MuseCredentialStore.MaxGuideUtf8Bytes` (toujours un garde-fou, sans couper les règles ajoutées : tête immobile en webapp/réglages, postures de tête, `game.play_roblox`/`game.play_switch`, `tv.switch_input`/`tv.launch_app`).
+> 2. `CameraSpilloverJpegPadding_And_AgentTraceLog_WorkCleanly` attendait « ombres nettoyées » (raccourcie par une refonte de la ligne caméra, alors que le marqueur de migration de `EnsureAndLoadGuideMarkdown` l'exige) : mention restaurée dans la consigne caméra (« dessin recadré sans mains ni fond, ombres nettoyées »), guide à **3489 o**.
+>
+> Rappel : `Deploy-MuseTablet.ps1` et `Publier-MuseMaj.ps1` lancent `dotnet test` et **échouent tant que la suite est rouge** (sauf `-SkipTests`) — la suite repassée au vert le 24 déc. 2026 les débloque.
+
+> **Projets de tests legacy** : `tests/LocalVoiceServer.Tests/` et `tests/TabletApp.Tests/` existent encore sur disque en local mais ne sont **plus versionnés** (`git ls-files` = 0, hors périmètre `MuseTablet`, branche `old_version`).
 
 ### 6.2 Limites assumées (vérification terrain sur Dell)
 
@@ -165,8 +173,8 @@ Les tests unitaires ne simulent pas le matériel physique ; les éléments suiva
 
 1. **Déployer le visage *kawaii* (`2628e2c` / `d37f3ce`) sur la Dell** et vérifier le rendu animé (joues fixes au clignement, ω fixe pendant la parole).
 2. **Watchdog Wi-Fi tablette** : dès que la Dell (`192.168.0.52`) est rallumée, vérifier s’il existe un script ou une tâche planifiée Wi-Fi et le versionner dans le repo.
-3. **Corriger le test pré-existant `GUIDE_BYTES > 3000`** dans `MuseAudioSettingsTests.ProgressiveDisclosure_...` (les tests `MuseFaceFramingTests|MuseProtocolAndClientTests` passent à **55/55**).
-4. **Nettoyer le worktree local `C:/Users/mathias/Work/Projects/personal_bot`** (encore sur l'ancien `main` `02d14e5` à cause de fichiers locaux non commités) quand prêt.
+3. ✅ **Résolu le 24 déc. 2026 — 2 tests rouges de la suite** (voir §6.1) : (a) limite du guide tranchée — **4096 o est la vraie limite Muse/SDK** (§1), le budget interne de 3000 o du test `ProgressiveDisclosure_...` a été aligné sur `MaxGuideUtf8Bytes` (guide : 3489 o) ; (b) « ombres nettoyées » restaurée dans la ligne caméra du guide (cohérent avec le marqueur de migration). Suite **104/104 verte**, `Deploy-MuseTablet.ps1` / `Publier-MuseMaj.ps1` débloqués sans `-SkipTests`.
+4. **Worktree local** `C:/Users/mathias/Work/Projects/personal_bot` : revenu sur `main` (`05e9065`) ; restent non commités les modifs `src/Simulator3D/` et du contenu exploratoire (`docs/transcript_reachy_mini_local_voice_ai.md`, `generated_images/`) à trier quand prêt.
 5. **Migration Velopack sur la Dell** : lancer une fois `P:\MuseMaj\Setup.exe` puis repointer `MuseTablet.lnk` vers `%LOCALAPPDATA%\MuseTablet\MuseTablet.exe`.
 6. **Mesures finales Pod Nest v2** : confirmer les cotes exactes du Mini UPS (`B0HNS3CTXL`) avant impression (le Lazy Susan réel est déjà validé dans `hardware/cad/POD_NEST_V2_GUIDE.md`).
 7. **Évolutions futures suivies en issues GitHub** : notamment `#47` (*Reconnaissance du locuteur par empreinte vocale locale ONNX*), mode danse, histoires interactives, compagnon Minecraft/Hytale.
@@ -176,7 +184,7 @@ Les tests unitaires ne simulent pas le matériel physique ; les éléments suiva
 ## 8. Commandes de référence
 
 ```powershell
-# 1. Exécuter les 69 tests MuseTablet
+# 1. Exécuter les 104 tests MuseTablet (verts au 24 déc. 2026 — §6.1)
 dotnet test tests\MuseTablet.Tests\MuseTablet.Tests.csproj -c Release
 
 # 2. Compiler le binaire autonome win-x86

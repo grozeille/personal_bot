@@ -11,7 +11,9 @@ red, yellow, green, blue (le 0 n'existe pas en Uno Express).
 
 Régénération (après retouche de `docs/uno-source/`) :
 
-```powershell
-dotnet run --project src/TabletApp -- --build-atlas
-# contrôler %TEMP%\uno-atlas\contact.png, puis copier atlas.png + atlas.json ici
-```
+L'outil `--build-atlas` appartenait à `src/TabletApp` (archivée sur
+`old_version`) et n'a pas été porté dans MuseTablet ; régénérer depuis
+cette branche/outillage, contrôler `%TEMP%\uno-atlas\contact.png`, puis
+copier `atlas.png` + `atlas.json` ici. MuseTablet embarque directement
+ces deux fichiers (`src/MuseTablet/MuseTablet.csproj` →
+`docs/uno-atlas/atlas.png|json`), consommés par `src/MuseTablet/Uno/UnoAtlas.cs`.

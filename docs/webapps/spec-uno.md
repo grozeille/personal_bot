@@ -10,10 +10,12 @@
 > [`patate-uno-branchement-musetablet.md`](patate-uno-branchement-musetablet.md).
 
 **Objectif :** ré-implémenter en WebApp le jeu de Uno Express maison que
-Patate joue déjà sur la tablette : moteur C#
-[`UnoEngine.cs`](../../src/TabletApp/Uno/UnoEngine.cs), plateau
-[`UnoTable.cs`](../../src/TabletApp/UI/UnoTable.cs), règles résumées dans
-[`docs/wiki/05-jeu-uno.md`](../wiki/05-jeu-uno.md). Cette spec est le contrat
+Patate joue déjà sur la tablette : moteur C# et plateau ci-dessous
+(chemins d'origine : `src/TabletApp/Uno/UnoEngine.cs` et
+`src/TabletApp/UI/UnoTable.cs` ; depuis la migration Muse-only, le moteur
+natif vit dans `src/MuseTablet/Uno/` — `UnoEngine.cs`, `UnoTable.cs`,
+`UnoAtlas.cs` — et `docs/wiki/05-jeu-uno.md` n'existe plus dans `main`,
+les règles de référence sont celles du §3 de cette spec). Cette spec est le contrat
 complet pour l'implémentation : un Muse qui ne connaît pas le projet doit
 pouvoir livrer le jeu en la suivant seule, étape par étape (§10).
 

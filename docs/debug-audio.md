@@ -1,47 +1,37 @@
 # Debug audio des discussions
 
-Quand le robot n'entend pas (ou entend de travers), il faut les faits :
-ce qu'il a capté, ce qu'il a répondu, et les mesures du moment. Deux
-outils, locaux uniquement, OFF par défaut (vie privée : enfant).
+> **Legacy (ancienne app locale)** : les outils `--probe-mic` et
+> `--record-debug` décrits ci-dessous appartenaient à `TabletApp`
+> (archivée sur `old_version`) et **n'ont pas été portés dans MuseTablet**.
+> Réaligné le 24 déc. 2026. Pour MuseTablet, le debug audio passe par les
+> logs et les options CLI actuelles (voir plus bas) ; cette page est
+> conservée comme référence historique et pour les fixtures WAV qu'elle
+> a pu produire.
 
-## Sonde micro (`--probe-mic`)
+## Quand le robot n'entend pas (MuseTablet)
 
-```powershell
-dotnet run --project src/TabletApp/TabletApp.csproj -- --probe-mic
-```
+1. **Logs d'abord** : `%LOCALAPPDATA%\MuseTablet\muse.log` (micro/STT/tâches)
+   et `muse-agent-trace.log` (événements `/chat/subscribe`, appels d'outils).
+   Récupération depuis le PC (le `P:` n'existe pas en SSH) :
+   `scp -i ~/.ssh/id_robot_ed25519 'mathi@192.168.0.52:"%LOCALAPPDATA%/MuseTablet/muse.log"' .`
+2. **Wake word** : `--wake-collect` (collecteur 5 essais, mémoire tampon
+   `wake-debug/wake_*.wav`, max 10 fichiers), `--test-wake <pcm>` (rejoue un
+   échantillon dans le moteur ONNX), `--wake-threshold <float>`,
+   `--no-wake-word`. Seuils actuels : `0.52`, patience 2, gain adaptatif,
+   vérification STT du préfixe « Hey Patate » (voir ADR-16 du doc de suivi).
+3. **Audio système** : `--reset-audio` (réinitialise Intel SST/`Audiosrv`
+   sans UAC, utilisée par la tâche planifiée SYSTEM) ; Paramètres → Audio
+   pour speaker A2DP / micro interne et bouton *Reset audio*.
+4. **STT** : Paramètres → STT (ordre PC Whisper CUDA ↔ Meta ASR, quota) ;
+   en session SSH le micro est souvent inaccessible (pas de session audio)
+   — les sondes micro se font en local sur la tablette.
 
-Liste les entrées WinMM, les défauts de capture par rôle, le volume et
-le muet, puis mesure 6 s (parlez !) : parole ou non, RMS max, ZCR
-moyen, crête système — avec les seuils en vigueur à côté. Comparez le
-RMS max parlé au seuil de parole (500) : en dessous, le robot ne peut
-pas vous entendre (seuil à régler ou micro à rapprocher/monter).
-Réserve : en session SSH le micro est souvent inaccessible (pas de
-session audio) — la sonde sert surtout en local.
+## Anciens outils TabletApp (historique, non portés)
 
-## Enregistreur de tours (`--record-debug`)
-
-```powershell
-dotnet run --project src/TabletApp/TabletApp.csproj -- --record-debug
-```
-
-ou `"Debug": { "RecordAudio": true }` dans `appsettings.json`. Chaque
-tour de discussion écrit, dans `%LOCALAPPDATA%\TabletApp\debug-audio\` :
-
-- `turn-<session>-<n>-mic.wav` : le micro entendu (16 kHz mono),
-- `turn-<session>-<n>-robot.wav` : la réplique jouée (24 kHz mono),
-- `turn-<session>-<n>.json` : sidecar (chunks, parole/sourdine, RMS
-  max, chunks envoyés, transcriptions entendues/dites).
-
-Tampon tournant : purge par âge (48 h) puis par taille (200 Mo).
-Récupération tablette : `scp` (le `P:` n'existe pas en SSH), ex.
-`scp -i ~/.ssh/id_robot_ed25519 'mathi@192.168.0.34:"%LOCALAPPDATA%/TabletApp/debug-audio/turn-*.wav"' .`
-
-## Analyser une surdité
-
-1. Sidecar : `micPeakRms` vs seuil 500, `micSpeechChunks` vs 0,
-   `micMutedChunks` (sourdine semi-duplex ?), `sentChunks`.
-2. Écouter le `-mic.wav` : silence, souffle, TV, voix faible ?
-3. `--probe-mic` : le micro par défaut est-il le bon, le volume suffit-il ?
-
-Ces mêmes WAV servent de fixtures (bruit de pièce) et de données de
-test pour l'empreinte vocale.
+- Sonde micro `--probe-mic` : listait les entrées WinMM, défauts par rôle,
+  volume/muet, mesurait 6 s de parole (RMS max vs seuil 500).
+- Enregistreur `--record-debug` : écrivait par tour `turn-<session>-<n>-mic.wav`
+  (16 kHz), `-robot.wav` (24 kHz) et un sidecar JSON dans
+  `%LOCALAPPDATA%\TabletApp\debug-audio\`, purgé à 48 h / 200 Mo.
+  Ces WAV servaient aussi de fixtures (bruit de pièce) et de données pour
+  l'empreinte vocale (issue #47, toujours ouverte).

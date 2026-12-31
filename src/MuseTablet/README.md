@@ -51,7 +51,7 @@ Copiez ensuite `identity.json`, `pairing.json` et `sdk_token` dans `%LOCALAPPDAT
 ### 3. Tester, compiler et déployer sur la Dell (`win-x86`)
 
 ```powershell
-# Exécuter les 69 tests unitaires :
+# Exécuter les 104 tests unitaires (verts au 24 déc. 2026 — voir docs/muse-tablet-architecture-et-suivi.md §6.1) :
 dotnet test tests\MuseTablet.Tests\MuseTablet.Tests.csproj -c Release
 
 # Lancer en fenêtre dev sur PC :
