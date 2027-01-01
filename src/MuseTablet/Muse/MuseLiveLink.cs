@@ -365,7 +365,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`thought.set(text, type?, expires_hours?)` (prépare une pensée pour plus tard : bulle affichée, JAMAIS dite spontanément, quelques-unes par jour maximum), `thought.journal(days?)` (avant thought.set : évite les répétitions)");
         }
 
-        if (HasWordPrefix(words, "piec", "salon", "chambr", "cuisin", "bureau", "cartograph", "reper", "scanner")
+        if (HasWordPrefix(words, "piec", "salon", "chambr", "cuisin", "bureau", "cartograph", "reper", "scanner", "plafond")
             || HasExactWord(words, "scan", "endroit", "maison")
             || norm.Contains("ou es tu", StringComparison.Ordinal)
             || norm.Contains("ou suis", StringComparison.Ordinal)
@@ -375,8 +375,9 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`room.look_at(landmark)` (OBLIGATOIRE pour regarder un objet/repère connu de la pièce : applique le décalage base Δyaw et les coordonnées absolues de rooms.json ; si le retour indique `visual_fallback=true`, lis la photo jointe via `capture_id` et appelle `head.move` pour recadrer si le repère est décalé ou absent), " +
                 "`room.recenter()` (recalibre localement le décalage Δyaw si la tablette a été décalée sur le bureau, 0 token IA), " +
                 "`room.scan(pitch?)` (scan panoramique 5x2 avant+arrière en mosaïque JPEG étiquetée), " +
-                "`room.save_map(room_name?, room_id?, summary?, landmarks)` (enregistre la pièce, son résumé et ses repères dans rooms.json), " +
-                "`room.list()` (pièces connues, résumé et repères)");
+                "`room.save_map(room_name?, room_id?, summary?, ceiling_pitch?, landmarks)` (enregistre la pièce, son résumé, le repère plafond optionnel et ses repères dans rooms.json), " +
+                "`room.set_ceiling(pitch?, room_id?)` (mémorise l'angle du plafond actuel ou donné sans effacer les repères ; repère uniquement, pas une limite pour suivre quelqu'un debout), " +
+                "`room.list()` (pièces connues, résumé, plafond et repères)");
         }
 
         if (HasWordPrefix(words, "batteri", "charg", "pourcent", "autonomi", "branch", "debranch", "secteur")
@@ -2587,6 +2588,18 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                             ["room_name"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Human-readable room name (e.g. 'Cuisine', 'Salon'). Optional if unknown." },
                             ["room_id"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Existing room id to update silently." },
                             ["summary"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short 1-sentence description of the room layout and atmosphere." },
+                            ["ceiling_pitch"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Optional pitch angle (degrees, 24–90) where the ceiling starts. Stored as a reference ONLY — never limits looking up at a standing person." },
+                        },
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["room.set_ceiling"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Memorize the pitch angle where the ceiling is in the current room (or room_id) without overwriting landmarks or summary. If pitch is omitted, reads the current head servo pitch via ping. Informational reference ONLY — does NOT limit looking up at a tall/standing person.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["pitch"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Ceiling pitch in degrees (clamped to [24, 90]). Omit to capture the head's current pitch." },
+                            ["room_id"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Optional target room id (defaults to current room)." },
                         },
                         ["timeout_ms"] = 5000,
                     },

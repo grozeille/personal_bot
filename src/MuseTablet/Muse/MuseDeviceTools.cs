@@ -517,6 +517,9 @@ internal sealed class MuseDeviceTools
             case "room.save_map":
                 return HandleRoomSaveMap(paramsEl);
 
+            case "room.set_ceiling":
+                return await HandleRoomSetCeilingAsync(paramsEl, ct).ConfigureAwait(false);
+
             case "room.list":
                 return HandleRoomList();
 
@@ -4315,7 +4318,7 @@ internal sealed class MuseDeviceTools
             ["tiles"] = result.TileMetadata,
             ["known_rooms"] = knownRooms,
             ["dock_state"] = _dockDetector.StateLabel,
-            ["hint"] = $"Mosaïque 5x2 capturée à pitch={result.PitchDeg:0}° (ligne 1 = AVANT -80°/-40°/0°/+40°/+80°, ligne 2 = ARRIÈRE). Pour une cartographie complète, enchaîne pitch=26 (horizon) puis pitch=45 (plafond/bureau), puis appelle room.save_map(room_name?, summary?, landmarks=[{{label, camera, yaw, pitch, description}}]). IMPORTANT : lis TOUJOURS le yaw exact sur le badge où l'objet est réellement visible dans la NOUVELLE image (ne recopie jamais d'anciens yaw si la base a tourné).",
+            ["hint"] = $"Mosaïque 5x2 capturée à pitch={result.PitchDeg:0}° (ligne 1 = AVANT -80°/-40°/0°/+40°/+80°, ligne 2 = ARRIÈRE). Pour une cartographie complète, enchaîne pitch=26 (horizon) puis pitch=45 (plafond/bureau), puis appelle room.save_map(room_name?, summary?, ceiling_pitch?, landmarks=[{{label, camera, yaw, pitch, description}}]). ceiling_pitch est un repère (pas une limite pour suivre quelqu'un debout). IMPORTANT : lis TOUJOURS le yaw exact sur le badge où l'objet est réellement visible dans la NOUVELLE image (ne recopie jamais d'anciens yaw si la base a tourné).",
         });
     }
 
@@ -4324,6 +4327,7 @@ internal sealed class MuseDeviceTools
         string? roomName = ReadString(paramsEl, "room_name") ?? ReadString(paramsEl, "name");
         string? roomId = ReadString(paramsEl, "room_id") ?? ReadString(paramsEl, "id");
         string? summary = ReadString(paramsEl, "summary") ?? ReadString(paramsEl, "description");
+        double? ceilingPitch = ReadDouble(paramsEl, "ceiling_pitch");
         var landmarks = new List<MuseRoomLandmark>();
 
         if (paramsEl.ValueKind == JsonValueKind.Object
@@ -4350,22 +4354,66 @@ internal sealed class MuseDeviceTools
             }
         }
 
-        var (saved, matchedExisting) = _roomMaps.SaveRoom(roomName, landmarks, roomId: roomId, summary: summary);
+        var (saved, matchedExisting) = _roomMaps.SaveRoom(roomName, landmarks, roomId: roomId, summary: summary, ceilingPitch: ceilingPitch);
         _dockDetector.MarkMapped();
         DiagnosticLog?.Invoke(
-            $"RoomSaveMap: room='{saved.Name}' id={saved.Id} matchedExisting={matchedExisting} landmarks={saved.Landmarks.Count} summary={!string.IsNullOrWhiteSpace(saved.Summary)} yawThumbs={saved.ReferenceYawThumbs?.Count ?? 0}");
+            $"RoomSaveMap: room='{saved.Name}' id={saved.Id} matchedExisting={matchedExisting} landmarks={saved.Landmarks.Count} summary={!string.IsNullOrWhiteSpace(saved.Summary)} ceilingPitch={saved.CeilingPitchDeg?.ToString("0.0", CultureInfo.InvariantCulture) ?? "none"} yawThumbs={saved.ReferenceYawThumbs?.Count ?? 0}");
 
         return Ok(new Dictionary<string, object?>
         {
             ["room_id"] = saved.Id,
             ["room_name"] = saved.Name,
             ["summary"] = saved.Summary,
+            ["ceiling_pitch"] = saved.CeilingPitchDeg,
             ["matched_existing"] = matchedExisting,
             ["landmarks_count"] = saved.Landmarks.Count,
             ["dock_state"] = _dockDetector.StateLabel,
             ["message"] = matchedExisting
                 ? $"Carte de la pièce « {saved.Name} » mise à jour ({saved.Landmarks.Count} repère(s))."
                 : $"Nouvelle pièce « {saved.Name} » enregistrée ({saved.Landmarks.Count} repère(s)).",
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleRoomSetCeilingAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        string? roomId = ReadString(paramsEl, "room_id") ?? ReadString(paramsEl, "id");
+        double? pitch = ReadDouble(paramsEl, "pitch") ?? ReadDouble(paramsEl, "ceiling_pitch");
+
+        if (!pitch.HasValue)
+        {
+            MuseHeadPoseState pose = await _head.TryPingPoseAsync(ct).ConfigureAwait(false);
+            if (!pose.Connected)
+            {
+                return new Dictionary<string, object?>
+                {
+                    ["ok"] = false,
+                    ["error"] = "Tête motorisée injoignable et aucun angle `pitch` fourni.",
+                };
+            }
+            pitch = pose.Pitch;
+        }
+
+        MuseRoomEntry? updated = _roomMaps.SetCeilingPitch(pitch.Value, roomId);
+        if (updated is null)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "Aucune pièce active (ou room_id introuvable) dans rooms.json.",
+            };
+        }
+
+        DiagnosticLog?.Invoke(
+            string.Create(CultureInfo.InvariantCulture, $"RoomSetCeiling: room='{updated.Name}' id={updated.Id} ceilingPitch={updated.CeilingPitchDeg:0.0}°"));
+        return Ok(new Dictionary<string, object?>
+        {
+            ["room_id"] = updated.Id,
+            ["room_name"] = updated.Name,
+            ["ceiling_pitch"] = updated.CeilingPitchDeg,
+            ["note"] = "Repère de la pièce uniquement : ne bloque pas le suivi vertical d'une personne debout.",
+            ["message"] = string.Create(
+                CultureInfo.InvariantCulture,
+                $"Angle du plafond mémorisé pour « {updated.Name} » : {updated.CeilingPitchDeg:0.#}° (repère, sans bloquer le regard vers quelqu'un debout)."),
         });
     }
 
@@ -5055,6 +5103,7 @@ internal sealed class MuseDeviceTools
                 ["id"] = r.Id,
                 ["name"] = r.Name,
                 ["summary"] = r.Summary,
+                ["ceiling_pitch"] = r.CeilingPitchDeg,
                 ["updated_utc"] = r.UpdatedUtc.ToString("O"),
                 ["has_reference_thumb"] = !string.IsNullOrWhiteSpace(r.ReferenceThumbBase64),
                 ["landmarks"] = r.Landmarks.Select(l => new Dictionary<string, object?>
@@ -5073,6 +5122,7 @@ internal sealed class MuseDeviceTools
             ["current_room_id"] = cur?.Id,
             ["current_room_name"] = cur?.Name,
             ["current_room_summary"] = cur?.Summary,
+            ["current_room_ceiling_pitch"] = cur?.CeilingPitchDeg,
             ["dock_state"] = _dockDetector.StateLabel,
             ["rooms"] = rooms,
         });

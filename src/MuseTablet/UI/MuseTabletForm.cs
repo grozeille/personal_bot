@@ -249,7 +249,10 @@ internal sealed class MuseTabletForm : Form
         Controls.Add(_canvas);
 
         _webAppOverlay = new MuseWebAppOverlay(_store.StateDirectory);
-        _idlePresence = new MuseIdlePresenceService(_store.StateDirectory, log: AppendLog);
+        _idlePresence = new MuseIdlePresenceService(
+            _store.StateDirectory,
+            log: AppendLog,
+            roomCeilingPitchProvider: () => _roomMapStore.GetCurrentRoom()?.CeilingPitchDeg);
         _idlePresence.FaceConfirmed += (_, _) => Ui(() =>
         {
             if (!_recording && !_speaking && !_agentBusy && !_webAppOverlay.IsOpen && !_renderer.IsSleeping)

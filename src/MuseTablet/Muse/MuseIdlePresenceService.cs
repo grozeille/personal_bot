@@ -107,7 +107,10 @@ internal sealed class IdlePresenceMachine
     public const double MaxFaceWidthNorm = 0.45;
     public const float MinConfirmScore = MuseFaceTracker.DefaultTrackScoreThreshold;
     public const double LowSearchPitchDeg = MuseHeadController.ActiveRestPitchDeg;
-    public const double HighSearchPitchDeg = 54.0; // léger regard vers le haut (adulte debout), évite de fixer le plafond
+    public const double HighSearchPitchDeg = 54.0; // valeur par défaut du balayage haut si ceiling_pitch absent
+    public const double HighSearchPitchMinDeg = 48.0;
+    public const double HighSearchPitchMaxDeg = 68.0;
+    public const double CeilingSweepMarginDeg = 8.0; // marge sous le plafond pour le balayage à l'aveugle (ne limite PAS le suivi visage)
 
     private static readonly double[] LowYawBaseOrder = { 0.0, -35.0, 35.0, -65.0, 65.0 };
     private static readonly double[] HighYawCentralOrder = { 0.0, -35.0, 35.0 };
@@ -263,9 +266,21 @@ internal sealed class IdlePresenceMachine
         return TimeSpan.FromMinutes(mins);
     }
 
-    public static (double Yaw, double Pitch)[] BuildSweepPoses(double? lastFaceYaw)
+    public static double ResolveHighSearchPitchDeg(double? ceilingPitchDeg)
+    {
+        if (!ceilingPitchDeg.HasValue || !double.IsFinite(ceilingPitchDeg.Value))
+        {
+            return HighSearchPitchDeg;
+        }
+        return Math.Round(
+            Math.Clamp(ceilingPitchDeg.Value - CeilingSweepMarginDeg, HighSearchPitchMinDeg, HighSearchPitchMaxDeg),
+            1);
+    }
+
+    public static (double Yaw, double Pitch)[] BuildSweepPoses(double? lastFaceYaw, double? ceilingPitchDeg = null)
     {
         var poses = new List<(double Yaw, double Pitch)>(LowYawBaseOrder.Length + HighYawCentralOrder.Length + 1);
+        double highPitch = ResolveHighSearchPitchDeg(ceilingPitchDeg);
         void AddUniqueLow(double yaw)
         {
             double clamped = Math.Clamp(yaw, -90.0, 90.0);
@@ -285,7 +300,7 @@ internal sealed class IdlePresenceMachine
         }
         foreach (double y in HighYawCentralOrder)
         {
-            poses.Add((y, HighSearchPitchDeg));
+            poses.Add((y, highPitch));
         }
         return poses.ToArray();
     }
@@ -575,6 +590,7 @@ internal sealed class MuseIdlePresenceService : IDisposable
 
     private readonly string _configPath;
     private readonly Action<string>? _log;
+    private readonly Func<double?>? _roomCeilingPitchProvider;
     private readonly object _lock = new();
     private readonly Random _rng = new();
     private readonly IdlePresenceMachine _machine;
@@ -593,10 +609,15 @@ internal sealed class MuseIdlePresenceService : IDisposable
         get { lock (_lock) return _machine.IsPresenceHeld; }
     }
 
-    public MuseIdlePresenceService(string stateDirectory, Action<string>? log = null, DateTime? utcNow = null)
+    public MuseIdlePresenceService(
+        string stateDirectory,
+        Action<string>? log = null,
+        DateTime? utcNow = null,
+        Func<double?>? roomCeilingPitchProvider = null)
     {
         _configPath = Path.Combine(stateDirectory, "idle_presence.json");
         _log = log;
+        _roomCeilingPitchProvider = roomCeilingPitchProvider;
         _machine = new IdlePresenceMachine(IdlePresenceConfig.Default, utcNow);
         LoadFromDisk();
     }
@@ -911,7 +932,8 @@ internal sealed class MuseIdlePresenceService : IDisposable
                         break;
                     }
                     double nextYaw = Math.Clamp(currentYaw + dYaw, MuseFaceFramingController.MinYawDeg, MuseFaceFramingController.MaxYawDeg);
-                    double nextPitch = Math.Clamp(currentPitch + dPitch, MuseFaceFramingController.MinPitchDeg, IdlePresenceMachine.HighSearchPitchDeg);
+                    // Le plafond mémorisé n'est jamais une limite pour suivre quelqu'un debout : autoriser jusqu'à MaxPitchDeg.
+                    double nextPitch = Math.Clamp(currentPitch + dPitch, MuseFaceFramingController.MinPitchDeg, MuseFaceFramingController.MaxPitchDeg);
                     await MoveSlowlyToAsync(nextYaw, nextPitch, maxSpeedDegPerSec: 36.0).ConfigureAwait(false);
                     head.GestureAnchorYawDeg = currentYaw;
                     head.GestureAnchorPitchDeg = currentPitch;
@@ -940,7 +962,12 @@ internal sealed class MuseIdlePresenceService : IDisposable
                 {
                     double? lastYaw;
                     lock (_lock) lastYaw = _machine.LastFaceYaw;
-                    (double Yaw, double Pitch)[] poses = IdlePresenceMachine.BuildSweepPoses(lastYaw);
+                    double? ceilingPitch = _roomCeilingPitchProvider?.Invoke();
+                    double highPitch = IdlePresenceMachine.ResolveHighSearchPitchDeg(ceilingPitch);
+                    (double Yaw, double Pitch)[] poses = IdlePresenceMachine.BuildSweepPoses(lastYaw, ceilingPitch);
+                    _log?.Invoke(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"IdlePresence sweep: poses={poses.Length} highPitch={highPitch:0.#}° ceilingRef={(ceilingPitch.HasValue ? ceilingPitch.Value.ToString("0.#", CultureInfo.InvariantCulture) + "°" : "none")}"));
                     bool first = true;
                     foreach (var (yaw, pitch) in poses)
                     {

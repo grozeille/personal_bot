@@ -355,4 +355,61 @@ public class MuseIdlePresenceTests
         Assert.Equal((IdlePresenceAction.None, "active"),
             machine.TryTriggerFromSound(t1.AddMinutes(10), AllOkGuards()));
     }
+
+    [Fact]
+    public void BuildSweepPoses_UsesCeilingPitchAsReferenceWithMargin()
+    {
+        Assert.Equal(54.0, IdlePresenceMachine.ResolveHighSearchPitchDeg(null));
+        Assert.Equal(54.0, IdlePresenceMachine.ResolveHighSearchPitchDeg(62.0));
+        Assert.Equal(62.0, IdlePresenceMachine.ResolveHighSearchPitchDeg(70.0));
+        Assert.Equal(48.0, IdlePresenceMachine.ResolveHighSearchPitchDeg(50.0)); // clamp min
+        Assert.Equal(68.0, IdlePresenceMachine.ResolveHighSearchPitchDeg(85.0)); // clamp max
+
+        var poses = IdlePresenceMachine.BuildSweepPoses(null, ceilingPitchDeg: 70.0);
+        Assert.Contains((0.0, 62.0), poses);
+        Assert.Contains((-35.0, 62.0), poses);
+        Assert.Contains((35.0, 62.0), poses);
+    }
+
+    [Fact]
+    public void RoomMapStore_PersistsCeilingPitch_WithoutWipingLandmarksOrSummary()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "MuseCeilingTest_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new MuseRoomMapStore(dir);
+            var (saved, _) = store.SaveRoom(
+                "Bureau",
+                new[] { new MuseRoomLandmark { Label = "TV", Camera = "front", Yaw = -30, Pitch = 26 } },
+                summary: "Bureau au sous-sol");
+            Assert.Null(saved.CeilingPitchDeg);
+
+            var updated = store.SetCeilingPitch(64.4);
+            Assert.NotNull(updated);
+            Assert.Equal(64.4, updated!.CeilingPitchDeg);
+            Assert.Single(updated.Landmarks);
+            Assert.Equal("Bureau au sous-sol", updated.Summary);
+
+            // Rechargement depuis disque
+            var reloaded = new MuseRoomMapStore(dir);
+            var cur = reloaded.GetCurrentRoom();
+            Assert.NotNull(cur);
+            Assert.Equal(64.4, cur!.CeilingPitchDeg);
+            Assert.Contains("Plafond ≈ 64°", reloaded.BuildContextSummary());
+            Assert.Contains("pas une limite", reloaded.BuildContextSummary());
+
+            // Mise à jour via SaveRoom sans ceiling_pitch => conserve la valeur mémorisée
+            var (resaved, matched) = reloaded.SaveRoom("Bureau", cur.Landmarks, roomId: cur.Id);
+            Assert.True(matched);
+            Assert.Equal(64.4, resaved.CeilingPitchDeg);
+
+            // Clamping [24, 90]
+            Assert.Equal(90.0, reloaded.SetCeilingPitch(120.0)!.CeilingPitchDeg);
+            Assert.Equal(24.0, reloaded.SetCeilingPitch(5.0)!.CeilingPitchDeg);
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
 }

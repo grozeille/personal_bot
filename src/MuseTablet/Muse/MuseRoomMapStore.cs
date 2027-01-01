@@ -54,6 +54,10 @@ internal sealed class MuseRoomEntry
     [JsonPropertyName("summary")]
     public string? Summary { get; set; }
 
+    [JsonPropertyName("ceiling_pitch")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CeilingPitchDeg { get; set; }
+
     [JsonPropertyName("updated_utc")]
     public DateTime UpdatedUtc { get; set; } = DateTime.UtcNow;
 
@@ -71,6 +75,7 @@ internal sealed class MuseRoomEntry
         Id = Id,
         Name = Name,
         Summary = Summary,
+        CeilingPitchDeg = CeilingPitchDeg,
         UpdatedUtc = UpdatedUtc,
         ReferenceThumbBase64 = ReferenceThumbBase64,
         ReferenceYawThumbs = ReferenceYawThumbs?.Select(t => t.Clone()).ToList(),
@@ -708,7 +713,8 @@ internal sealed class MuseRoomMapStore
         byte[]? referenceThumb32x24 = null,
         string? roomId = null,
         DateTime? utcNowOverride = null,
-        string? summary = null)
+        string? summary = null,
+        double? ceilingPitch = null)
     {
         DateTime nowUtc = utcNowOverride ?? DateTime.UtcNow;
         string cleanName = (roomName ?? "").Trim();
@@ -769,6 +775,12 @@ internal sealed class MuseRoomMapStore
             {
                 existing.Summary = cleanSummary;
             }
+            if (ceilingPitch.HasValue && double.IsFinite(ceilingPitch.Value))
+            {
+                existing.CeilingPitchDeg = Math.Round(
+                    Math.Clamp(ceilingPitch.Value, MinScanPitchDeg, MuseHeadController.MaxPitchDeg),
+                    1);
+            }
             if (effectiveThumb is { Length: ThumbByteCount })
             {
                 existing.ReferenceThumbBase64 = Convert.ToBase64String(effectiveThumb);
@@ -784,6 +796,42 @@ internal sealed class MuseRoomMapStore
             _pendingYawThumbs = null;
             SaveLocked();
             return (existing.Clone(), matchedExisting);
+        }
+    }
+
+    /// <summary>
+    /// Mémorise l'angle de pitch où se trouve le plafond pour la pièce active (ou <paramref name="roomId"/>)
+    /// sans écraser les repères ni le résumé. Repère informatif uniquement : ne limite pas le suivi vers le haut.
+    /// </summary>
+    public MuseRoomEntry? SetCeilingPitch(
+        double ceilingPitchDeg,
+        string? roomId = null,
+        DateTime? utcNowOverride = null)
+    {
+        if (!double.IsFinite(ceilingPitchDeg)) return null;
+        double clamped = Math.Round(
+            Math.Clamp(ceilingPitchDeg, MinScanPitchDeg, MuseHeadController.MaxPitchDeg),
+            1);
+        DateTime nowUtc = utcNowOverride ?? DateTime.UtcNow;
+
+        lock (_lock)
+        {
+            EnsureLoadedLocked();
+            MuseRoomEntry? target = null;
+            if (!string.IsNullOrWhiteSpace(roomId))
+            {
+                target = _data.Rooms.FirstOrDefault(r => string.Equals(r.Id, roomId.Trim(), StringComparison.OrdinalIgnoreCase));
+            }
+            else if (!string.IsNullOrWhiteSpace(_data.CurrentRoomId))
+            {
+                target = _data.Rooms.FirstOrDefault(r => string.Equals(r.Id, _data.CurrentRoomId, StringComparison.OrdinalIgnoreCase));
+            }
+            if (target is null) return null;
+
+            target.CeilingPitchDeg = clamped;
+            target.UpdatedUtc = nowUtc;
+            SaveLocked();
+            return target.Clone();
         }
     }
 
@@ -872,6 +920,10 @@ internal sealed class MuseRoomMapStore
         if (Math.Abs(yawOffset) >= 2.0)
         {
             parts.Add(string.Create(CultureInfo.InvariantCulture, $"Décalage base détecté : {yawOffset:+0.0;-0.0;0.0}° (appliqué automatiquement par room.look_at)"));
+        }
+        if (current.CeilingPitchDeg.HasValue)
+        {
+            parts.Add(string.Create(CultureInfo.InvariantCulture, $"Plafond ≈ {current.CeilingPitchDeg.Value:0}° (repère, pas une limite pour suivre quelqu'un debout)"));
         }
         if (front.Count > 0)
         {
