@@ -220,6 +220,98 @@ internal static class Program
             return;
         }
 
+        if (ReadOption(args, "--test-room-look") is { } lookTargetsRaw)
+        {
+            string logPath = Path.Combine(store.StateDirectory, "room-look-test.log");
+            Directory.CreateDirectory(store.StateDirectory);
+            object logLock = new();
+            File.WriteAllText(logPath, "");
+            void WriteLog(string msg)
+            {
+                string line = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {msg}";
+                Console.WriteLine(line);
+                lock (logLock)
+                {
+                    File.AppendAllText(logPath, line + Environment.NewLine);
+                }
+            }
+
+            double simOffset = 0.0;
+            if (ReadOption(args, "--sim-offset") is { } simRaw
+                && double.TryParse(simRaw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsedSim)
+                && double.IsFinite(parsedSim))
+            {
+                simOffset = parsedSim;
+            }
+            bool captureAfter = args.Contains("--capture-after");
+            bool keepPose = args.Contains("--keep-pose");
+
+            var head = new MuseHeadController();
+            var roomMaps = new MuseRoomMapStore(store.StateDirectory);
+            if (Math.Abs(simOffset) > 0.01)
+            {
+                roomMaps.SetCurrentYawOffset(simOffset);
+            }
+            var tools = new MuseDeviceTools(
+                appsDirectory: Path.Combine(store.StateDirectory, "apps"),
+                headController: head,
+                roomMapStore: roomMaps);
+            tools.DiagnosticLog = WriteLog;
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            try
+            {
+                WriteLog($"START room='{roomMaps.GetCurrentRoom()?.Name}' simOffset={simOffset:+0.0;-0.0;0.0}° targets='{lookTargetsRaw}'");
+                string[] targets = lookTargetsRaw.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                for (int i = 0; i < targets.Length; i++)
+                {
+                    string target = targets[i];
+                    string json = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, object?> { ["landmark"] = target });
+                    using var doc = System.Text.Json.JsonDocument.Parse(json);
+                    var res = tools.TryExecuteAsync("room.look_at", doc.RootElement, cts.Token).GetAwaiter().GetResult();
+                    if (res is not null && res.TryGetValue("payload", out object? pObj) && pObj is Dictionary<string, object?> payload)
+                    {
+                        payload.TryGetValue("message", out object? msgObj);
+                        payload.TryGetValue("yaw", out object? yawObj);
+                        payload.TryGetValue("yaw_offset", out object? offObj);
+                        payload.TryGetValue("visual_adjusted", out object? adjObj);
+                        payload.TryGetValue("visual_fallback", out object? fbObj);
+                        WriteLog($"STEP[{i}] target='{target}' yaw={yawObj} offset={offObj} adjusted={adjObj} fallback={fbObj} msg={msgObj}");
+                    }
+                    else
+                    {
+                        WriteLog($"STEP[{i}] target='{target}' raw={System.Text.Json.JsonSerializer.Serialize(res)}");
+                    }
+
+                    if (captureAfter)
+                    {
+                        Task.Delay(600, cts.Token).GetAwaiter().GetResult();
+                        TabletApp.Vision.CapturedPhoto afterPhoto = TabletApp.Vision.CameraCapture
+                            .CaptureJpegWithInfoAsync(TabletApp.Vision.CameraFacing.Front, maxDimension: 640, quality: 82, ct: cts.Token)
+                            .GetAwaiter().GetResult();
+                        if (afterPhoto.Jpeg.Length > 0)
+                        {
+                            string afterFile = $"room-look-test-{i}-after.jpg";
+                            string? savedAfter = roomMaps.SaveDebugJpeg(afterFile, afterPhoto.Jpeg);
+                            WriteLog($"STEP[{i}] capturedAfter={savedAfter} bytes={afterPhoto.Jpeg.Length}");
+                        }
+                    }
+                }
+
+                if (!keepPose)
+                {
+                    MuseHeadCommandResult restRes = head.SendPoseAsync(0.0, MuseHeadController.ActiveRestPitchDeg, null, cts.Token).GetAwaiter().GetResult();
+                    WriteLog($"REST yaw=0.0° pitch={MuseHeadController.ActiveRestPitchDeg:F1}° connected={restRes.Connected} ({restRes.ReplyOrReason})");
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteLog($"ERROR {ex.GetType().Name}: {ex.Message}");
+                Environment.ExitCode = 1;
+            }
+            return;
+        }
+
         if (ReadOption(args, "--test-wake") is { } pcmPath && File.Exists(pcmPath))
         {
             using var engine = OpenWakeWordEngine.CreateDefault(store.StateDirectory, threshold: wakeThreshold, patience: 3);

@@ -161,6 +161,28 @@ internal static class CameraCapture
 
     private sealed record RawFrame(byte[] BgraPixels, int Width, int Height, double AvgLuma);
 
+    /// <summary>
+    /// Indique si la luminance moyenne d'une frame correspond à une auto-exposition suffisamment
+    /// stabilisée et non cramée (évite de figer la capture sur une frame surexposée en cours de convergence).
+    /// </summary>
+    internal static bool IsExposureConverged(double avgLuma, double? prevLuma, int framesSeen, double elapsedMs)
+    {
+        if (framesSeen < 15 || elapsedMs < 1000.0) return false;
+        if (avgLuma < 15.0) return false;
+        // Scène trop lumineuse / encore en cours de baisse : attend jusqu'au timeout pour laisser l'AE converger.
+        if (avgLuma > 195.0) return false;
+        if (prevLuma.HasValue && Math.Abs(avgLuma - prevLuma.Value) > 3.5) return false;
+        return true;
+    }
+
+    internal static double ScoreExposureBalance(double avgLuma)
+    {
+        // Favorise une luminance moyenne proche du milieu (125), pénalise fortement le noir (< 15) et le cramé (> 200).
+        if (avgLuma < 15.0) return 1000.0 + (15.0 - avgLuma);
+        if (avgLuma > 205.0) return 500.0 + (avgLuma - 205.0) * 5.0;
+        return Math.Abs(avgLuma - 125.0);
+    }
+
     private static async Task<byte[]?> TryCaptureViaFrameReaderAsync(
         MediaCapture capture, int maxDimension, int quality, CancellationToken ct)
     {
@@ -177,6 +199,9 @@ internal static class CameraCapture
         var tcs = new TaskCompletionSource<RawFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
         var started = DateTime.UtcNow;
         int framesSeen = 0;
+        double? prevLuma = null;
+        RawFrame? bestFrame = null;
+        double bestScore = double.MaxValue;
         RawFrame? lastFrame = null;
 
         reader.FrameArrived += (sender, _) =>
@@ -201,19 +226,29 @@ internal static class CameraCapture
             byte[] pixels = new byte[w * h * 4];
             bgra.CopyToBuffer(System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.AsBuffer(pixels));
             double avgLuma = MeasureAverageLuma(pixels);
+            double elapsedMs = (DateTime.UtcNow - started).TotalMilliseconds;
             var raw = new RawFrame(pixels, w, h, avgLuma);
             lastFrame = raw;
 
-            // Laisse l'exposition auto converger (~15 frames ET >= 1000 ms).
-            bool warmedUp = framesSeen >= 15 && (DateTime.UtcNow - started).TotalMilliseconds >= 1000;
-            if (warmedUp && avgLuma >= 15.0)
+            if (framesSeen >= 6)
+            {
+                double score = ScoreExposureBalance(avgLuma);
+                if (bestFrame is null || score < bestScore)
+                {
+                    bestFrame = raw;
+                    bestScore = score;
+                }
+            }
+
+            if (IsExposureConverged(avgLuma, prevLuma, framesSeen, elapsedMs))
             {
                 tcs.TrySetResult(raw);
             }
-            else if (framesSeen >= 45 || (framesSeen >= 20 && (DateTime.UtcNow - started).TotalMilliseconds >= 2200))
+            else if (framesSeen >= 60 || (framesSeen >= 25 && elapsedMs >= 2800.0))
             {
-                tcs.TrySetResult(raw);
+                tcs.TrySetResult(bestFrame ?? raw);
             }
+            prevLuma = avgLuma;
         };
 
         MediaFrameReaderStartStatus status = await reader.StartAsync().AsTask(ct).ConfigureAwait(false);
@@ -226,12 +261,13 @@ internal static class CameraCapture
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            timeout.CancelAfter(TimeSpan.FromSeconds(3.5));
             using var reg = timeout.Token.Register(() =>
             {
-                if (lastFrame is not null)
+                RawFrame? pick = bestFrame ?? lastFrame;
+                if (pick is not null)
                 {
-                    tcs.TrySetResult(lastFrame);
+                    tcs.TrySetResult(pick);
                 }
                 else
                 {
@@ -242,7 +278,7 @@ internal static class CameraCapture
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            chosen = lastFrame;
+            chosen = bestFrame ?? lastFrame;
         }
         finally
         {

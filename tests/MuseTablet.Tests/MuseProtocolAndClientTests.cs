@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using MuseTablet.Muse;
 using MuseTablet.Protocol;
+using SkiaSharp;
 using Xunit;
 
 namespace MuseTablet.Tests;
@@ -2639,6 +2640,617 @@ public sealed class MuseProtocolAndClientTests
         Assert.False(MuseTablet.UI.MuseTabletForm.CanResumeWakeWord(false, true, false, false, false, false));
         Assert.False(MuseTablet.UI.MuseTabletForm.CanResumeWakeWord(true, false, false, false, false, false));
         Assert.False(MuseTablet.UI.MuseTabletForm.CanResumeWakeWord(false, false, false, false, false, true));
+    }
+
+    [Fact]
+    public async Task MuseDockDetector_EvaluatesGravityProjectedPanAndGuardsTransitions()
+    {
+        // Tablette inclinée ~51° (comme la Dell réelle : aX=-0.78, aZ=-0.62)
+        static List<MuseMotionSample> BuildSamples(double wPlus, double wMinus, double wReturn, double baseNoise = 0.2)
+        {
+            var list = new List<MuseMotionSample>();
+            double t = 0.0;
+            const double dt = 0.02;
+            const double gxH = -0.78;
+            const double gzH = -0.62;
+            void AddPhase(int phase, int count, Func<int, double> wFn)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    double w = wFn(i);
+                    list.Add(new MuseMotionSample(t, phase, w * gxH, 0.1, w * gzH, gxH, 0.01, gzH));
+                    t += dt;
+                }
+            }
+            AddPhase(0, 15, i => (i % 2 == 0 ? baseNoise : -baseNoise));
+            AddPhase(1, 25, i => i < 10 ? 0.0 : (i < 22 ? wPlus : 0.0));
+            // Phase 2 avec petit rebond d'inertie qui s'annule en intégrale !
+            AddPhase(2, 30, i => i < 8 ? 0.0 : (i < 20 ? wMinus : (i < 24 ? -wMinus * 0.4 : (i < 28 ? wMinus * 0.4 : 0.0))));
+            AddPhase(3, 25, i => i < 10 ? 0.0 : (i < 22 ? wReturn : 0.0));
+            return list;
+        }
+
+        // 1. Synchrone (+, -, +) avec rebond d'inertie -> Docked=true
+        MuseDockProbeResult ok = MuseDockDetector.EvaluatePanCorrelation(BuildSamples(+18, -32, +18));
+        Assert.True(ok.Docked, ok.Reason);
+        Assert.Equal(MuseDockState.DockedUnknown, ok.State);
+
+        // 2. Polarité inversée (-, +, -) -> aussi acceptée (indépendant orientation pince)
+        MuseDockProbeResult okInv = MuseDockDetector.EvaluatePanCorrelation(BuildSamples(-18, +32, -18));
+        Assert.True(okInv.Docked, okInv.Reason);
+
+        // 3. Tablette immobile (branchée sur un autre chargeur) -> Docked=false
+        MuseDockProbeResult still = MuseDockDetector.EvaluatePanCorrelation(BuildSamples(0.3, -0.3, 0.2));
+        Assert.False(still.Docked);
+
+        // 4. Tablette secouée pendant la référence -> rejet propre
+        MuseDockProbeResult noisy = MuseDockDetector.EvaluatePanCorrelation(BuildSamples(18, -32, 18, baseNoise: 12.0));
+        Assert.False(noisy.Docked);
+
+        // 5. Transitions auto-probe + garde de calme 45s (sans réinitialisation par le poll 5s)
+        var detector = new MuseDockDetector();
+        DateTime t0 = new(2026, 12, 31, 10, 0, 0, DateTimeKind.Utc);
+        detector.NotifyPowerState(pluggedIn: true, t0);
+        Assert.True(detector.HasPendingAutoProbe);
+        Assert.False(detector.ShouldRunAutoProbe(true, false, false, false, false, false, t0.AddSeconds(20), t0));
+        for (int s = 5; s <= 40; s += 5)
+        {
+            detector.NotifyPowerState(pluggedIn: true, t0.AddSeconds(s));
+        }
+        Assert.False(detector.ShouldRunAutoProbe(true, false, false, false, false, false, t0.AddSeconds(40), t0));
+        detector.NotifyPowerState(pluggedIn: true, t0.AddSeconds(45));
+        Assert.True(detector.ShouldRunAutoProbe(true, false, false, false, false, false, t0.AddSeconds(45), t0));
+        Assert.True(detector.ShouldRunAutoProbe(true, false, false, false, false, false, t0.AddSeconds(50), t0));
+        Assert.False(detector.ShouldRunAutoProbe(true, true, false, false, false, false, t0.AddSeconds(50), t0)); // sombre
+        Assert.False(detector.ShouldRunAutoProbe(true, false, false, false, true, false, t0.AddSeconds(50), t0)); // occupé
+
+        // 5b. Après un probe négatif (autre chargeur), rester branché ne ré-arme pas en boucle
+        var stillHead = new MuseHeadController(
+            tcpSender: (_, _, line, _) => line.Contains("\"ping\":1")
+                ? Task.FromResult("""{"ok": true, "pong": true, "state": {"yaw": 0.0, "pitch": 45.0, "roll": 0.0}}""")
+                : Task.FromResult("""{"ok": true}"""),
+            endpointResolver: () => ("127.0.0.1", 9080));
+        var stillSamples = BuildSamples(0.2, -0.2, 0.1);
+        int stillIdx = 0;
+        double stillTime = 0.0;
+        var failRes = await detector.ProbeAsync(
+            stillHead,
+            () => true,
+            () =>
+            {
+                var s = stillSamples[Math.Min(stillIdx++, stillSamples.Count - 1)];
+                stillTime = s.TimeSeconds;
+                return (s.Gx, s.Gy, s.Gz, s.Ax, s.Ay, s.Az);
+            },
+            CancellationToken.None,
+            delayMs: (_, _) => Task.CompletedTask,
+            elapsedSeconds: () => stillTime);
+        Assert.False(failRes.Docked);
+        Assert.False(detector.HasPendingAutoProbe);
+        detector.NotifyPowerState(pluggedIn: true, t0.AddSeconds(60));
+        detector.NotifyPowerState(pluggedIn: true, t0.AddSeconds(120));
+        Assert.False(detector.HasPendingAutoProbe);
+
+        // 5b-bis. UnstableBaseline ré-arme automatiquement jusqu'à MaxUnstableRetries fois (délai 15 s)
+        var unstableDetector = new MuseDockDetector();
+        unstableDetector.NotifyPowerState(pluggedIn: true, t0);
+        var unstableSamples = BuildSamples(18, -32, 18, baseNoise: 14.0);
+        int uIdx = 0; double uTime = 0.0;
+        var uRes1 = await unstableDetector.ProbeAsync(
+            stillHead, () => true, () =>
+            {
+                var s = unstableSamples[Math.Min(uIdx++, unstableSamples.Count - 1)];
+                uTime = s.TimeSeconds;
+                return (s.Gx, s.Gy, s.Gz, s.Ax, s.Ay, s.Az);
+            }, CancellationToken.None, delayMs: (_, _) => Task.CompletedTask, elapsedSeconds: () => uTime);
+        Assert.False(uRes1.Docked);
+        Assert.True(uRes1.UnstableBaseline);
+        Assert.True(unstableDetector.HasPendingAutoProbe); // retry 1 armé
+
+        uIdx = 0; uTime = 0.0;
+        var uRes2 = await unstableDetector.ProbeAsync(
+            stillHead, () => true, () =>
+            {
+                var s = unstableSamples[Math.Min(uIdx++, unstableSamples.Count - 1)];
+                uTime = s.TimeSeconds;
+                return (s.Gx, s.Gy, s.Gz, s.Ax, s.Ay, s.Az);
+            }, CancellationToken.None, delayMs: (_, _) => Task.CompletedTask, elapsedSeconds: () => uTime);
+        Assert.True(uRes2.UnstableBaseline);
+        Assert.True(unstableDetector.HasPendingAutoProbe); // retry 2 armé
+
+        uIdx = 0; uTime = 0.0;
+        var uRes3 = await unstableDetector.ProbeAsync(
+            stillHead, () => true, () =>
+            {
+                var s = unstableSamples[Math.Min(uIdx++, unstableSamples.Count - 1)];
+                uTime = s.TimeSeconds;
+                return (s.Gx, s.Gy, s.Gz, s.Ax, s.Ay, s.Az);
+            }, CancellationToken.None, delayMs: (_, _) => Task.CompletedTask, elapsedSeconds: () => uTime);
+        Assert.True(uRes3.UnstableBaseline);
+        Assert.False(unstableDetector.HasPendingAutoProbe); // max retries atteint -> stop
+
+        // 5c. Après un probe tête injoignable (état Unknown), rester branché ne ré-arme pas en boucle
+        var unreachableDetector = new MuseDockDetector();
+        unreachableDetector.NotifyPowerState(pluggedIn: true, t0);
+        var unreachableHead = new MuseHeadController(
+            tcpSender: (_, _, _, _) => throw new IOException("offline"),
+            endpointResolver: () => ("127.0.0.1", 9080));
+        var unreachableRes = await unreachableDetector.ProbeAsync(
+            unreachableHead,
+            () => true,
+            () => null,
+            CancellationToken.None,
+            delayMs: (_, _) => Task.CompletedTask);
+        Assert.False(unreachableRes.Docked);
+        Assert.Equal(MuseDockState.Unknown, unreachableDetector.State);
+        Assert.False(unreachableDetector.HasPendingAutoProbe);
+        unreachableDetector.NotifyPowerState(pluggedIn: true, t0.AddSeconds(60));
+        Assert.False(unreachableDetector.HasPendingAutoProbe);
+
+        // 5d. Débrancher puis rebrancher ré-arme bien la vérification
+        detector.NotifyPowerState(pluggedIn: false, t0.AddSeconds(130));
+        Assert.Equal(MuseDockState.Detached, detector.State);
+        Assert.False(detector.HasPendingAutoProbe);
+        detector.NotifyPowerState(pluggedIn: true, t0.AddSeconds(135));
+        Assert.True(detector.HasPendingAutoProbe);
+        Assert.False(detector.ShouldRunAutoProbe(true, false, false, false, false, false, t0.AddSeconds(175), t0));
+        Assert.True(detector.ShouldRunAutoProbe(true, false, false, false, false, false, t0.AddSeconds(180), t0));
+
+        // 6. ProbeAsync + tool head.check_dock + dock_state dans head.get_pose
+        var sentYaws = new List<double>();
+        var head = new MuseHeadController(
+            tcpSender: (_, _, line, _) =>
+            {
+                if (line.Contains("\"ping\":1"))
+                {
+                    return Task.FromResult("""{"ok": true, "pong": true, "relaxed": false, "state": {"yaw": 0.0, "pitch": 45.0, "roll": 0.0}, "limits": {"pitch_min": 24.0, "pitch_max": 90.0}}""");
+                }
+                using JsonDocument d = JsonDocument.Parse(line);
+                if (d.RootElement.TryGetProperty("yaw", out JsonElement yEl)) sentYaws.Add(yEl.GetDouble());
+                return Task.FromResult("""{"ok": true}""");
+            },
+            endpointResolver: () => ("127.0.0.1", 9080));
+
+        var synthetic = BuildSamples(+18, -32, +18);
+        int idx = 0;
+        double curTime = 0.0;
+        var tools = new MuseDeviceTools(
+            headController: head,
+            batteryProvider: () => new DeviceBatterySnapshot(true, 100, true, false, false));
+        tools.SetDockIntegration(detector, () =>
+        {
+            var s = synthetic[Math.Min(idx++, synthetic.Count - 1)];
+            return (s.Gx, s.Gy, s.Gz, s.Ax, s.Ay, s.Az);
+        });
+
+        MuseDockProbeResult pRes = await detector.ProbeAsync(
+            head,
+            () => true,
+            () =>
+            {
+                var s = synthetic[Math.Min(idx++, synthetic.Count - 1)];
+                curTime = s.TimeSeconds;
+                return (s.Gx, s.Gy, s.Gz, s.Ax, s.Ay, s.Az);
+            },
+            CancellationToken.None,
+            delayMs: (_, _) => Task.CompletedTask,
+            elapsedSeconds: () => curTime);
+        Assert.Equal(new[] { 4.0, -4.0, 0.0 }, sentYaws);
+        Assert.True(pRes.Docked, pRes.Reason);
+        Assert.Equal(MuseDockState.DockedUnknown, detector.State);
+
+        using JsonDocument emptyDoc = JsonDocument.Parse("{}");
+        var poseRes = await tools.TryExecuteAsync("head.get_pose", emptyDoc.RootElement, CancellationToken.None);
+        var posePayload = Assert.IsType<Dictionary<string, object?>>(poseRes!["payload"]);
+        Assert.Equal("docked_unknown", posePayload["dock_state"]);
+
+        string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r-dock", "gadget-test", "Patate"));
+        Assert.Contains("\"head.check_dock\"", regJson);
+        var store = new MuseCredentialStore(Path.Combine(Path.GetTempPath(), "muse-dock-test-" + Guid.NewGuid().ToString("N")));
+        var link = new MuseLiveLink(store, new MuseApiClient(new HttpClient()), new MuseAvatarSync(store), deviceTools: tools);
+        Assert.Contains("head.check_dock", link.BuildVoiceContextNote(userTranscript: "Est-ce que tu es sur ton support ?"));
+    }
+
+    [Fact]
+    public async Task MuseRoomMapStore_AndRoomScanTools_PersistMosaicAndFilterLocally()
+    {
+        static byte[] MakeSolidJpeg(byte r, byte g, byte b, int w = 640, int h = 480)
+        {
+            using var bmp = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul));
+            using (var c = new SKCanvas(bmp))
+            {
+                c.Clear(new SKColor(r, g, b));
+                using var stripe = new SKPaint { Color = new SKColor((byte)(255 - r), (byte)(g / 2), b) };
+                c.DrawRect(0, h / 2f, w, h / 2f, stripe);
+            }
+            using SKData data = bmp.Encode(SKEncodedImageFormat.Jpeg, 75);
+            return data.ToArray();
+        }
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "muse-room-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            byte[] kitchenRef = MakeSolidJpeg(220, 180, 120);
+            byte[] livingRef = MakeSolidJpeg(30, 60, 140);
+            byte[]? kThumb = MuseRoomMapStore.ComputeThumbnail32x24(kitchenRef);
+            byte[]? lThumb = MuseRoomMapStore.ComputeThumbnail32x24(livingRef);
+            Assert.NotNull(kThumb);
+            Assert.NotNull(lThumb);
+            Assert.Equal(MuseRoomMapStore.ThumbByteCount, kThumb!.Length);
+            Assert.Equal(0.0, MuseRoomMapStore.ComputeThumbnailMeanAbsDiff(kThumb, kThumb));
+            Assert.True(MuseRoomMapStore.ComputeThumbnailMeanAbsDiff(kThumb, lThumb!) > 40.0);
+
+            var roomStore = new MuseRoomMapStore(tempDir);
+            var (savedK, existedK) = roomStore.SaveRoom(
+                "Cuisine",
+                new[] { new MuseRoomLandmark { Label = "Frigo", Camera = "front", Yaw = 0, Pitch = 45, Description = "Grand frigo gris" } },
+                kThumb);
+            Assert.False(existedK);
+            Assert.Equal("Cuisine", savedK.Name);
+            Assert.True(File.Exists(roomStore.FilePath));
+
+            // Rechargement depuis le disque
+            var reloaded = new MuseRoomMapStore(tempDir);
+            var match = reloaded.FindMatchingRoom(kThumb);
+            Assert.NotNull(match);
+            Assert.Equal("Cuisine", match!.Room.Name);
+            Assert.Null(reloaded.FindMatchingRoom(lThumb));
+
+            // Test de la mosaïque 3x2 étiquetée sous 135 Ko
+            var tiles = new List<MuseRoomScanTile>
+            {
+                new("front", -60, 45, "AVANT -60°", MakeSolidJpeg(200, 60, 60)),
+                new("front", 0, 45, "AVANT 0°", kitchenRef),
+                new("front", 60, 45, "AVANT +60°", MakeSolidJpeg(60, 200, 60)),
+                new("back", -60, 45, "ARRIÈRE -60°", MakeSolidJpeg(60, 60, 200)),
+                new("back", 0, 45, "ARRIÈRE 0°", livingRef),
+                new("back", 60, 45, "ARRIÈRE +60°", null), // tuile indisponible -> placeholder propre
+            };
+            byte[] mosaic = MuseRoomMapStore.BuildMosaic3x2Jpeg(tiles);
+            Assert.InRange(mosaic.Length, 1_000, MuseRoomMapStore.MosaicTargetMaxBytes);
+            using (SKBitmap? decodedMosaic = SKBitmap.Decode(mosaic))
+            {
+                Assert.NotNull(decodedMosaic);
+                Assert.True(decodedMosaic!.Width > decodedMosaic.Height);
+            }
+
+            // Test complet Niveau 2 (local) + Niveau 3 (room.scan + room.save_map + room.list)
+            var sentPoses = new List<(double Yaw, double Pitch)>();
+            var head = new MuseHeadController(
+                tcpSender: (_, _, line, _) =>
+                {
+                    if (line.Contains("\"ping\":1"))
+                    {
+                        return Task.FromResult("""{"ok": true, "pong": true, "state": {"yaw": 12.0, "pitch": 48.0, "roll": 0.0}}""");
+                    }
+                    using JsonDocument d = JsonDocument.Parse(line);
+                    double y = d.RootElement.TryGetProperty("yaw", out JsonElement ye) ? ye.GetDouble() : 0.0;
+                    double p = d.RootElement.TryGetProperty("pitch", out JsonElement pe) ? pe.GetDouble() : 45.0;
+                    sentPoses.Add((y, p));
+                    return Task.FromResult("""{"ok": true}""");
+                },
+                endpointResolver: () => ("127.0.0.1", 9080));
+
+            // Démarre en DockedUnknown
+            var dock = new MuseDockDetector();
+            dock.NotifyPowerState(true, DateTime.UtcNow);
+            var validSamples = new List<MuseMotionSample>();
+            double t = 0.0;
+            void AddPh(int ph, int n, Func<int, double> w)
+            {
+                for (int i = 0; i < n; i++) { validSamples.Add(new MuseMotionSample(t, ph, 0, w(i), 0, 0, 1, 0)); t += 0.025; }
+            }
+            AddPh(0, 15, _ => 0.0);
+            AddPh(1, 25, i => i is >= 5 and < 18 ? 18 : 0);
+            AddPh(2, 30, i => i is >= 5 and < 20 ? -32 : 0);
+            AddPh(3, 25, i => i is >= 5 and < 18 ? 18 : 0);
+            int sIdx = 0; double sTime = 0;
+            await dock.ProbeAsync(head, () => true, () =>
+            {
+                var s = validSamples[Math.Min(sIdx++, validSamples.Count - 1)];
+                sTime = s.TimeSeconds;
+                return (s.Gx, s.Gy, s.Gz, s.Ax, s.Ay, s.Az);
+            }, CancellationToken.None, delayMs: (_, _) => Task.CompletedTask, elapsedSeconds: () => sTime);
+            Assert.Equal(MuseDockState.DockedUnknown, dock.State);
+
+            // Niveau 2 : image identique à Cuisine -> DockedMapped sans room.scan !
+            byte[] nextFrontFrame = kitchenRef;
+            var tools = new MuseDeviceTools(
+                headController: head,
+                dockDetector: dock,
+                roomMapStore: reloaded,
+                quickRoomFrameCapturer: (facing, _) => Task.FromResult<byte[]?>(facing == "front" ? nextFrontFrame : livingRef),
+                roomScanDelay: (_, _) => Task.CompletedTask);
+            var refCheckOk = await tools.CheckRoomReferenceAsync(CancellationToken.None);
+            Assert.True(refCheckOk.Checked);
+            Assert.True(refCheckOk.Matched);
+            Assert.Equal("Cuisine", refCheckOk.Room!.Name);
+            Assert.Equal(MuseDockState.DockedMapped, dock.State);
+
+            // Niveau 2 : nouvelle pièce (Salon) -> Matched=false
+            nextFrontFrame = livingRef;
+            var refCheckMiss = await tools.CheckRoomReferenceAsync(CancellationToken.None);
+            Assert.True(refCheckMiss.Checked);
+            Assert.False(refCheckMiss.Matched);
+
+            // Niveau 3 : room.scan avec pitch=10 -> clampé à MinScanPitchDeg (24°), balayage 5×2 (-80/-40/0/+40/+80) et retour à (12, 48)
+            sentPoses.Clear();
+            using JsonDocument scanParams = JsonDocument.Parse("""{"pitch": 10}""");
+            var scanRes = await tools.TryExecuteAsync("room.scan", scanParams.RootElement, CancellationToken.None);
+            Assert.Equal(true, scanRes!["ok"]);
+            var scanPayload = Assert.IsType<Dictionary<string, object?>>(scanRes["payload"]);
+            Assert.Equal(10, scanPayload["captured_tiles"]);
+            Assert.Equal(MuseRoomMapStore.MinScanPitchDeg, scanPayload["pitch"]);
+            Assert.Equal(
+                new[] { (-80.0, 24.0), (-40.0, 24.0), (0.0, 24.0), (40.0, 24.0), (80.0, 24.0), (12.0, 48.0) },
+                sentPoses.ToArray());
+            byte[] scanJpeg = Convert.FromBase64String((string)scanPayload["data_base64"]!);
+            Assert.InRange(scanJpeg.Length, MuseDeviceTools.MinMuseSpilloverJpegBytes, MuseDeviceTools.MaxCameraJpegBytes);
+            string p24Path = reloaded.GetLastScanFilePathForPitch(24.0);
+            Assert.Equal(p24Path, scanPayload["saved_path"]);
+            Assert.True(File.Exists(p24Path));
+            Assert.True(File.Exists(reloaded.LastScanFilePath));
+            Assert.Equal((int)scanPayload["raw_bytes"]!, File.ReadAllBytes(p24Path).Length);
+
+            // Second scan (multi-pitch serpentin) à pitch=45° -> sens inverse (+80 -> -80), puis retour explicite à (0, 45)
+            sentPoses.Clear();
+            var scanSerpentine = await tools.CaptureRoomScanMosaicAsync(
+                45.0,
+                MuseRoomMapStore.HdMosaicTargetMaxBytes,
+                CancellationToken.None,
+                reverseYaw: true,
+                returnToOriginalPose: true,
+                returnYawDeg: 0.0,
+                returnPitchDeg: MuseHeadController.ActiveRestPitchDeg);
+            Assert.NotNull(scanSerpentine);
+            Assert.Equal(45.0, scanSerpentine!.PitchDeg);
+            Assert.Equal(
+                new[] { (80.0, 45.0), (40.0, 45.0), (0.0, 45.0), (-40.0, 45.0), (-80.0, 45.0), (0.0, 45.0) },
+                sentPoses.ToArray());
+            string p45Path = reloaded.GetLastScanFilePathForPitch(45.0);
+            Assert.Equal(p45Path, scanSerpentine.SavedPath);
+            Assert.True(File.Exists(p45Path));
+
+            // room.save_map enregistre le Salon avec summary + la vignette pending du scan et passe en DockedMapped
+            using JsonDocument saveParams = JsonDocument.Parse("""
+            {
+              "room_name": "Salon",
+              "summary": "Pièce lumineuse avec TV murale et canapé gris.",
+              "landmarks": [
+                {"label": "TV murale", "camera": "front", "yaw": 40, "pitch": 26, "description": "TV murale face au canapé"},
+                {"label": "Canapé", "camera": "back", "yaw": 0, "pitch": 26, "description": "Canapé gris"}
+              ]
+            }
+            """);
+            var saveRes = await tools.TryExecuteAsync("room.save_map", saveParams.RootElement, CancellationToken.None);
+            Assert.Equal(true, saveRes!["ok"]);
+            var savePayload = Assert.IsType<Dictionary<string, object?>>(saveRes["payload"]);
+            Assert.Equal("Salon", savePayload["room_name"]);
+            Assert.Equal("Pièce lumineuse avec TV murale et canapé gris.", savePayload["summary"]);
+            Assert.Equal(false, savePayload["matched_existing"]);
+            Assert.Equal(2, savePayload["landmarks_count"]);
+            Assert.Equal("docked_mapped", savePayload["dock_state"]);
+
+            // room.look_at sur un repère devant ("télé" -> synonyme TV murale) : envoie les coordonnées ABSOLUES (40, 26)
+            sentPoses.Clear();
+            using JsonDocument lookFrontParams = JsonDocument.Parse("""{"landmark": "télé"}""");
+            var lookFrontRes = await tools.TryExecuteAsync("room.look_at", lookFrontParams.RootElement, CancellationToken.None);
+            Assert.Equal(true, lookFrontRes!["ok"]);
+            var lookFrontPayload = Assert.IsType<Dictionary<string, object?>>(lookFrontRes["payload"]);
+            Assert.Equal(true, lookFrontPayload["found"]);
+            Assert.Equal(false, lookFrontPayload["behind"]);
+            Assert.Equal("TV murale", lookFrontPayload["landmark"]);
+            Assert.Equal(new[] { (40.0, 26.0) }, sentPoses.ToArray());
+
+            // room.look_at sur un repère derrière (caméra back) : behind=true et ZÉRO mouvement servo
+            sentPoses.Clear();
+            using JsonDocument lookBackParams = JsonDocument.Parse("""{"landmark": "canape"}""");
+            var lookBackRes = await tools.TryExecuteAsync("room.look_at", lookBackParams.RootElement, CancellationToken.None);
+            Assert.Equal(true, lookBackRes!["ok"]);
+            var lookBackPayload = Assert.IsType<Dictionary<string, object?>>(lookBackRes["payload"]);
+            Assert.Equal(true, lookBackPayload["found"]);
+            Assert.Equal(true, lookBackPayload["behind"]);
+            Assert.Empty(sentPoses);
+
+            // room.list retourne Cuisine + Salon
+            using JsonDocument emptyDoc = JsonDocument.Parse("{}");
+            var listRes = await tools.TryExecuteAsync("room.list", emptyDoc.RootElement, CancellationToken.None);
+            Assert.Equal(true, listRes!["ok"]);
+            var listPayload = Assert.IsType<Dictionary<string, object?>>(listRes["payload"]);
+            Assert.Equal("Salon", listPayload["current_room_name"]);
+            Assert.Equal("Pièce lumineuse avec TV murale et canapé gris.", listPayload["current_room_summary"]);
+
+            // Registration & routing Progressive Disclosure + injection contexte pièce sur mot de repère
+            string regJson = JsonSerializer.Serialize(MuseLiveLink.BuildRegisterMessage("r-room", "gadget-test", "Patate"));
+            Assert.Contains("\"room.scan\"", regJson);
+            Assert.Contains("\"room.save_map\"", regJson);
+            Assert.Contains("\"room.list\"", regJson);
+            Assert.Contains("\"room.look_at\"", regJson);
+
+            var store = new MuseCredentialStore(tempDir);
+            var link = new MuseLiveLink(store, new MuseApiClient(new HttpClient()), new MuseAvatarSync(store), deviceTools: tools);
+            string ctx = link.BuildVoiceContextNote(userTranscript: "Où es-tu ? Tu peux scanner la pièce ?");
+            Assert.Contains("room.scan", ctx);
+            Assert.Contains("room.save_map", ctx);
+            Assert.Contains("room.look_at", ctx);
+
+            string lookCtx = link.BuildVoiceContextNote(userTranscript: "Regarde la télé !");
+            Assert.Contains("Pièce actuelle : Salon", lookCtx);
+            Assert.Contains("TV murale", lookCtx);
+            Assert.Contains("Canapé", lookCtx);
+
+            string unrelatedCtx = link.BuildVoiceContextNote(userTranscript: "Quelle heure est-il ?");
+            Assert.DoesNotContain("Pièce actuelle :", unrelatedCtx);
+
+            // Garde d'auto-exposition (évite les tuiles surexposées en cours de convergence AE)
+            Assert.False(TabletApp.Vision.CameraCapture.IsExposureConverged(235.0, 236.0, 20, 1200.0));
+            Assert.False(TabletApp.Vision.CameraCapture.IsExposureConverged(150.0, 165.0, 20, 1200.0));
+            Assert.True(TabletApp.Vision.CameraCapture.IsExposureConverged(132.0, 134.0, 20, 1200.0));
+            Assert.True(TabletApp.Vision.CameraCapture.ScoreExposureBalance(130.0) < TabletApp.Vision.CameraCapture.ScoreExposureBalance(240.0));
+            Assert.True(TabletApp.Vision.CameraCapture.ScoreExposureBalance(130.0) < TabletApp.Vision.CameraCapture.ScoreExposureBalance(5.0));
+
+            // Décalage horizontal Δyaw via bande panoramique 5 vignettes (robuste à un écart d'éclairage)
+            // Convention géométrique réelle de la caméra avant : bord gauche (x=0) = centerYaw + 30°, bord droit = centerYaw - 30°.
+            static byte[] MakeWorldSliceThumb(double centerYaw, int brightnessShift = 0)
+            {
+                byte[] gray = new byte[MuseRoomMapStore.ThumbByteCount];
+                for (int y = 0; y < MuseRoomMapStore.ThumbHeight; y++)
+                {
+                    for (int x = 0; x < MuseRoomMapStore.ThumbWidth; x++)
+                    {
+                        double worldYaw = centerYaw + 30.0 - (x / (double)(MuseRoomMapStore.ThumbWidth - 1)) * 60.0;
+                        // Motif unique et non périodique sur [-110°, +110°] (simule fenêtre / poteau / TV distincts)
+                        double win = Math.Exp(-Math.Pow((worldYaw + 70.0) / 14.0, 2)) * 90.0;
+                        double tv = Math.Exp(-Math.Pow((worldYaw - 45.0) / 12.0, 2)) * (y > 10 ? 85.0 : -45.0);
+                        double post = Math.Exp(-Math.Pow((worldYaw - 5.0) / 7.0, 2)) * -70.0;
+                        double slope = (worldYaw / 110.0) * (y < 12 ? 35.0 : -35.0);
+                        double sig = 125.0 + win + tv + post + slope;
+                        gray[y * MuseRoomMapStore.ThumbWidth + x] = (byte)Math.Clamp((int)Math.Round(sig + brightnessShift), 0, 255);
+                    }
+                }
+                return gray;
+            }
+
+            var refStrip = MuseRoomMapStore.ScanYawAngles
+                .Select(y => (y, MakeWorldSliceThumb(y)))
+                .ToList();
+            byte[] shiftedProbe = MakeWorldSliceThumb(+40.0, brightnessShift: +20); // base pivotée de +40° + lumière +20
+            var stripMatch = MuseRoomMapStore.FindBestYawOffsetInStrip(shiftedProbe, refStrip);
+            Assert.NotNull(stripMatch);
+            Assert.InRange(stripMatch!.Value.MatchedScanYawDeg, 35.0, 45.0);
+
+            // Stockage 5 vignettes + room.recenter + compensation automatique dans room.look_at
+            static byte[] ThumbToJpeg(byte[] gray)
+            {
+                using var bmp = new SKBitmap(new SKImageInfo(MuseRoomMapStore.ThumbWidth, MuseRoomMapStore.ThumbHeight, SKColorType.Bgra8888, SKAlphaType.Premul));
+                for (int y = 0; y < MuseRoomMapStore.ThumbHeight; y++)
+                {
+                    for (int x = 0; x < MuseRoomMapStore.ThumbWidth; x++)
+                    {
+                        byte g = gray[y * MuseRoomMapStore.ThumbWidth + x];
+                        bmp.SetPixel(x, y, new SKColor(g, g, g));
+                    }
+                }
+                using SKData d = bmp.Encode(SKEncodedImageFormat.Jpeg, 95);
+                return d.ToArray();
+            }
+
+            var offsetStore = new MuseRoomMapStore(Path.Combine(tempDir, "offset"));
+            offsetStore.SetPendingYawThumbs(refStrip);
+            offsetStore.SaveRoom(
+                "Bureau",
+                new[]
+                {
+                    new MuseRoomLandmark { Label = "TV", Camera = "front", Yaw = 40, Pitch = 26 },
+                    new MuseRoomLandmark { Label = "Fenêtre", Camera = "front", Yaw = -80, Pitch = 26 },
+                },
+                MakeWorldSliceThumb(0.0));
+
+            byte[] shiftedProbeJpeg = ThumbToJpeg(shiftedProbe);
+            var offsetTools = new MuseDeviceTools(
+                headController: head,
+                dockDetector: dock,
+                roomMapStore: offsetStore,
+                quickRoomFrameCapturer: (_, _) => Task.FromResult<byte[]?>(shiftedProbeJpeg),
+                roomScanDelay: (_, _) => Task.CompletedTask);
+
+            var recenterRes = await offsetTools.TryExecuteAsync("room.recenter", emptyDoc.RootElement, CancellationToken.None);
+            Assert.Equal(true, recenterRes!["ok"]);
+            var recenterPayload = Assert.IsType<Dictionary<string, object?>>(recenterRes["payload"]);
+            Assert.Equal(true, recenterPayload["matched"]);
+            Assert.InRange(offsetStore.CurrentYawOffsetDeg, -45.0, -35.0);
+
+            // Regarder la TV (enregistrée à +40°) compense le pivot de ~-40° -> vise ~0° !
+            sentPoses.Clear();
+            using JsonDocument lookTvParams = JsonDocument.Parse("""{"landmark": "TV"}""");
+            var lookTvRes = await offsetTools.TryExecuteAsync("room.look_at", lookTvParams.RootElement, CancellationToken.None);
+            Assert.Equal(true, lookTvRes!["ok"]);
+            Assert.InRange(sentPoses[0].Yaw, -5.0, 5.0);
+            Assert.Equal(26.0, sentPoses[0].Pitch);
+
+            // Regarder la Fenêtre (enregistrée à -80°) sort de [-85, +85] après ~-40° -> out_of_range=true !
+            sentPoses.Clear();
+            using JsonDocument lookWinParams = JsonDocument.Parse("""{"landmark": "Fenêtre"}""");
+            var lookWinRes = await offsetTools.TryExecuteAsync("room.look_at", lookWinParams.RootElement, CancellationToken.None);
+            var lookWinPayload = Assert.IsType<Dictionary<string, object?>>(lookWinRes!["payload"]);
+            Assert.Equal(true, lookWinPayload["out_of_range"]);
+            Assert.Empty(sentPoses);
+
+            // Auto-correction naturelle post-mouvement dans room.look_at :
+            // sans appeler room.recenter, la base est pivotée de +25° (donc à yaw=+40° on voit +65°),
+            // room.look_at("TV") vise 40°, voit 65°, déduit offset=-25° et se réajuste vers ~15° !
+            var naturalStore = new MuseRoomMapStore(Path.Combine(tempDir, "natural"));
+            naturalStore.SetPendingYawThumbs(refStrip);
+            naturalStore.SaveRoom(
+                "Bureau",
+                new[] { new MuseRoomLandmark { Label = "TV", Camera = "front", Yaw = 40, Pitch = 26 } },
+                MakeWorldSliceThumb(0.0));
+            byte[] wrongViewAt65Jpeg = ThumbToJpeg(MakeWorldSliceThumb(+65.0));
+            var naturalTools = new MuseDeviceTools(
+                headController: head,
+                dockDetector: dock,
+                roomMapStore: naturalStore,
+                quickRoomFrameCapturer: (_, _) => Task.FromResult<byte[]?>(wrongViewAt65Jpeg),
+                roomScanDelay: (_, _) => Task.CompletedTask);
+            sentPoses.Clear();
+            var natRes = await naturalTools.TryExecuteAsync("room.look_at", lookTvParams.RootElement, CancellationToken.None);
+            var natPayload = Assert.IsType<Dictionary<string, object?>>(natRes!["payload"]);
+            Assert.Equal(true, natPayload["visual_adjusted"]);
+            Assert.Equal(2, sentPoses.Count);
+            Assert.Equal((40.0, 26.0), sentPoses[0]); // 1er regard vers l'ancienne position
+            Assert.InRange(sentPoses[1].Yaw, 10.0, 20.0); // réajustement vers 40 - 25 = 15° !
+            Assert.InRange(naturalStore.CurrentYawOffsetDeg, -30.0, -20.0);
+            Assert.Equal(false, natPayload["visual_fallback"]); // recalage local réussi -> 0 photo envoyée (0 token IA)
+
+            // Cas bord de bande : repère enregistré à +80° (ex. TV), base pivotée de +15° -> à yaw=+80° on voit +95° (au-delà du centre +80°).
+            var edgeStore = new MuseRoomMapStore(Path.Combine(tempDir, "edge"));
+            edgeStore.SetPendingYawThumbs(refStrip);
+            edgeStore.SaveRoom(
+                "Bureau",
+                new[] { new MuseRoomLandmark { Label = "TV", Camera = "front", Yaw = 80, Pitch = 26 } },
+                MakeWorldSliceThumb(0.0));
+            byte[] edgeViewAt95Jpeg = ThumbToJpeg(MakeWorldSliceThumb(+95.0));
+            var edgeTools = new MuseDeviceTools(
+                headController: head,
+                dockDetector: dock,
+                roomMapStore: edgeStore,
+                quickRoomFrameCapturer: (_, _) => Task.FromResult<byte[]?>(edgeViewAt95Jpeg),
+                roomScanDelay: (_, _) => Task.CompletedTask);
+            sentPoses.Clear();
+            var edgeRes = await edgeTools.TryExecuteAsync("room.look_at", lookTvParams.RootElement, CancellationToken.None);
+            var edgePayload = Assert.IsType<Dictionary<string, object?>>(edgeRes!["payload"]);
+            Assert.Equal(true, edgePayload["visual_adjusted"]);
+            Assert.Equal(false, edgePayload["visual_fallback"]);
+            Assert.Equal(2, sentPoses.Count);
+            Assert.Equal((80.0, 26.0), sentPoses[0]);
+            Assert.InRange(sentPoses[1].Yaw, 60.0, 70.0); // 80 - 15 = ~65° !
+            Assert.InRange(edgeStore.CurrentYawOffsetDeg, -20.0, -10.0);
+
+            // Repli photo automatique si le recalage local 32x24 échoue (ex. scène masquée / très différente)
+            byte[] unknownSceneJpeg = MakeSolidJpeg(10, 10, 10);
+            var fallbackTools = new MuseDeviceTools(
+                headController: head,
+                dockDetector: dock,
+                roomMapStore: naturalStore,
+                quickRoomFrameCapturer: (_, _) => Task.FromResult<byte[]?>(unknownSceneJpeg),
+                roomScanDelay: (_, _) => Task.CompletedTask);
+            var fbRes = await fallbackTools.TryExecuteAsync("room.look_at", lookTvParams.RootElement, CancellationToken.None);
+            var fbPayload = Assert.IsType<Dictionary<string, object?>>(fbRes!["payload"]);
+            Assert.Equal(true, fbPayload["visual_fallback"]);
+            Assert.Equal("jpeg-base64", fbPayload["format"]);
+            string fbJson = JsonSerializer.Serialize(fbPayload);
+            Assert.True(fbJson.IndexOf("\"hint\"", StringComparison.Ordinal) > 0);
+            Assert.True(fbJson.IndexOf("\"hint\"", StringComparison.Ordinal) < fbJson.IndexOf("\"data_base64\"", StringComparison.Ordinal));
+            Assert.True(fbJson.IndexOf("\"capture_id\"", StringComparison.Ordinal) < fbJson.IndexOf("\"data_base64\"", StringComparison.Ordinal));
+            byte[] fbJpeg = Convert.FromBase64String((string)fbPayload["data_base64"]!);
+            Assert.InRange(fbJpeg.Length, MuseDeviceTools.MinMuseSpilloverJpegBytes, MuseDeviceTools.MaxCameraJpegBytes);
+
+            Assert.Contains("\"room.recenter\"", regJson);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
     }
 
     [Fact]

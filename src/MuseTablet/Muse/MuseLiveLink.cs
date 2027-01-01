@@ -248,6 +248,22 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     parts.Add($"[{tvSummary}]");
                 }
             }
+            if (_tools.DockDetector.IsDocked
+                && (normUt.Contains("regard", StringComparison.Ordinal)
+                    || normUt.Contains("tourne", StringComparison.Ordinal)
+                    || normUt.Contains("montre", StringComparison.Ordinal)
+                    || normUt.Contains("decri", StringComparison.Ordinal)
+                    || normUt.Contains("piece", StringComparison.Ordinal)
+                    || normUt.Contains("ou est", StringComparison.Ordinal)
+                    || normUt.Contains("ou es", StringComparison.Ordinal)
+                    || _tools.RoomMaps.TranscriptMentionsCurrentRoomLandmark(userTranscript)))
+            {
+                string? roomSummary = _tools.RoomMaps.BuildContextSummary();
+                if (!string.IsNullOrWhiteSpace(roomSummary))
+                {
+                    parts.Add($"[{roomSummary}]");
+                }
+            }
         }
 
         parts.Add("[Confidentialité : n'accède JAMAIS aux mails ni au calendrier/agenda, SAUF pour l'école et le service de garde.]");
@@ -324,14 +340,29 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`tv.now_playing(device?)`/`launch_app(device, app)`/`launch_show(device, url, platform?, title?)` (Google TV)");
         }
 
-        if (HasWordPrefix(words, "boug", "tourn", "pench", "hoch", "secou", "visag", "grimac", "prout", "bruit", "regard", "dorm", "dodo", "reveill", "posit", "angl", "inclin", "orient", "moteur", "servo")
-            || HasExactWord(words, "tete", "gauche", "droite", "face", "pete", "peter", "pet", "son", "sons", "dors", "nuit", "pan", "tilt", "pitch", "yaw"))
+        if (HasWordPrefix(words, "boug", "tourn", "pench", "hoch", "secou", "visag", "grimac", "prout", "bruit", "regard", "dorm", "dodo", "reveill", "posit", "angl", "inclin", "orient", "moteur", "servo", "support", "socl", "dock", "attach", "detach")
+            || HasExactWord(words, "tete", "gauche", "droite", "face", "pete", "peter", "pet", "son", "sons", "dors", "nuit", "pan", "tilt", "pitch", "yaw", "bras", "base"))
         {
             hints.Add(
                 "`head.look_at_face()` (OBLIGATOIRE pour « regarde-moi » / « tourne-toi vers moi » / « trouve mon visage » : tourne Pan+Tilt vers le visage SANS prendre de photo — n'appelle JAMAIS `camera.capture` pour ça), " +
-                "`head.get_pose()` (OBLIGATOIRE pour connaître la position actuelle des moteurs pan/yaw et tilt/pitch, les limites et si les moteurs sont coupés), " +
+                "`head.get_pose()` (position actuelle des moteurs pan/yaw et tilt/pitch, limites, relaxed, dock_state), " +
+                "`head.check_dock()` (vérifie via un micro-pan ±4° + gyroscope si la tablette est fixée sur son bras motorisé), " +
                 "`head.move(yaw?, pitch?, roll?)` / `head.gesture(gesture)` (OBLIGATOIRE dès qu'on demande de bouger la tête ; `nod_yes` et `shake_no` font déjà 2 mouvements en UN SEUL appel — ne les appelle JAMAIS deux fois ; éveillée, Patate garde sa dernière pose pan/tilt ; repos actif par défaut = pitch +45, dors -> head.gesture sleep, réveille-toi -> wake_up, regarder à gauche/droite = head.move yaw seul, le pitch actuel est conservé automatiquement), " +
                 "`face.set_expression(emotion)`, `sound.play(sound=\"prout\")` (vrai WAV, jamais imité à la bouche)");
+        }
+
+        if (HasWordPrefix(words, "piec", "salon", "chambr", "cuisin", "bureau", "cartograph", "reper", "scanner")
+            || HasExactWord(words, "scan", "endroit", "maison")
+            || norm.Contains("ou es tu", StringComparison.Ordinal)
+            || norm.Contains("ou suis", StringComparison.Ordinal)
+            || norm.Contains("sais ou", StringComparison.Ordinal))
+        {
+            hints.Add(
+                "`room.look_at(landmark)` (OBLIGATOIRE pour regarder un objet/repère connu de la pièce : applique le décalage base Δyaw et les coordonnées absolues de rooms.json ; si le retour indique `visual_fallback=true`, lis la photo jointe via `capture_id` et appelle `head.move` pour recadrer si le repère est décalé ou absent), " +
+                "`room.recenter()` (recalibre localement le décalage Δyaw si la tablette a été décalée sur le bureau, 0 token IA), " +
+                "`room.scan(pitch?)` (scan panoramique 5x2 avant+arrière en mosaïque JPEG étiquetée), " +
+                "`room.save_map(room_name?, room_id?, summary?, landmarks)` (enregistre la pièce, son résumé et ses repères dans rooms.json), " +
+                "`room.list()` (pièces connues, résumé et repères)");
         }
 
         if (HasWordPrefix(words, "batteri", "charg", "pourcent", "autonomi", "branch", "debranch", "secteur")
@@ -751,6 +782,79 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         }
         _personaHintSent = true;
         Log($"/chat/stream ({tag}, voice={voiceOutput}) OK HTTP {reply.Status}");
+
+        if (_sideChatMissing)
+        {
+            _sideChatMissing = false;
+            try { _subscribeWake.Release(); } catch (SemaphoreFullException) { }
+        }
+    }
+
+    /// <summary>
+    /// Envoie une ou plusieurs mosaïques panoramiques haute définition en pièces jointes via `POST /chat/stream`
+    /// (contourne la limite stricte de 256 Ko de `/api/gadget/control`).
+    /// </summary>
+    public async Task SendRoomScanMosaicsAsync(
+        IReadOnlyList<(byte[] JpegBytes, string Filename)> mosaics,
+        string directive,
+        bool voiceOutput = false,
+        CancellationToken ct = default)
+    {
+        if (mosaics is null || mosaics.Count == 0) throw new ArgumentException("Aucune mosaïque.", nameof(mosaics));
+        MuseNoiseSession session = _session ?? throw new InvalidOperationException("Session Muse non connectée.");
+
+        string contextNote = BuildVoiceContextNote(userTranscript: directive);
+        string msg = $"{contextNote}\n[Cartographie de la pièce — {mosaics.Count} mosaïque(s) HD jointe(s)]\n{directive.Trim()}";
+
+        var items = new List<object>(1 + mosaics.Count)
+        {
+            new { type = "text", text = msg },
+        };
+        foreach (var (jpeg, filename) in mosaics)
+        {
+            if (jpeg is not { Length: > 0 }) continue;
+            items.Add(new
+            {
+                type = "image",
+                mime_type = "image/jpeg",
+                filename,
+                data_base64 = Convert.ToBase64String(jpeg),
+            });
+        }
+
+        var payload = new Dictionary<string, object?>
+        {
+            ["message"] = msg,
+            ["device_id"] = !string.IsNullOrEmpty(_deviceId) ? _deviceId : _store.ResolveDeviceId(),
+            ["output_modality"] = voiceOutput ? "voice" : "text",
+            ["device"] = "mcu-wearable",
+            ["items"] = items,
+        };
+        if (!string.IsNullOrWhiteSpace(_sideChatSessionId))
+        {
+            payload["session_id"] = _sideChatSessionId;
+        }
+
+        if (voiceOutput)
+        {
+            lock (_seenLock) _recentReplyTexts.Clear();
+        }
+
+        MuseHttpReply reply = await session.RequestAsync(
+            "POST",
+            "/chat/stream",
+            JsonSerializer.SerializeToUtf8Bytes(payload),
+            MuseServiceType.ServiceDaemon,
+            new[] { new MuseHeader("Content-Type", "application/json") },
+            ct).ConfigureAwait(false);
+
+        if (!reply.IsSuccess)
+        {
+            Log($"/chat/stream (room-scan-hd) FAILED HTTP {reply.Status}: {reply.BodyText}");
+            throw new IOException($"Muse /chat/stream (room-scan-hd) refusé (HTTP {reply.Status}).");
+        }
+        _personaHintSent = true;
+        Log($"/chat/stream (room-scan-hd, count={mosaics.Count}, voice={voiceOutput}) OK HTTP {reply.Status}");
 
         if (_sideChatMissing)
         {
@@ -2370,10 +2474,69 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["head.get_pose"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Read the current motorized robot head position (pan/yaw, tilt/pitch, roll in degrees, offset from active rest +45°, axis limits, and whether motors are relaxed/off in sleep mode). Safe read-only query.",
+                        ["description"] = "Read the current motorized robot head position (pan/yaw, tilt/pitch, roll in degrees, offset from active rest +45°, axis limits, relaxed/off state, and dock_state). Safe read-only query.",
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 5000,
+                    },
+                    ["head.check_dock"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Check whether the tablet is physically attached to its motorized arm using a quick ±4° micro-pan correlated with the tablet's 60 Hz gyroscope (requires AC power). Updates dock_state ('docked_unknown', 'docked_mapped', or 'detached').",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 10000,
+                    },
+                    ["room.scan"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Sweep the motorized head across 5 yaw angles (-80°, -40°, 0°, +40°, +80°) at a safe pitch (>= +24°, default +26° horizon), capture front and back 640x480 frames (10 tiles), and return ONE labeled 5x2 panoramic mosaic JPEG. Run pitch=26 for horizon/walls/furniture and pitch=45 for ceiling/desk, then call room.save_map(room_name?, landmarks).",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["pitch"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Safe tilt/pitch in degrees (clamped to [24, 80], default 26 for horizon; use 45 for ceiling/desk)." },
+                        },
+                        ["timeout_ms"] = 45000,
+                    },
+                    ["room.save_map"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Persist a mapped room, its short summary, and its visible landmarks into local rooms.json (along with the cached 32x24 reference thumbnail from the last room check/scan), and mark dock_state='docked_mapped'.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["landmarks"] = new Dictionary<string, object?> { ["type"] = "array", ["description"] = "Array of landmarks: {label, camera ('front'|'back'), yaw, pitch, description}." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["room_name"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Human-readable room name (e.g. 'Cuisine', 'Salon'). Optional if unknown." },
+                            ["room_id"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Existing room id to update silently." },
+                            ["summary"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Short 1-sentence description of the room layout and atmosphere." },
+                        },
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["room.list"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "List all mapped rooms saved locally in rooms.json along with the current room, summary, landmarks, and dock_state.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["room.look_at"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Turn the motorized robot head directly to a mapped landmark in the current room using its exact absolute (yaw, pitch) coordinates from rooms.json plus any detected base yaw offset (safe >= +24°). Verifies alignment locally (0 AI tokens); if local verification is uncertain (visual_fallback=true, or return_photo=true), attaches a verification JPEG (capture_id + data_base64) — inspect it and silently fine-tune with head.move if the landmark is off-center or missing (never show it with ui.show_image). Returns behind=true without moving if the landmark is behind the tablet (back camera).",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["landmark"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Name or keyword of the landmark (e.g. 'TV', 'fenêtre', 'plante', 'foyer')." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["return_photo"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "If true, always attach the quick verification JPEG even when local alignment succeeds. Default false." },
+                        },
+                        ["timeout_ms"] = 12000,
+                    },
+                    ["room.recenter"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Quickly recalibrate the base horizontal yaw offset (Δyaw) against the stored panoramic reference strip using 1 front frame at pitch=26° (local, zero AI vision tokens). Use if the tablet was slightly rotated/shifted on the desk.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 8000,
                     },
                     ["conversation.stop"] = new Dictionary<string, object?>
                     {

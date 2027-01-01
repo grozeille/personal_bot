@@ -16,8 +16,13 @@ internal sealed class MuseTabletSensors : IDisposable
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private readonly Queue<TimeSpan> _shakeHits = new();
     private Accelerometer? _accel;
+    private Gyrometer? _gyro;
     private SimpleOrientationSensor? _orient;
     private LightSensor? _light;
+    private readonly object _motionLock = new();
+    private double _lastGx, _lastGy, _lastGz;
+    private double _lastAx, _lastAy, _lastAz;
+    private bool _hasAccelSample;
     private bool _gInit;
     private double _gx, _gy, _gz;
     private TimeSpan _lastShake = TimeSpan.MinValue;
@@ -44,6 +49,12 @@ internal sealed class MuseTabletSensors : IDisposable
             }
         }
         catch { _accel = null; }
+
+        try
+        {
+            _gyro = Gyrometer.GetDefault();
+        }
+        catch { _gyro = null; }
 
         try
         {
@@ -127,9 +138,54 @@ internal sealed class MuseTabletSensors : IDisposable
         FeedLightLux(args.Reading.IlluminanceInLux, _clock.Elapsed);
     }
 
+    public (double Gx, double Gy, double Gz, double Ax, double Ay, double Az)? ReadMotionSnapshot()
+    {
+        if (_gyro is null || _accel is null) return null;
+        try
+        {
+            GyrometerReading? g = _gyro.GetCurrentReading();
+            AccelerometerReading? a = _accel.GetCurrentReading();
+            if (g is not null)
+            {
+                lock (_motionLock)
+                {
+                    _lastGx = g.AngularVelocityX;
+                    _lastGy = g.AngularVelocityY;
+                    _lastGz = g.AngularVelocityZ;
+                }
+            }
+            if (a is not null)
+            {
+                lock (_motionLock)
+                {
+                    _lastAx = a.AccelerationX;
+                    _lastAy = a.AccelerationY;
+                    _lastAz = a.AccelerationZ;
+                    _hasAccelSample = true;
+                }
+            }
+            lock (_motionLock)
+            {
+                if (!_hasAccelSample || g is null) return null;
+                return (_lastGx, _lastGy, _lastGz, _lastAx, _lastAy, _lastAz);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private void OnAccelReading(Accelerometer sender, AccelerometerReadingChangedEventArgs args)
     {
         var r = args.Reading;
+        lock (_motionLock)
+        {
+            _lastAx = r.AccelerationX;
+            _lastAy = r.AccelerationY;
+            _lastAz = r.AccelerationZ;
+            _hasAccelSample = true;
+        }
         TimeSpan now = _clock.Elapsed;
         if (!_gInit)
         {
@@ -179,6 +235,7 @@ internal sealed class MuseTabletSensors : IDisposable
             _accel.ReadingChanged -= OnAccelReading;
             _accel = null;
         }
+        _gyro = null;
         if (_orient is not null)
         {
             _orient.OrientationChanged -= OnOrientationChanged;

@@ -155,6 +155,9 @@ internal sealed class MuseTabletForm : Form
     internal static readonly TimeSpan ExtendedInactivityTimeout = TimeSpan.FromMinutes(30);
     private int _updateCheckInProgress;
     private int _updateApplyInProgress;
+    private readonly MuseDockDetector _dockDetector = new();
+    private readonly MuseRoomMapStore _roomMapStore = new();
+    private int _roomScanPromptedForDock;
     private PowerLineStatus? _lastPowerLine;
     private bool _lowBatteryNotified;
     private bool _lowBatteryMuseNotified;
@@ -548,6 +551,12 @@ internal sealed class MuseTabletForm : Form
 
         _sensors.Shaken += () => Ui(() =>
         {
+            _dockDetector.MarkDetached("shaken");
+            Interlocked.Exchange(ref _roomScanPromptedForDock, 0);
+            if (SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online)
+            {
+                _dockDetector.ArmReverify(DateTime.UtcNow);
+            }
             _renderer.TriggerShake(_clock.Elapsed);
             PlayLocalSoundEffect("oops");
         });
@@ -562,6 +571,8 @@ internal sealed class MuseTabletForm : Form
             _renderer.SetFaceDown(down, _clock.Elapsed);
             if (down)
             {
+                _dockDetector.MarkDetached("face_down");
+                Interlocked.Exchange(ref _roomScanPromptedForDock, 0);
                 _wakeListener?.Pause();
                 InterruptSpeech();
                 _recordCts?.Cancel();
@@ -744,6 +755,9 @@ internal sealed class MuseTabletForm : Form
             requestedVmId: _requestedVmId,
             sideChatSessionId: _sideChatSessionId,
             displayName: "MuseTablet");
+        link.DeviceTools.SetDockIntegration(_dockDetector, _sensors.ReadMotionSnapshot);
+        link.DeviceTools.SetRoomMapStore(_roomMapStore);
+        link.DeviceTools.DiagnosticLog = msg => Ui(() => AppendLog(msg));
 
         link.ConnectionChanged += (connected, registered, status) => Ui(() =>
         {
@@ -4015,7 +4029,16 @@ internal sealed class MuseTabletForm : Form
                         _agentBusy = true;
                         sentToMuse = true;
                         byte[]? speakerFace = TakePendingSpeakerFaceJpeg();
-                        if (!isFollowUp && !isThinkingListen) TryStartConversationFaceLook(link);
+                        bool askingForRoomLandmark = link.DeviceTools.DockDetector.IsDocked
+                            && link.DeviceTools.RoomMaps.TranscriptMentionsCurrentRoomLandmark(finalText);
+                        if (!isFollowUp && !isThinkingListen && !askingForRoomLandmark)
+                        {
+                            TryStartConversationFaceLook(link);
+                        }
+                        else if (askingForRoomLandmark)
+                        {
+                            AppendLog($"SpeakerLook skipped (room landmark query: \"{finalText}\")");
+                        }
                         await link.SendVoiceTranscriptAsync(finalText, recCts.Token, speakerFace).ConfigureAwait(false);
                         return;
                     }
@@ -5331,7 +5354,8 @@ internal sealed class MuseTabletForm : Form
             {
                 _lowBatteryNotified = false;
                 _lowBatteryMuseNotified = false;
-                AppendLog($"Power: charger plugged in (battery={pct * 100f:F0}%)");
+                _dockDetector.NotifyPowerState(pluggedIn: true, DateTime.UtcNow);
+                AppendLog($"Power: charger plugged in (battery={pct * 100f:F0}%) -> dock check armed");
                 _renderer.WakeUp(_clock.Elapsed);
                 _renderer.SetEmotionFromMuse("happy", _clock.Elapsed, holdSeconds: 5.0);
                 if (!_recording && !_speaking)
@@ -5342,6 +5366,8 @@ internal sealed class MuseTabletForm : Form
             }
             else if (hasBattery && line == PowerLineStatus.Offline)
             {
+                _dockDetector.NotifyPowerState(pluggedIn: false, DateTime.UtcNow);
+                Interlocked.Exchange(ref _roomScanPromptedForDock, 0);
                 if (pct <= 0.15f && !_lowBatteryNotified)
                 {
                     _lowBatteryNotified = true;
@@ -5390,11 +5416,128 @@ internal sealed class MuseTabletForm : Form
             {
                 _lowBatteryNotified = false;
                 _lowBatteryMuseNotified = false;
+                _dockDetector.NotifyPowerState(pluggedIn: true, DateTime.UtcNow);
             }
             _lastPowerLine = line;
+
+            if (_dockDetector.ShouldRunAutoProbe(
+                pluggedIn: line == PowerLineStatus.Online,
+                isAmbientDark: _sensors.IsAmbientDark,
+                faceDown: _faceDown,
+                isSleeping: _renderer.IsSleeping,
+                isBusy: _recording || _speaking || _agentBusy,
+                overlayOpen: _webAppOverlay.IsOpen || _renderer.SettingsOpen || _renderer.UnoTable is not null,
+                utcNow: DateTime.UtcNow,
+                lastActivityUtc: _lastAgentActivityUtc)
+                && _liveLink?.DeviceTools is { } dockTools)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        MuseDockProbeResult res = await _dockDetector.ProbeAsync(
+                            dockTools.Head,
+                            isPluggedIn: () => SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online,
+                            readMotion: _sensors.ReadMotionSnapshot,
+                            ct: _appCts.Token).ConfigureAwait(false);
+                        Ui(() => AppendLog(
+                            $"DockCheck(auto): docked={res.Docked} state={_dockDetector.StateLabel} base={res.BaseDeg:F1}° plus={res.PlusDeg:F1}° minus={res.MinusDeg:F1}° return={res.ReturnDeg:F1}° n={res.SampleCount} — {res.Reason}"));
+                        if (res.Docked && _dockDetector.State == MuseDockState.DockedUnknown)
+                        {
+                            await RunAutoRoomCheckAfterDockAsync(dockTools).ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Ui(() => AppendLog($"DockCheck(auto) error: {ex.Message}"));
+                    }
+                });
+            }
         }
         catch
         {
+        }
+    }
+
+    private async Task RunAutoRoomCheckAfterDockAsync(MuseDeviceTools dockTools)
+    {
+        if (Interlocked.CompareExchange(ref _roomScanPromptedForDock, 1, 0) != 0) return;
+        if (_sensors.IsAmbientDark || _faceDown || _renderer.IsSleeping || _recording || _speaking || _agentBusy
+            || _webAppOverlay.IsOpen || _renderer.SettingsOpen || _renderer.UnoTable is not null)
+        {
+            Interlocked.Exchange(ref _roomScanPromptedForDock, 0);
+            return;
+        }
+
+        try
+        {
+            var (checkedOk, matched, room, diff, yawOffset) = await dockTools.CheckRoomReferenceAsync(_appCts.Token).ConfigureAwait(false);
+            if (!checkedOk)
+            {
+                Interlocked.Exchange(ref _roomScanPromptedForDock, 0);
+                return;
+            }
+            if (matched && room is not null)
+            {
+                Ui(() => AppendLog(
+                    $"RoomCheck(auto): matched '{room.Name}' (score={diff:F1}, yawOffset={yawOffset:+0.0;-0.0;0.0}°) -> docked_mapped"));
+                return;
+            }
+
+            if (_liveLink is not { IsConnected: true } link)
+            {
+                Interlocked.Exchange(ref _roomScanPromptedForDock, 0);
+                return;
+            }
+
+            Ui(() => AppendLog("RoomCheck(auto): unknown room -> capturing 2 HD 5x2 mosaics (serpentine 26° -> 45°) for /chat/stream"));
+            double scanReturnYaw = 0.0;
+            double scanReturnPitch = MuseHeadController.ActiveRestPitchDeg;
+            var hdMosaics = new List<(byte[] JpegBytes, string Filename)>(MuseRoomMapStore.ScanPitchLevels.Length);
+            double[] pitchLevels = MuseRoomMapStore.ScanPitchLevels;
+            for (int i = 0; i < pitchLevels.Length; i++)
+            {
+                double pitch = pitchLevels[i];
+                bool reverseYaw = (i % 2) == 1; // serpentin : -80 -> +80 en bas, puis +80 -> -80 en haut
+                bool isLastPass = i == pitchLevels.Length - 1;
+                MuseDeviceTools.MuseRoomScanCaptureResult? scan = await dockTools.CaptureRoomScanMosaicAsync(
+                    pitch,
+                    MuseRoomMapStore.HdMosaicTargetMaxBytes,
+                    _appCts.Token,
+                    reverseYaw: reverseYaw,
+                    returnToOriginalPose: isLastPass,
+                    returnYawDeg: isLastPass ? scanReturnYaw : null,
+                    returnPitchDeg: isLastPass ? scanReturnPitch : null).ConfigureAwait(false);
+                if (scan is { MosaicJpeg.Length: > 0 })
+                {
+                    hdMosaics.Add((scan.MosaicJpeg, $"room-scan-p{Math.Round(scan.PitchDeg):0}.jpg"));
+                    Ui(() => AppendLog($"RoomScan(auto HD): pitch={scan.PitchDeg:0}° rev={reverseYaw} tiles={scan.CapturedTiles}/10 bytes={scan.MosaicJpeg.Length} saved={scan.SavedPath}"));
+                }
+            }
+
+            if (hdMosaics.Count == 0)
+            {
+                Interlocked.Exchange(ref _roomScanPromptedForDock, 0);
+                return;
+            }
+
+            var knownNames = dockTools.RoomMaps.ListRooms().Select(r => $"{r.Name} (id={r.Id})").ToList();
+            string knownText = knownNames.Count > 0 ? string.Join(", ", knownNames) : "aucune";
+            string directive =
+                "Tu viens d'être confirmée sur ton support motorisé dans une pièce non reconnue (ou dont le décor a changé) et tout est calme et éclairé. " +
+                "Voici 2 mosaïques panoramiques 5×2 haute définition (ligne 1 = AVANT -80°/-40°/0°/+40°/+80°, ligne 2 = ARRIÈRE -80°/-40°/0°/+40°/+80°) : " +
+                "image 1 à pitch=26° (horizon : murs, fenêtres, meubles), image 2 à pitch=45° (haut des murs, plafond, bureau proche). " +
+                $"Pièces connues : {knownText}. " +
+                "Appelle `room.save_map(room_name?, room_id?, summary?, landmarks)` en fournissant un court résumé (`summary`, 1 phrase) et en fusionnant les repères visibles des deux passes (avec camera, yaw, pitch, description). " +
+                "IMPORTANT : si la base a été tournée ou déplacée, les anciens angles `yaw` ne sont PLUS valides ! Lis OBLIGATOIREMENT le badge `(AVANT/ARRIÈRE yaw°)` exact de la NOUVELLE tuile où chaque objet est réellement visible (ne recopie JAMAIS les anciens `yaw` sans les vérifier, et n'indique un repère comme la TV que sur le badge exact où il apparaît). " +
+                "Si la pièce correspond à une pièce déjà connue, mets-la à jour silencieusement (réponds [SILENCE]). " +
+                "Sinon, ajoute une courte question « Où suis-je ? » dans `inbox.add` (si la pièce est calme) ou demande-le brièvement.";
+            await link.SendRoomScanMosaicsAsync(hdMosaics, directive, voiceOutput: false, ct: _appCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Exchange(ref _roomScanPromptedForDock, 0);
+            Ui(() => AppendLog($"RoomCheck(auto) error: {ex.Message}"));
         }
     }
 

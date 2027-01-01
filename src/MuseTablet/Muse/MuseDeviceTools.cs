@@ -71,6 +71,11 @@ internal sealed class MuseDeviceTools
     private readonly Func<string, bool, CancellationToken, Task<MuseCameraCaptureResult?>> _framedCameraCapturer;
     private readonly Func<CancellationToken, Task<MuseSpeakerLookResult?>> _speakerLookRunner;
     private readonly Func<DeviceBatterySnapshot> _batteryProvider;
+    private MuseDockDetector _dockDetector;
+    private Func<(double Gx, double Gy, double Gz, double Ax, double Ay, double Az)?> _motionReader;
+    private MuseRoomMapStore _roomMaps;
+    private readonly Func<string, CancellationToken, Task<byte[]?>> _quickRoomFrameCapturer;
+    private readonly Func<int, CancellationToken, Task> _roomScanDelay;
     private readonly MuseHeadController _head;
     private readonly MuseRoutineStore _routines;
     private readonly MuseUrlSafetyFilter _urlFilter;
@@ -97,6 +102,8 @@ internal sealed class MuseDeviceTools
     private static readonly TimeSpan DoubleGestureDedupWindow = TimeSpan.FromMilliseconds(7000);
 
     public MuseHeadController Head => _head;
+    public MuseDockDetector DockDetector => _dockDetector;
+    public MuseRoomMapStore RoomMaps => _roomMaps;
     public MuseRoutineStore Routines => _routines;
     public MuseUrlSafetyFilter UrlFilter => _urlFilter;
     public MuseImagePrinter Printer => _printer;
@@ -117,6 +124,21 @@ internal sealed class MuseDeviceTools
 
     /// <summary>Fournisseur optionnel branché par MuseTabletForm : le DRM Widevine Spotify est-il déjà chaud ?</summary>
     public Func<bool>? SpotifyWidevineReadyProvider { get; set; }
+
+    /// <summary>Branche le détecteur de support (micro-pan + gyroscope) géré par MuseTabletForm.</summary>
+    public void SetDockIntegration(
+        MuseDockDetector detector,
+        Func<(double Gx, double Gy, double Gz, double Ax, double Ay, double Az)?> motionReader)
+    {
+        _dockDetector = detector ?? throw new ArgumentNullException(nameof(detector));
+        _motionReader = motionReader ?? (() => null);
+    }
+
+    /// <summary>Branche le stockage local de cartographie des pièces (`rooms.json`).</summary>
+    public void SetRoomMapStore(MuseRoomMapStore store)
+    {
+        _roomMaps = store ?? throw new ArgumentNullException(nameof(store));
+    }
 
     /// <summary>Callback optionnel de diagnostic (ex. trace détaillée du cadrage visage ONNX).</summary>
     public Action<string>? DiagnosticLog { get; set; }
@@ -167,7 +189,12 @@ internal sealed class MuseDeviceTools
         Func<string, bool, CancellationToken, Task<MuseCameraCaptureResult?>>? framedCameraCapturer = null,
         Func<CancellationToken, Task<MuseSpeakerLookResult?>>? speakerLookRunner = null,
         MuseTvDeviceStore? tvDeviceStore = null,
-        Func<DeviceBatterySnapshot>? batteryProvider = null)
+        Func<DeviceBatterySnapshot>? batteryProvider = null,
+        MuseDockDetector? dockDetector = null,
+        Func<(double Gx, double Gy, double Gz, double Ax, double Ay, double Az)?>? motionReader = null,
+        MuseRoomMapStore? roomMapStore = null,
+        Func<string, CancellationToken, Task<byte[]?>>? quickRoomFrameCapturer = null,
+        Func<int, CancellationToken, Task>? roomScanDelay = null)
     {
         _location = location ?? new DeviceLocationService();
         _weather = weather ?? new WeatherService(_location);
@@ -182,7 +209,12 @@ internal sealed class MuseDeviceTools
         _framedCameraCapturer = framedCameraCapturer ?? ((facing, allowHeadMove, ct) => DefaultCaptureFramedCameraAsync(facing, _head, allowHeadMove, DiagnosticLog, ct));
         _speakerLookRunner = speakerLookRunner ?? (ct => MuseFaceFramer.LookAtSpeakerAsync(_head, ct, DiagnosticLog, adjustPitch: true, wideSweep: true));
         _batteryProvider = batteryProvider ?? ReadSystemBattery;
+        _dockDetector = dockDetector ?? new MuseDockDetector();
+        _motionReader = motionReader ?? (() => null);
+        _quickRoomFrameCapturer = quickRoomFrameCapturer ?? DefaultCaptureQuickRoomFrameAsync;
+        _roomScanDelay = roomScanDelay ?? Task.Delay;
         string stateDir = Path.GetDirectoryName(_appsDir) ?? MuseCredentialStore.DefaultStateDirectory;
+        _roomMaps = roomMapStore ?? new MuseRoomMapStore(stateDir);
         _routines = routineStore ?? new MuseRoutineStore(stateDir);
         _urlFilter = urlSafetyFilter ?? new MuseUrlSafetyFilter(stateDir);
         _printer = imagePrinter ?? new MuseImagePrinter();
@@ -427,6 +459,24 @@ internal sealed class MuseDeviceTools
 
             case "head.get_pose":
                 return await HandleHeadGetPoseAsync(ct).ConfigureAwait(false);
+
+            case "head.check_dock":
+                return await HandleHeadCheckDockAsync(ct).ConfigureAwait(false);
+
+            case "room.scan":
+                return await HandleRoomScanAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "room.save_map":
+                return HandleRoomSaveMap(paramsEl);
+
+            case "room.list":
+                return HandleRoomList();
+
+            case "room.look_at":
+                return await HandleRoomLookAtAsync(paramsEl, ct).ConfigureAwait(false);
+
+            case "room.recenter":
+                return await HandleRoomRecenterAsync(ct).ConfigureAwait(false);
 
             case "conversation.stop":
             {
@@ -3869,6 +3919,7 @@ internal sealed class MuseDeviceTools
             ["pitch_offset_from_rest"] = pitchOffset,
             ["roll"] = Math.Round(roll, 1),
             ["relaxed"] = relaxed,
+            ["dock_state"] = _dockDetector.StateLabel,
             ["limits"] = new Dictionary<string, object?>
             {
                 ["yaw_min"] = -90.0,
@@ -3878,7 +3929,726 @@ internal sealed class MuseDeviceTools
             },
             ["message"] = string.Create(
                 CultureInfo.InvariantCulture,
-                $"Position actuelle de la tête : pan (yaw) {yaw:F1}° (+ = gauche, - = droite), tilt (pitch) {pitch:F1}° (0°=horizon, +45°=repos actif, +90°=plafond, écart au repos {pitchOffset:+0.0;-0.0;0.0}°), roll {roll:F1}°, moteurs {(relaxed ? "coupés (sommeil)" : "actifs")}."),
+                $"Position actuelle de la tête : pan (yaw) {yaw:F1}° (+ = gauche, - = droite), tilt (pitch) {pitch:F1}° (0°=horizon, +45°=repos actif, +90°=plafond, écart au repos {pitchOffset:+0.0;-0.0;0.0}°), roll {roll:F1}°, moteurs {(relaxed ? "coupés (sommeil)" : "actifs")}, support={_dockDetector.StateLabel}."),
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleHeadCheckDockAsync(CancellationToken ct)
+    {
+        if (IsSettingsOpenNow())
+        {
+            return HeadBlockedBySettings();
+        }
+        if (await IsInteractiveWebAppOpenAsync(ct).ConfigureAwait(false))
+        {
+            return HeadBlockedByWebApp();
+        }
+
+        MuseDockProbeResult res = await _dockDetector.ProbeAsync(
+            _head,
+            isPluggedIn: () => _batteryProvider().PluggedIn == true,
+            readMotion: _motionReader,
+            ct: ct).ConfigureAwait(false);
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["docked"] = res.Docked,
+            ["dock_state"] = _dockDetector.StateLabel,
+            ["base_deg"] = res.BaseDeg,
+            ["plus_deg"] = res.PlusDeg,
+            ["minus_deg"] = res.MinusDeg,
+            ["return_deg"] = res.ReturnDeg,
+            ["sample_count"] = res.SampleCount,
+            ["message"] = res.Reason,
+        });
+    }
+
+    private static async Task<byte[]?> DefaultCaptureQuickRoomFrameAsync(string facing, CancellationToken ct)
+    {
+        try
+        {
+            CameraFacing camFacing = string.Equals(facing, "back", StringComparison.OrdinalIgnoreCase)
+                ? CameraFacing.Back
+                : CameraFacing.Front;
+            TabletApp.Vision.CapturedPhoto photo = await CameraCapture.CaptureJpegWithInfoAsync(
+                facing: camFacing,
+                maxDimension: 640,
+                quality: 82,
+                preferredName: null,
+                ct: ct).ConfigureAwait(false);
+            return photo.Jpeg;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Filtre local Niveau 2 (0 token IA) : capture 1 image avant à l'horizon (yaw=0°, pitch=+26°),
+    /// réduit en vignette 32×24 niveaux de gris (768 octets) et compare aux pièces enregistrées.
+    /// Revient ensuite au repos actif (pitch=+45°). Si une pièce correspond, passe en `DockedMapped`.
+    /// </summary>
+    public async Task<(bool Checked, bool Matched, MuseRoomEntry? Room, double? MeanAbsDiff, double YawOffsetDeg)> CheckRoomReferenceAsync(
+        CancellationToken ct,
+        double maxMeanAbsDiff = MuseRoomMapStore.DefaultMatchMaxMae)
+    {
+        if (IsSettingsOpenNow()) return (false, false, null, null, 0.0);
+        if (await IsInteractiveWebAppOpenAsync(ct).ConfigureAwait(false)) return (false, false, null, null, 0.0);
+
+        byte[]? jpeg = null;
+        try
+        {
+            try
+            {
+                await _head.SendPoseAsync(0.0, MuseRoomMapStore.DefaultScanPitchDeg, null, ct).ConfigureAwait(false);
+                await _roomScanDelay(600, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+
+            jpeg = await _quickRoomFrameCapturer("front", ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            try
+            {
+                await _head.SendPoseAsync(0.0, MuseHeadController.ActiveRestPitchDeg, null, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        byte[]? thumb = MuseRoomMapStore.ComputeThumbnail32x24(jpeg);
+        if (thumb is null)
+        {
+            DiagnosticLog?.Invoke("RoomCheck: failed to capture/decode front reference frame");
+            return (false, false, null, null, 0.0);
+        }
+
+        var (match, diag) = _roomMaps.FindMatchingRoomWithDiagnostic(thumb, maxMeanAbsDiff);
+        if (match is not null)
+        {
+            _roomMaps.SetCurrentRoom(match.Room.Id);
+            _roomMaps.SetCurrentYawOffset(match.YawOffsetDeg);
+            _dockDetector.MarkMapped();
+            DiagnosticLog?.Invoke(string.Create(
+                CultureInfo.InvariantCulture,
+                $"RoomCheck: MATCH room='{match.Room.Name}' strip={match.UsedPanoramicStrip} yawOffset={match.YawOffsetDeg:+0.0;-0.0;0.0}° score={match.MeanAbsDiff:F1} raw={match.RawMae:F1} | {diag}"));
+            return (true, true, match.Room, match.MeanAbsDiff, match.YawOffsetDeg);
+        }
+
+        _roomMaps.SetCurrentYawOffset(0.0);
+        _roomMaps.SetPendingReferenceThumb(thumb);
+        DiagnosticLog?.Invoke($"RoomCheck: MISS | {diag}");
+        return (true, false, null, null, 0.0);
+    }
+
+    internal sealed record MuseRoomScanCaptureResult(
+        byte[] MosaicJpeg,
+        double PitchDeg,
+        string? SavedPath,
+        int CapturedTiles,
+        List<Dictionary<string, object?>> TileMetadata);
+
+    /// <summary>
+    /// Exécute un balayage panoramique 5×2 (yaw -80°, -40°, 0°, +40°, +80° × avant/arrière = 10 photos)
+    /// à un pitch sûr (&gt;= MinScanPitchDeg = 24°), assemble la mosaïque étiquetée sous <paramref name="maxBytes"/>
+    /// et la sauvegarde dans `last-room-scan-p{pitch}.jpg` + `last-room-scan.jpg`.
+    /// </summary>
+    public async Task<MuseRoomScanCaptureResult?> CaptureRoomScanMosaicAsync(
+        double? requestedPitchDeg,
+        int maxBytes,
+        CancellationToken ct,
+        bool reverseYaw = false,
+        bool returnToOriginalPose = true,
+        double? returnYawDeg = null,
+        double? returnPitchDeg = null)
+    {
+        if (IsSettingsOpenNow()) return null;
+        if (await IsInteractiveWebAppOpenAsync(ct).ConfigureAwait(false)) return null;
+
+        double origYaw = returnYawDeg.HasValue && double.IsFinite(returnYawDeg.Value)
+            ? Math.Clamp(returnYawDeg.Value, -85.0, 85.0)
+            : _head.GestureAnchorYawDeg;
+        double origPitch = returnPitchDeg.HasValue && double.IsFinite(returnPitchDeg.Value)
+            ? Math.Clamp(returnPitchDeg.Value, MuseHeadController.MinGesturePitchDeg, 80.0)
+            : Math.Clamp(_head.GestureAnchorPitchDeg, MuseHeadController.MinGesturePitchDeg, 80.0);
+        if (returnToOriginalPose && (!returnYawDeg.HasValue || !returnPitchDeg.HasValue))
+        {
+            try
+            {
+                MuseHeadCommandResult ping = await _head.PingAsync(ct).ConfigureAwait(false);
+                if (ping.Connected && !string.IsNullOrWhiteSpace(ping.ReplyOrReason))
+                {
+                    try
+                    {
+                        using JsonDocument doc = JsonDocument.Parse(ping.ReplyOrReason);
+                        if (doc.RootElement.TryGetProperty("state", out JsonElement st) && st.ValueKind == JsonValueKind.Object)
+                        {
+                            if (!returnYawDeg.HasValue && st.TryGetProperty("yaw", out JsonElement yEl) && yEl.TryGetDouble(out double yd) && double.IsFinite(yd))
+                                origYaw = Math.Clamp(yd, -85.0, 85.0);
+                            if (!returnPitchDeg.HasValue && st.TryGetProperty("pitch", out JsonElement pEl) && pEl.TryGetDouble(out double pd) && double.IsFinite(pd))
+                                origPitch = Math.Clamp(pd, MuseHeadController.MinGesturePitchDeg, 80.0);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // Balayage lent et contrôlé : autorise jusqu'à MinScanPitchDeg (24°, limite matérielle table)
+        // avec défaut à 26° pour voir les murs et meubles à l'horizontale plutôt que le plafond.
+        double scanPitch = Math.Round(
+            Math.Clamp(requestedPitchDeg ?? MuseRoomMapStore.DefaultScanPitchDeg, MuseRoomMapStore.MinScanPitchDeg, 80.0),
+            1);
+
+        IReadOnlyList<double> canonicalYaws = MuseRoomMapStore.ScanYawAngles;
+        IReadOnlyList<double> sweepYaws = reverseYaw ? canonicalYaws.Reverse().ToArray() : canonicalYaws;
+        var tiles = new List<MuseRoomScanTile>(canonicalYaws.Count * 2);
+        var tileMeta = new List<Dictionary<string, object?>>(canonicalYaws.Count * 2);
+        var frontRefThumbs = new List<(double Yaw, byte[] Thumb)>(canonicalYaws.Count);
+        int capturedCount = 0;
+
+        try
+        {
+            foreach (double yaw in sweepYaws)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    await _head.SendPoseAsync(yaw, scanPitch, null, ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+                await _roomScanDelay(650, ct).ConfigureAwait(false);
+
+                foreach (string cam in new[] { "front", "back" })
+                {
+                    ct.ThrowIfCancellationRequested();
+                    byte[]? jpg = null;
+                    try
+                    {
+                        jpg = await _quickRoomFrameCapturer(cam, ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+
+                    string label = MuseRoomMapStore.FormatTileLabel(cam, yaw, scanPitch);
+                    tiles.Add(new MuseRoomScanTile(cam, yaw, scanPitch, label, jpg));
+                    tileMeta.Add(new Dictionary<string, object?>
+                    {
+                        ["label"] = label,
+                        ["camera"] = cam,
+                        ["yaw"] = yaw,
+                        ["pitch"] = scanPitch,
+                        ["ok"] = jpg is { Length: > 0 },
+                    });
+
+                    if (jpg is { Length: > 0 })
+                    {
+                        capturedCount++;
+                        bool isPreferredRefPitch = Math.Abs(scanPitch - MuseRoomMapStore.DefaultScanPitchDeg) <= 6.0;
+                        if (cam == "front" && (isPreferredRefPitch || _roomMaps.GetPendingReferenceThumb() is null))
+                        {
+                            byte[]? refThumb = MuseRoomMapStore.ComputeThumbnail32x24(jpg);
+                            if (refThumb is not null)
+                            {
+                                if (isPreferredRefPitch)
+                                {
+                                    frontRefThumbs.Add((yaw, refThumb));
+                                }
+                                if (Math.Abs(yaw) < 1.0)
+                                {
+                                    _roomMaps.SetPendingReferenceThumb(refThumb);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (returnToOriginalPose)
+            {
+                double ry = Math.Round(origYaw, 1);
+                double rp = Math.Round(origPitch, 1);
+                try
+                {
+                    await _head.SendPoseAsync(ry, rp, null, CancellationToken.None).ConfigureAwait(false);
+                    _head.GestureAnchorYawDeg = ry;
+                    _head.GestureAnchorPitchDeg = rp;
+                    DiagnosticLog?.Invoke(string.Create(CultureInfo.InvariantCulture, $"RoomScan: returned to pose yaw={ry:0.0}° pitch={rp:0.0}°"));
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        if (frontRefThumbs.Count >= 2)
+        {
+            _roomMaps.SetPendingYawThumbs(frontRefThumbs);
+        }
+
+        byte[] mosaic = MuseRoomMapStore.BuildMosaic3x2Jpeg(tiles, maxBytes, yawAngles: canonicalYaws);
+        string? savedScanPath = _roomMaps.SaveLastScanJpeg(mosaic, scanPitch);
+        return new MuseRoomScanCaptureResult(mosaic, scanPitch, savedScanPath, capturedCount, tileMeta);
+    }
+
+    private async Task<Dictionary<string, object?>> HandleRoomScanAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        if (IsSettingsOpenNow())
+        {
+            return HeadBlockedBySettings();
+        }
+        if (await IsInteractiveWebAppOpenAsync(ct).ConfigureAwait(false))
+        {
+            return HeadBlockedByWebApp();
+        }
+
+        double? reqPitch = null;
+        if (paramsEl.ValueKind == JsonValueKind.Object && paramsEl.TryGetProperty("pitch", out JsonElement rpEl))
+        {
+            if (rpEl.ValueKind == JsonValueKind.Number && rpEl.TryGetDouble(out double rpd) && double.IsFinite(rpd))
+                reqPitch = rpd;
+        }
+
+        MuseRoomScanCaptureResult? result = await CaptureRoomScanMosaicAsync(
+            reqPitch,
+            MuseRoomMapStore.MosaicTargetMaxBytes,
+            ct).ConfigureAwait(false);
+        if (result is null)
+        {
+            return HeadBlockedByWebApp();
+        }
+
+        byte[] fitted = FitJpegToControlBudget(result.MosaicJpeg, MuseRoomMapStore.MosaicTargetMaxBytes);
+        byte[] spillSafe = EnsureMinimumJpegBytesForMuseSpillover(fitted);
+        string captureId = Guid.NewGuid().ToString("N")[..12];
+
+        var knownRooms = _roomMaps.ListRooms()
+            .Select(r => new Dictionary<string, object?>
+            {
+                ["id"] = r.Id,
+                ["name"] = r.Name,
+                ["landmarks_count"] = r.Landmarks.Count,
+            })
+            .ToList();
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["format"] = "jpeg-base64",
+            ["data_base64"] = Convert.ToBase64String(spillSafe),
+            ["bytes"] = spillSafe.Length,
+            ["raw_bytes"] = result.MosaicJpeg.Length,
+            ["saved_path"] = result.SavedPath,
+            ["capture_id"] = captureId,
+            ["captured_at_utc"] = DateTime.UtcNow.ToString("O"),
+            ["pitch"] = result.PitchDeg,
+            ["recommended_pitch_levels"] = MuseRoomMapStore.ScanPitchLevels,
+            ["yaw_angles"] = MuseRoomMapStore.ScanYawAngles,
+            ["captured_tiles"] = result.CapturedTiles,
+            ["tiles"] = result.TileMetadata,
+            ["known_rooms"] = knownRooms,
+            ["dock_state"] = _dockDetector.StateLabel,
+            ["hint"] = $"Mosaïque 5x2 capturée à pitch={result.PitchDeg:0}° (ligne 1 = AVANT -80°/-40°/0°/+40°/+80°, ligne 2 = ARRIÈRE). Pour une cartographie complète, enchaîne pitch=26 (horizon) puis pitch=45 (plafond/bureau), puis appelle room.save_map(room_name?, summary?, landmarks=[{{label, camera, yaw, pitch, description}}]). IMPORTANT : lis TOUJOURS le yaw exact sur le badge où l'objet est réellement visible dans la NOUVELLE image (ne recopie jamais d'anciens yaw si la base a tourné).",
+        });
+    }
+
+    private Dictionary<string, object?> HandleRoomSaveMap(JsonElement paramsEl)
+    {
+        string? roomName = ReadString(paramsEl, "room_name") ?? ReadString(paramsEl, "name");
+        string? roomId = ReadString(paramsEl, "room_id") ?? ReadString(paramsEl, "id");
+        string? summary = ReadString(paramsEl, "summary") ?? ReadString(paramsEl, "description");
+        var landmarks = new List<MuseRoomLandmark>();
+
+        if (paramsEl.ValueKind == JsonValueKind.Object
+            && paramsEl.TryGetProperty("landmarks", out JsonElement lmEl)
+            && lmEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in lmEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                string? label = ReadString(item, "label") ?? ReadString(item, "name");
+                if (string.IsNullOrWhiteSpace(label)) continue;
+                string camera = ReadString(item, "camera") ?? ReadString(item, "facing") ?? "front";
+                double yaw = item.TryGetProperty("yaw", out JsonElement yEl) && yEl.TryGetDouble(out double yd) && double.IsFinite(yd) ? yd : 0.0;
+                double pitch = item.TryGetProperty("pitch", out JsonElement pEl) && pEl.TryGetDouble(out double pd) && double.IsFinite(pd) ? pd : MuseHeadController.ActiveRestPitchDeg;
+                string desc = ReadString(item, "description") ?? "";
+                landmarks.Add(new MuseRoomLandmark
+                {
+                    Label = label,
+                    Camera = camera,
+                    Yaw = yaw,
+                    Pitch = pitch,
+                    Description = desc,
+                });
+            }
+        }
+
+        var (saved, matchedExisting) = _roomMaps.SaveRoom(roomName, landmarks, roomId: roomId, summary: summary);
+        _dockDetector.MarkMapped();
+        DiagnosticLog?.Invoke(
+            $"RoomSaveMap: room='{saved.Name}' id={saved.Id} matchedExisting={matchedExisting} landmarks={saved.Landmarks.Count} summary={!string.IsNullOrWhiteSpace(saved.Summary)} yawThumbs={saved.ReferenceYawThumbs?.Count ?? 0}");
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["room_id"] = saved.Id,
+            ["room_name"] = saved.Name,
+            ["summary"] = saved.Summary,
+            ["matched_existing"] = matchedExisting,
+            ["landmarks_count"] = saved.Landmarks.Count,
+            ["dock_state"] = _dockDetector.StateLabel,
+            ["message"] = matchedExisting
+                ? $"Carte de la pièce « {saved.Name} » mise à jour ({saved.Landmarks.Count} repère(s))."
+                : $"Nouvelle pièce « {saved.Name} » enregistrée ({saved.Landmarks.Count} repère(s)).",
+        });
+    }
+
+    private async Task<Dictionary<string, object?>> HandleRoomLookAtAsync(JsonElement paramsEl, CancellationToken ct)
+    {
+        if (IsSettingsOpenNow())
+        {
+            return HeadBlockedBySettings();
+        }
+        if (await IsInteractiveWebAppOpenAsync(ct).ConfigureAwait(false))
+        {
+            return HeadBlockedByWebApp();
+        }
+
+        string query = ReadString(paramsEl, "landmark")
+            ?? ReadString(paramsEl, "target")
+            ?? ReadString(paramsEl, "name")
+            ?? "";
+        if (query.Length == 0)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "Spécifie le repère à regarder (paramètre 'landmark').",
+            };
+        }
+
+        var match = _roomMaps.FindLandmark(query);
+        if (match is null)
+        {
+            MuseRoomEntry? cur = _roomMaps.GetCurrentRoom();
+            string known = cur is { Landmarks.Count: > 0 }
+                ? string.Join(", ", cur.Landmarks.Select(l => l.Label))
+                : "aucun";
+            DiagnosticLog?.Invoke($"RoomLookAt: NOT_FOUND query='{query}' room='{cur?.Name}' known=[{known}]");
+            return Ok(new Dictionary<string, object?>
+            {
+                ["found"] = false,
+                ["query"] = query,
+                ["known_landmarks"] = cur?.Landmarks.Select(l => l.Label).ToList() ?? new List<string>(),
+                ["message"] = $"Repère « {query} » inconnu dans la carte actuelle. Repères connus : {known}.",
+            });
+        }
+
+        var (room, lm) = match.Value;
+        bool isBehind = string.Equals(lm.Camera, "back", StringComparison.OrdinalIgnoreCase);
+        if (isBehind)
+        {
+            MuseFaceFramer.CancelActiveSpeakerLook();
+            DiagnosticLog?.Invoke($"RoomLookAt: BEHIND query='{query}' landmark='{lm.Label}' cam={lm.Camera} yaw={lm.Yaw:0}° pitch={lm.Pitch:0}°");
+            return Ok(new Dictionary<string, object?>
+            {
+                ["found"] = true,
+                ["behind"] = true,
+                ["room_name"] = room.Name,
+                ["landmark"] = lm.Label,
+                ["camera"] = lm.Camera,
+                ["yaw"] = lm.Yaw,
+                ["pitch"] = lm.Pitch,
+                ["description"] = lm.Description,
+                ["message"] = $"« {lm.Label} » se trouve derrière moi (caméra arrière, hors portée de mon cou). Je peux en parler mais pas me retourner complètement.",
+            });
+        }
+
+        MuseFaceFramer.CancelActiveSpeakerLook();
+        double yawOffset = _roomMaps.CurrentYawOffsetDeg;
+        double rawTargetYaw = lm.Yaw + yawOffset;
+        if (rawTargetYaw < -105.0 || rawTargetYaw > 105.0)
+        {
+            DiagnosticLog?.Invoke(string.Create(
+                CultureInfo.InvariantCulture,
+                $"RoomLookAt: OUT_OF_RANGE query='{query}' landmark='{lm.Label}' baseYaw={lm.Yaw:0}° offset={yawOffset:+0.0;-0.0;0.0}° rawTarget={rawTargetYaw:0}°"));
+            return Ok(new Dictionary<string, object?>
+            {
+                ["found"] = true,
+                ["behind"] = true,
+                ["out_of_range"] = true,
+                ["room_name"] = room.Name,
+                ["landmark"] = lm.Label,
+                ["camera"] = lm.Camera,
+                ["yaw"] = Math.Round(rawTargetYaw, 1),
+                ["yaw_offset"] = yawOffset,
+                ["pitch"] = Math.Round(lm.Pitch, 1),
+                ["description"] = lm.Description,
+                ["message"] = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Avec le décalage actuel de la base ({yawOffset:+0.0;-0.0;0.0}°), « {lm.Label} » se retrouve hors de ma portée moteur ({rawTargetYaw:0}°)."),
+            });
+        }
+
+        double targetYaw = Math.Round(Math.Clamp(rawTargetYaw, -85.0, 85.0), 1);
+        double targetPitch = Math.Round(Math.Clamp(lm.Pitch, MuseHeadController.MinPitchDeg, 80.0), 1);
+        MuseHeadCommandResult headRes = await _head.SendPoseAsync(targetYaw, targetPitch, null, ct).ConfigureAwait(false);
+        if (headRes.Connected)
+        {
+            _head.GestureAnchorYawDeg = targetYaw;
+            _head.GestureAnchorPitchDeg = targetPitch;
+        }
+
+        // Vérification visuelle naturelle post-mouvement (1 photo rapide avant, 0 token IA) :
+        // si la base a été décalée doucement sur le bureau, calcule Δyaw et ajuste directement la tête !
+        // Si le recalage local 32×24 échoue (ou return_photo=true), on joint directement la photo capturée
+        // à Muse (boucle visuelle fermée en repli, 0 token IA tant que le local matche !).
+        bool forceReturnPhoto = ReadBool(paramsEl, "return_photo") ?? false;
+        double initialTargetYaw = targetYaw;
+        double oldOffset = yawOffset;
+        double? visualDelta = null;
+        double? matchedScanYaw = null;
+        double? visualMatchScore = null;
+        double? visualRawMae = null;
+        string visualDiag = "skipped";
+        bool visualAdjusted = false;
+        bool localStripConfirmed = false;
+        byte[]? checkJpeg = null;
+        if (headRes.Connected && (room.ReferenceYawThumbs is { Count: >= 2 } || forceReturnPhoto))
+        {
+            try
+            {
+                await _roomScanDelay(500, ct).ConfigureAwait(false);
+                checkJpeg = await _quickRoomFrameCapturer("front", ct).ConfigureAwait(false);
+                _roomMaps.SaveDebugJpeg("last-look-check.jpg", checkJpeg);
+                byte[]? checkThumb = MuseRoomMapStore.ComputeThumbnail32x24(checkJpeg);
+                if (checkThumb is null)
+                {
+                    visualDiag = "capture_failed";
+                }
+                else if (room.ReferenceYawThumbs is not { Count: >= 2 })
+                {
+                    visualDiag = "no_strip_thumbs";
+                }
+                else
+                {
+                    double expectedScanYaw = targetYaw - yawOffset;
+                    var (ev, _) = _roomMaps.EvaluateYawInCurrentRoomStrip(
+                        checkThumb,
+                        maxZeroMeanMae: MuseRoomMapStore.DefaultStripMaxZeroMeanMae,
+                        maxRawMae: MuseRoomMapStore.DefaultStripMaxRawMae,
+                        maxSearchYawDeg: 50.0,
+                        searchCenterYawDeg: expectedScanYaw);
+                    matchedScanYaw = ev.BestScanYawDeg;
+                    visualMatchScore = Math.Round(ev.BestZeroMeanMae, 2);
+                    visualRawMae = Math.Round(ev.BestRawMae, 2);
+                    if (!ev.Matched)
+                    {
+                        visualDiag = string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"no_strip_match(bestYaw={ev.BestScanYawDeg:+0.0;-0.0;0.0}° dy={ev.BestShiftY} ncc={ev.BestNcc:F2}/{MuseRoomMapStore.DefaultStripMinNcc:F2} gncc={ev.BestGradNcc:F2}/{MuseRoomMapStore.DefaultStripMinGradNcc:F2} uniq={ev.Uniqueness:F2}/{MuseRoomMapStore.DefaultStripMinUniqueness:F2} zmae={ev.BestZeroMeanMae:F1}/{MuseRoomMapStore.DefaultStripMaxZeroMeanMae:F0} raw={ev.BestRawMae:F1}/{MuseRoomMapStore.DefaultStripMaxRawMae:F0})");
+                    }
+                    else
+                    {
+                        localStripConfirmed = true;
+                        // La tête était à `targetYaw`, mais voit la scène enregistrée à `ev.BestScanYawDeg`.
+                        // Le décalage global de la base vaut donc `newOffset = targetYaw - ev.BestScanYawDeg`.
+                        double newOffset = Math.Round(Math.Clamp(targetYaw - ev.BestScanYawDeg, -85.0, 85.0), 1);
+                        double delta = newOffset - yawOffset;
+                        visualDelta = Math.Round(delta, 1);
+                        if (Math.Abs(delta) >= 6.0 && Math.Abs(delta) <= 55.0)
+                        {
+                            _roomMaps.SetCurrentYawOffset(newOffset);
+                            yawOffset = newOffset;
+                            double correctedRawYaw = lm.Yaw + newOffset;
+                            if (correctedRawYaw < -85.0 || correctedRawYaw > 85.0)
+                            {
+                                DiagnosticLog?.Invoke(string.Create(
+                                    CultureInfo.InvariantCulture,
+                                    $"RoomLookAt: ADJUST_OOR query='{query}' landmark='{lm.Label}' initYaw={initialTargetYaw:0}° seenYaw={ev.BestScanYawDeg:0}° zmae={ev.BestZeroMeanMae:F1} raw={ev.BestRawMae:F1} oldOff={oldOffset:+0.0;-0.0;0.0}° newOff={newOffset:+0.0;-0.0;0.0}° delta={delta:+0.0;-0.0;0.0}° corrYaw={correctedRawYaw:0}°"));
+                                return Ok(new Dictionary<string, object?>
+                                {
+                                    ["found"] = true,
+                                    ["behind"] = true,
+                                    ["out_of_range"] = true,
+                                    ["visual_adjusted"] = true,
+                                    ["room_name"] = room.Name,
+                                    ["landmark"] = lm.Label,
+                                    ["yaw"] = Math.Round(correctedRawYaw, 1),
+                                    ["yaw_offset"] = yawOffset,
+                                    ["match_score"] = visualMatchScore,
+                                    ["message"] = string.Create(
+                                        CultureInfo.InvariantCulture,
+                                        $"J'ai détecté que ma base a été décalée ({yawOffset:+0.0;-0.0;0.0}°) : « {lm.Label} » se retrouve maintenant hors de ma portée moteur ({correctedRawYaw:0}°)."),
+                                });
+                            }
+
+                            targetYaw = Math.Round(correctedRawYaw, 1);
+                            MuseHeadCommandResult corrRes = await _head.SendPoseAsync(targetYaw, targetPitch, null, ct).ConfigureAwait(false);
+                            if (corrRes.Connected)
+                            {
+                                _head.GestureAnchorYawDeg = targetYaw;
+                                _head.GestureAnchorPitchDeg = targetPitch;
+                                visualAdjusted = true;
+                                visualDiag = "adjusted";
+                            }
+                            else
+                            {
+                                visualDiag = $"adjust_head_failed({corrRes.ReplyOrReason})";
+                            }
+                        }
+                        else
+                        {
+                            visualDiag = string.Create(CultureInfo.InvariantCulture, $"within_deadzone(delta={delta:+0.0;-0.0;0.0}°)");
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                visualDiag = $"error({ex.Message})";
+            }
+        }
+        else if (!headRes.Connected)
+        {
+            visualDiag = "head_offline";
+        }
+        else
+        {
+            visualDiag = "no_strip_thumbs";
+        }
+
+        bool attachFallbackPhoto = checkJpeg is { Length: > 0 } && (forceReturnPhoto || !localStripConfirmed);
+        DiagnosticLog?.Invoke(string.Create(
+            CultureInfo.InvariantCulture,
+            $"RoomLookAt: query='{query}' landmark='{lm.Label}' baseYaw={lm.Yaw:0}° initYaw={initialTargetYaw:0}° finalYaw={targetYaw:0}° pitch={targetPitch:0}° oldOff={oldOffset:+0.0;-0.0;0.0}° newOff={yawOffset:+0.0;-0.0;0.0}° seenYaw={(matchedScanYaw.HasValue ? matchedScanYaw.Value.ToString("0.0", CultureInfo.InvariantCulture) : "?")}° zmae={(visualMatchScore.HasValue ? visualMatchScore.Value.ToString("F1", CultureInfo.InvariantCulture) : "?")} raw={(visualRawMae.HasValue ? visualRawMae.Value.ToString("F1", CultureInfo.InvariantCulture) : "?")} delta={(visualDelta.HasValue ? visualDelta.Value.ToString("+0.0;-0.0;0.0", CultureInfo.InvariantCulture) : "?")}° adjusted={visualAdjusted} fallbackPhoto={attachFallbackPhoto} diag={visualDiag}"));
+
+        string? fallbackCaptureId = attachFallbackPhoto ? Guid.NewGuid().ToString("N")[..12] : null;
+        string lookMsg = visualAdjusted
+            ? string.Create(CultureInfo.InvariantCulture, $"Tête tournée puis réajustée vers « {lm.Label} » (yaw={targetYaw:0}°, décalage détecté={yawOffset:+0.0;-0.0;0.0}°, pitch={targetPitch:0}°).")
+            : attachFallbackPhoto
+                ? string.Create(CultureInfo.InvariantCulture, $"Tête tournée vers « {lm.Label} » (yaw={targetYaw:0}°, pitch={targetPitch:0}°), recalage local incertain : photo jointe (capture_id={fallbackCaptureId}) — lis l'image et ajuste avec head.move si le repère est décalé ou absent.")
+                : string.Create(CultureInfo.InvariantCulture, $"Tête tournée vers « {lm.Label} » (yaw={targetYaw:0}°, décalage={yawOffset:+0.0;-0.0;0.0}°, pitch={targetPitch:0}°).");
+
+        var lookPayload = new Dictionary<string, object?>
+        {
+            ["found"] = true,
+            ["behind"] = false,
+            ["room_name"] = room.Name,
+            ["landmark"] = lm.Label,
+            ["camera"] = lm.Camera,
+            ["yaw"] = targetYaw,
+            ["base_yaw"] = lm.Yaw,
+            ["yaw_offset"] = yawOffset,
+            ["visual_adjusted"] = visualAdjusted,
+            ["visual_fallback"] = attachFallbackPhoto,
+            ["match_score"] = visualMatchScore,
+            ["pitch"] = targetPitch,
+            ["description"] = lm.Description,
+            ["head_connected"] = headRes.Connected,
+            ["message"] = lookMsg,
+        };
+        if (attachFallbackPhoto && checkJpeg is { Length: > 0 })
+        {
+            byte[] fitted = FitJpegToControlBudget(checkJpeg, MaxCameraJpegBytes);
+            byte[] spillSafe = EnsureMinimumJpegBytesForMuseSpillover(fitted);
+            lookPayload["capture_id"] = fallbackCaptureId;
+            lookPayload["hint"] = string.Create(
+                CultureInfo.InvariantCulture,
+                $"Photo de vérification prise à yaw={targetYaw:0}°, pitch={targetPitch:0}° (capture_id={fallbackCaptureId}, NE l'affiche PAS avec ui.show_image). Vérifie visuellement si « {lm.Label} » est bien cadré. Si l'objet est absent ou décalé sur un bord (rappel : +yaw = gauche du robot, -yaw = droite ; pitch de head.move = relatif à +45°, ex. -20 pour baisser à 25°), ajuste silencieusement avec head.move(...) puis vérifie si nécessaire. Si le repère a changé d'angle dans la pièce, mets à jour rooms.json avec room.save_map.");
+            lookPayload["format"] = "jpeg-base64";
+            lookPayload["bytes"] = spillSafe.Length;
+            lookPayload["data_base64"] = Convert.ToBase64String(spillSafe);
+        }
+        return Ok(lookPayload);
+    }
+
+    private async Task<Dictionary<string, object?>> HandleRoomRecenterAsync(CancellationToken ct)
+    {
+        if (IsSettingsOpenNow())
+        {
+            return HeadBlockedBySettings();
+        }
+        if (await IsInteractiveWebAppOpenAsync(ct).ConfigureAwait(false))
+        {
+            return HeadBlockedByWebApp();
+        }
+
+        var (checkedOk, matched, room, diff, yawOffset) = await CheckRoomReferenceAsync(ct).ConfigureAwait(false);
+        DiagnosticLog?.Invoke($"RoomRecenter: checked={checkedOk} matched={matched} room='{room?.Name}' score={diff:F1} yawOffset={yawOffset:+0.0;-0.0;0.0}°");
+        if (!checkedOk)
+        {
+            return Ok(new Dictionary<string, object?>
+            {
+                ["matched"] = false,
+                ["message"] = "Impossible de capturer une image de référence pour recalibrer l'orientation.",
+            });
+        }
+        if (!matched || room is null)
+        {
+            return Ok(new Dictionary<string, object?>
+            {
+                ["matched"] = false,
+                ["yaw_offset"] = 0.0,
+                ["message"] = "Orientation non reconnue dans les cartes existantes : lance `room.scan(pitch=26)` puis `room.scan(pitch=45)` pour mettre à jour la pièce.",
+            });
+        }
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["matched"] = true,
+            ["room_name"] = room.Name,
+            ["room_id"] = room.Id,
+            ["yaw_offset"] = yawOffset,
+            ["score"] = diff,
+            ["dock_state"] = _dockDetector.StateLabel,
+            ["message"] = string.Create(
+                CultureInfo.InvariantCulture,
+                $"Position recalibrée dans « {room.Name} » : décalage base {yawOffset:+0.0;-0.0;0.0}° (score={diff:F1})."),
+        });
+    }
+
+    private Dictionary<string, object?> HandleRoomList()
+    {
+        var rooms = _roomMaps.ListRooms()
+            .Select(r => new Dictionary<string, object?>
+            {
+                ["id"] = r.Id,
+                ["name"] = r.Name,
+                ["summary"] = r.Summary,
+                ["updated_utc"] = r.UpdatedUtc.ToString("O"),
+                ["has_reference_thumb"] = !string.IsNullOrWhiteSpace(r.ReferenceThumbBase64),
+                ["landmarks"] = r.Landmarks.Select(l => new Dictionary<string, object?>
+                {
+                    ["label"] = l.Label,
+                    ["camera"] = l.Camera,
+                    ["yaw"] = l.Yaw,
+                    ["pitch"] = l.Pitch,
+                    ["description"] = l.Description,
+                }).ToList(),
+            })
+            .ToList();
+        MuseRoomEntry? cur = _roomMaps.GetCurrentRoom();
+        return Ok(new Dictionary<string, object?>
+        {
+            ["current_room_id"] = cur?.Id,
+            ["current_room_name"] = cur?.Name,
+            ["current_room_summary"] = cur?.Summary,
+            ["dock_state"] = _dockDetector.StateLabel,
+            ["rooms"] = rooms,
         });
     }
 
