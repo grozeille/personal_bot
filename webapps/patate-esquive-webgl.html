@@ -291,7 +291,7 @@
 
   /* ---------------- Thèmes ---------------- */
   var LEVELS = [
-    { name: "Bonbons", duration: 3600, fog: "#ffd9e8", blocks: ["#ff6fa5", "#ffa4c0", "#d18cff"] },
+    { name: "Bonbons", duration: 3600, fog: "#ffb8d4", blocks: ["#ff6fa5", "#ffa4c0", "#d18cff"] },
     { name: "Océan",   duration: 3200, fog: "#0e6396", blocks: ["#ff7b54", "#ffa26b", "#ffd56b"] },
     { name: "Désert",  duration: 2900, fog: "#f2d5a0", blocks: ["#c8552e", "#e07a3f", "#a83e22"] },
     { name: "Espace",  duration: 2500, fog: "#05060f", blocks: ["#6a55e0", "#7b5cff", "#9d4edd"] },
@@ -396,10 +396,11 @@
     });
     if (withFace) face(g, cx, cy, r * 0.55, "#7a3a10");
   }
-  // Peintres [paroi, sol, plafond] par thème. Bonbons : paroi bonbon
-  // pastel (rayures douces + bonbons emballés peints, peu chargé pour
-  // garder l'ouverture lisible), sol tablette de chocolat à carrés
-  // biseautés, plafond doux assorti. Château : pierre gris-bleu.
+  // Peintres [paroi, sol, plafond] par thème. Bonbons : paroi rose
+  // bonbon soutenu comme l'icône du jeu (facettes #ec407a/#f06292 +
+  // bonbons emballés peints, peu chargé pour garder l'ouverture
+  // lisible), sol tablette de chocolat brun chaud (#5d2f16/#6d3a1a)
+  // à carrés biseautés, plafond rose assorti. Château : pierre gris-bleu.
   function wrappedCandyPaint(g, cx, cy, s, c1, c2, rot) {
     g.save();
     g.translate(cx, cy);
@@ -545,56 +546,62 @@
     }
   }
   var SURFACE_PAINT = [
-    [ // Bonbons : murs bonbon pastel, sol chocolat, plafond doux
+    [ // Bonbons : murs rose bonbon soutenu, sol chocolat, plafond rose
       function (g) {
-        g.fillStyle = "#ffffff"; g.fillRect(0, 0, 256, 256);
-        // Rayures diagonales douces, période 96 px en x : raccord parfait
+        // Rose bonbon soutenu de l'icône : fond #ec407a, facettes
+        // diagonales #f06292, liseré clair et liseré profond.
+        g.fillStyle = "#ec407a"; g.fillRect(0, 0, 256, 256);
+        // Facettes diagonales, période 96 px en x : raccord parfait
         wrapX(g, function () {
           g.save();
           g.translate(128, 128); g.rotate(-0.42);
           for (var i = -4; i < 5; i++) {
-            g.fillStyle = "rgba(255,170,210,0.42)";
+            g.fillStyle = "#f06292";
             g.fillRect(i * 96 - 17, -220, 34, 440);
-            g.fillStyle = "rgba(160,235,205,0.35)";
+            g.fillStyle = "rgba(248,187,208,0.85)";
             g.fillRect(i * 96 + 24, -220, 11, 440);
+            g.fillStyle = "rgba(173,20,87,0.55)";
+            g.fillRect(i * 96 - 23, -220, 6, 440);
           }
           g.restore();
         });
         // Bonbons emballés peints + pois, discrets (pas d'objet collé :
-        // juste le motif de la texture, le décor 3D est au sol)
+        // juste le motif de la texture, le décor 3D est au sol).
+        // Couleurs franches pour rester lisibles sur le rose soutenu.
         wrapX(g, function () {
-          wrappedCandyPaint(g, 62, 66, 34, "#ff8fab", "#e75480", -0.25);
+          wrappedCandyPaint(g, 62, 66, 34, "#7be8c3", "#12a594", -0.25);
           wrappedCandyPaint(g, 188, 172, 30, "#6be3ff", "#1e9be0", 0.3);
           wrappedCandyPaint(g, 196, 52, 24, "#c9a6ff", "#8b4fd8", 0.15);
           wrappedCandyPaint(g, 48, 196, 26, "#ffd93b", "#e8a812", -0.35);
         });
-        speckles(g, 13, 26, "rgba(255,255,255,0.8)", 3.5);
-        speckles(g, 14, 18, "rgba(231,84,128,0.35)", 3);
+        speckles(g, 13, 26, "rgba(255,255,255,0.85)", 3.5);
+        speckles(g, 14, 18, "rgba(136,14,79,0.45)", 3);
         // Plinthe au pied du mur (bas de la texture = sol)
-        g.fillStyle = "rgba(210,90,140,0.22)"; g.fillRect(0, 242, 256, 14);
-        g.fillStyle = "rgba(255,255,255,0.55)"; g.fillRect(0, 238, 256, 4);
+        g.fillStyle = "rgba(136,14,79,0.45)"; g.fillRect(0, 242, 256, 14);
+        g.fillStyle = "rgba(255,255,255,0.65)"; g.fillRect(0, 238, 256, 4);
       },
       function (g) {
-        // Tablette de chocolat : 4×4 carrés biseautés par tuile.
-        // Rainure sombre entre carrés, relief clair en haut-gauche,
-        // ombre en bas-droite, reflet cacao sur le dessus.
-        g.fillStyle = "#5a3016"; g.fillRect(0, 0, 256, 256);
+        // Tablette de chocolat brun chaud de l'icône (#5d2f16 /
+        // #6d3a1a) : 4×4 carrés biseautés par tuile. Rainure sombre
+        // entre carrés, relief clair en haut-gauche, ombre en
+        // bas-droite, reflet cacao sur le dessus.
+        g.fillStyle = "#3d1d0c"; g.fillRect(0, 0, 256, 256);
         var cell = 64, inset = 5, bev = 11;
         for (var y = 0; y < 4; y++) for (var x = 0; x < 4; x++) {
           var x0 = x * cell + inset, y0 = y * cell + inset;
           var w = cell - inset * 2, h = cell - inset * 2;
           // Flanc du carré (dégradé diagonal)
           var grad = g.createLinearGradient(x0, y0, x0 + w, y0 + h);
-          grad.addColorStop(0, "#a9713f");
-          grad.addColorStop(0.45, "#8a5230");
-          grad.addColorStop(1, "#653a1e");
+          grad.addColorStop(0, "#7a421f");
+          grad.addColorStop(0.45, "#6d3a1a");
+          grad.addColorStop(1, "#4e2712");
           g.fillStyle = grad;
           rr(g, x0, y0, w, h, 9); g.fill();
-          // Dessus du carré, plus clair
+          // Dessus du carré, brun chaud un cran plus clair que le flanc
           var top = g.createLinearGradient(x0 + bev, y0 + bev, x0 + w - bev, y0 + h - bev);
-          top.addColorStop(0, "#bd854e");
-          top.addColorStop(0.55, "#9c6238");
-          top.addColorStop(1, "#7a4826");
+          top.addColorStop(0, "#8a4f24");
+          top.addColorStop(0.55, "#6d3a1a");
+          top.addColorStop(1, "#5d2f16");
           g.fillStyle = top;
           rr(g, x0 + bev, y0 + bev, w - bev * 2, h - bev * 2, 6); g.fill();
           // Arêtes du biseau : lumière haut/gauche, ombre bas/droite
@@ -622,17 +629,17 @@
         speckles(g, 15, 30, "rgba(40,18,6,0.35)", 2);
       },
       function (g) {
-        // Plafond crème rosé, pois pastel très doux
+        // Plafond rose bonbon soutenu assorti aux murs, pois clairs
         var grad = g.createLinearGradient(0, 0, 0, 256);
-        grad.addColorStop(0, "#fff0f7");
-        grad.addColorStop(0.5, "#ffffff");
-        grad.addColorStop(1, "#fff0f7");
+        grad.addColorStop(0, "#f06292");
+        grad.addColorStop(0.5, "#ec407a");
+        grad.addColorStop(1, "#f06292");
         g.fillStyle = grad; g.fillRect(0, 0, 256, 256);
         wrapX(g, function () {
-          [[42, 60, "#ffb3d1"], [128, 150, "#a8e8cc"], [214, 70, "#c9a6ff"],
-           [84, 212, "#ffe29a"], [196, 196, "#ffb3d1"], [20, 140, "#a8e8cc"]].forEach(function (p) {
+          [[42, 60, "#f8bbd0"], [128, 150, "#a8e8cc"], [214, 70, "#ffffff"],
+           [84, 212, "#ffe29a"], [196, 196, "#f8bbd0"], [20, 140, "#ffffff"]].forEach(function (p) {
             g.fillStyle = p[2];
-            g.globalAlpha = 0.55;
+            g.globalAlpha = 0.6;
             g.beginPath(); g.arc(p[0], p[1], 13, 0, 7); g.fill();
             g.globalAlpha = 1;
           });
