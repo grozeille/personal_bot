@@ -723,7 +723,7 @@ internal sealed class MuseFaceTracker : IAsyncDisposable
                 int framesSeen = 0;
                 bool warmedUp = false;
                 double lastWarmupPushMs = -1000.0;
-                double lastEmitMs = -1000.0;
+                double lastCycleStartMs = -1000.0;
                 double lastYunetStartMs = -1000.0;
                 double lastYunetHitMs = -1000.0;
                 double lastFoundEmitMs = -1000.0;
@@ -749,8 +749,9 @@ internal sealed class MuseFaceTracker : IAsyncDisposable
                 double windowMaxGapMs = 0.0;
                 var windowInferList = new List<double>(256);
 
-                // Cadence minimale entre 2 inférences YuNet (évite de saturer l'Atom si la caméra pousse 30 fps).
-                double yunetMinIntervalMs = Math.Max(targetIntervalMs, 65.0);
+                // Cadence minimale entre 2 inférences YuNet (mesurée au départ du cycle, pas à la fin,
+                // pour éviter d'additionner inferMs + attente).
+                double yunetMinIntervalMs = Math.Max(targetIntervalMs, 55.0);
 
                 reader.FrameArrived += (sender, _) =>
                 {
@@ -760,7 +761,7 @@ internal sealed class MuseFaceTracker : IAsyncDisposable
                     try
                     {
                         double nowMs = session.SessionSw.Elapsed.TotalMilliseconds;
-                        if (warmedUp && (nowMs - lastEmitMs) < targetIntervalMs)
+                        if (warmedUp && (nowMs - lastCycleStartMs) < targetIntervalMs)
                         {
                             return;
                         }
@@ -797,6 +798,10 @@ internal sealed class MuseFaceTracker : IAsyncDisposable
 
                         framesSeen++;
                         nowMs = session.SessionSw.Elapsed.TotalMilliseconds;
+                        if (warmedUp)
+                        {
+                            lastCycleStartMs = nowMs;
+                        }
 
                         if (!warmedUp)
                         {
@@ -945,7 +950,6 @@ internal sealed class MuseFaceTracker : IAsyncDisposable
                         if (sample is not null)
                         {
                             double emitNowMs = session.SessionSw.Elapsed.TotalMilliseconds;
-                            lastEmitMs = emitNowMs;
                             session.TotalSamples++;
                             windowEmitted++;
                             windowLastFaces = sample.Faces;
