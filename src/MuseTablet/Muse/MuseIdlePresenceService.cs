@@ -111,6 +111,12 @@ internal sealed class IdlePresenceMachine
     public const double HighSearchPitchMinDeg = 48.0;
     public const double HighSearchPitchMaxDeg = 68.0;
     public const double CeilingSweepMarginDeg = 8.0; // marge sous le plafond pour le balayage à l'aveugle (ne limite PAS le suivi visage)
+    public const double IdleCenterDeadbandDeg = 6.0; // pas de micro-mouvement en veille/présence si déjà cadré
+    public const double ComfortMinXNorm = 0.22;
+    public const double ComfortMaxXNorm = 0.78;
+    public const double ComfortMinYNorm = 0.18;
+    public const double ComfortMaxYNorm = 0.76;
+    public const double ComfortEdgeMarginNorm = 0.04;
 
     private static readonly double[] LowYawBaseOrder = { 0.0, -35.0, 35.0, -65.0, 65.0 };
     private static readonly double[] HighYawCentralOrder = { 0.0, -35.0, 35.0 };
@@ -311,6 +317,27 @@ internal sealed class IdlePresenceMachine
         if (face.Score < minScore) return false;
         double wNorm = (double)face.Width / imgWidth;
         return wNorm >= MinFaceWidthNorm && wNorm <= MaxFaceWidthNorm;
+    }
+
+    /// <summary>
+    /// True si le visage est déjà confortablement visible dans le cadre : inutile de faire un micro-ajustement moteur.
+    /// </summary>
+    public static bool IsFaceComfortablyVisible(DetectedFace face, int imgWidth, int imgHeight)
+    {
+        if (face is null || imgWidth <= 0 || imgHeight <= 0) return false;
+        double cx = face.TargetX / imgWidth;
+        double cy = face.TargetY / imgHeight;
+        if (cx < ComfortMinXNorm || cx > ComfortMaxXNorm) return false;
+        if (cy < ComfortMinYNorm || cy > ComfortMaxYNorm) return false;
+
+        double left = face.X / imgWidth;
+        double right = (face.X + face.Width) / imgWidth;
+        double top = face.Y / imgHeight;
+        double bottom = (face.Y + face.Height) / imgHeight;
+        return left >= ComfortEdgeMarginNorm
+            && right <= (1.0 - ComfortEdgeMarginNorm)
+            && top >= ComfortEdgeMarginNorm
+            && bottom <= (1.0 - ComfortEdgeMarginNorm);
     }
 
     public void Configure(IdlePresenceConfig newConfig, DateTime utcNow)
@@ -926,14 +953,22 @@ internal sealed class MuseIdlePresenceService : IDisposable
             async Task CenterOnFaceAsync(DetectedFace initialFace, int fw, int fh)
             {
                 DetectedFace f = initialFace;
+                if (IdlePresenceMachine.IsFaceComfortablyVisible(f, fw, fh))
+                {
+                    return;
+                }
                 for (int step = 0; step < 2 && !ct.IsCancellationRequested; step++)
                 {
+                    if (IdlePresenceMachine.IsFaceComfortablyVisible(f, fw, fh))
+                    {
+                        break;
+                    }
                     double errX = (f.TargetX / fw) - MuseFaceFramingController.TargetXNorm;
                     double targetY = MuseFaceFramingController.ComputeTargetYNorm(f, fh);
                     double errY = (f.TargetY / fh) - targetY;
                     double dYaw = Math.Clamp(-errX * MuseFaceFramingController.HorizontalFovDeg * MuseFaceFramingController.Gain, -MuseFaceFramingController.MaxStepDeg, MuseFaceFramingController.MaxStepDeg);
                     double dPitch = Math.Clamp(-errY * MuseFaceFramingController.VerticalFovDeg * MuseFaceFramingController.Gain, -MuseFaceFramingController.MaxStepDeg, MuseFaceFramingController.MaxStepDeg);
-                    if (Math.Abs(dYaw) < MuseFaceFramingController.MoveDeadbandDeg && Math.Abs(dPitch) < MuseFaceFramingController.MoveDeadbandDeg)
+                    if (Math.Abs(dYaw) < IdlePresenceMachine.IdleCenterDeadbandDeg && Math.Abs(dPitch) < IdlePresenceMachine.IdleCenterDeadbandDeg)
                     {
                         break;
                     }
@@ -966,41 +1001,59 @@ internal sealed class MuseIdlePresenceService : IDisposable
                 }
                 else
                 {
-                    double? lastYaw;
-                    lock (_lock) lastYaw = _machine.LastFaceYaw;
-                    double? ceilingPitch = _roomCeilingPitchProvider?.Invoke();
-                    double highPitch = IdlePresenceMachine.ResolveHighSearchPitchDeg(ceilingPitch);
-                    (double Yaw, double Pitch)[] poses = IdlePresenceMachine.BuildSweepPoses(lastYaw, ceilingPitch);
-                    _log?.Invoke(string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"IdlePresence sweep: poses={poses.Length} highPitch={highPitch:0.#}° ceilingRef={(ceilingPitch.HasValue ? ceilingPitch.Value.ToString("0.#", CultureInfo.InvariantCulture) + "°" : "none")}"));
-                    bool first = true;
-                    foreach (var (yaw, pitch) in poses)
+                    double startYaw = currentYaw;
+                    double startPitch = currentPitch;
+                    // Vérifier d'abord la pose courante SANS bouger la tête (évite de partir sur last_face_yaw si quelqu'un est déjà devant).
+                    var (initialHit, iw, ih) = await SamplePositionAsync(SamplesPerPosition, warmup: true).ConfigureAwait(false);
+                    if (initialHit is not null)
                     {
-                        ct.ThrowIfCancellationRequested();
-                        if (sw.ElapsedMilliseconds >= MaxCycleMs - 1500) break;
-
-                        if (Math.Abs(yaw - currentYaw) >= 1.5 || Math.Abs(pitch - currentPitch) >= 1.5)
-                        {
-                            await MoveSlowlyToAsync(yaw, pitch).ConfigureAwait(false);
-                        }
-
-                        var (hit, w, h) = await SamplePositionAsync(SamplesPerPosition, warmup: first).ConfigureAwait(false);
-                        first = false;
-                        if (hit is not null)
-                        {
-                            foundFace = true;
-                            await CenterOnFaceAsync(hit, w, h).ConfigureAwait(false);
-                            head.GestureAnchorYawDeg = currentYaw;
-                            head.GestureAnchorPitchDeg = currentPitch;
-                            break;
-                        }
+                        foundFace = true;
+                        await CenterOnFaceAsync(initialHit, iw, ih).ConfigureAwait(false);
+                        head.GestureAnchorYawDeg = currentYaw;
+                        head.GestureAnchorPitchDeg = currentPitch;
                     }
-
-                    if (!foundFace)
+                    else
                     {
-                        await MoveSlowlyToAsync(0.0, MuseHeadController.ActiveRestPitchDeg).ConfigureAwait(false);
-                        head.ResetGestureAnchor();
+                        double? lastYaw;
+                        lock (_lock) lastYaw = _machine.LastFaceYaw;
+                        double? ceilingPitch = _roomCeilingPitchProvider?.Invoke();
+                        double highPitch = IdlePresenceMachine.ResolveHighSearchPitchDeg(ceilingPitch);
+                        (double Yaw, double Pitch)[] poses = IdlePresenceMachine.BuildSweepPoses(lastYaw, ceilingPitch);
+                        _log?.Invoke(string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"IdlePresence sweep: poses={poses.Length} highPitch={highPitch:0.#}° ceilingRef={(ceilingPitch.HasValue ? ceilingPitch.Value.ToString("0.#", CultureInfo.InvariantCulture) + "°" : "none")}"));
+                        foreach (var (yaw, pitch) in poses)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            if (sw.ElapsedMilliseconds >= MaxCycleMs - 1500) break;
+
+                            // Pose initiale déjà inspectée avant de bouger.
+                            if (Math.Abs(yaw - startYaw) < 10.0 && Math.Abs(pitch - startPitch) < 6.0)
+                            {
+                                continue;
+                            }
+
+                            if (Math.Abs(yaw - currentYaw) >= 1.5 || Math.Abs(pitch - currentPitch) >= 1.5)
+                            {
+                                await MoveSlowlyToAsync(yaw, pitch).ConfigureAwait(false);
+                            }
+
+                            var (hit, w, h) = await SamplePositionAsync(SamplesPerPosition, warmup: false).ConfigureAwait(false);
+                            if (hit is not null)
+                            {
+                                foundFace = true;
+                                await CenterOnFaceAsync(hit, w, h).ConfigureAwait(false);
+                                head.GestureAnchorYawDeg = currentYaw;
+                                head.GestureAnchorPitchDeg = currentPitch;
+                                break;
+                            }
+                        }
+
+                        if (!foundFace)
+                        {
+                            await MoveSlowlyToAsync(0.0, MuseHeadController.ActiveRestPitchDeg).ConfigureAwait(false);
+                            head.ResetGestureAnchor();
+                        }
                     }
                 }
             }

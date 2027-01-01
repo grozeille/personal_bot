@@ -423,4 +423,24 @@ public class MuseIdlePresenceTests
             if (Directory.Exists(dir)) Directory.Delete(dir, true);
         }
     }
+
+    [Fact]
+    public void IsFaceComfortablyVisible_SkipsUnnecessaryMicroAdjustments()
+    {
+        // Image 640x480 : visage bien visible décalé (cx ≈ 0.35, cy ≈ 0.55) => pas de micro-ajustement
+        var offCenterOk = new DetectedFace(160, 200, 128, 150, 0.9f, 0, 0, 0, 0, 0, 0);
+        Assert.True(IdlePresenceMachine.IsFaceComfortablyVisible(offCenterOk, 640, 480));
+
+        // Visage trop à gauche (cx ≈ 0.12) => recadrer
+        var tooLeft = new DetectedFace(20, 180, 120, 140, 0.9f, 0, 0, 0, 0, 0, 0);
+        Assert.False(IdlePresenceMachine.IsFaceComfortablyVisible(tooLeft, 640, 480));
+
+        // Visage centré horizontalement mais proche du bord haut (coupé) => recadrer
+        var clippedTop = new DetectedFace(260, 5, 120, 140, 0.9f, 0, 0, 0, 0, 0, 0);
+        Assert.False(IdlePresenceMachine.IsFaceComfortablyVisible(clippedTop, 640, 480));
+
+        // Visage trop bas (cy ≈ 0.85) => recadrer
+        var tooLow = new DetectedFace(260, 340, 120, 120, 0.9f, 0, 0, 0, 0, 0, 0);
+        Assert.False(IdlePresenceMachine.IsFaceComfortablyVisible(tooLow, 640, 480));
+    }
 }
