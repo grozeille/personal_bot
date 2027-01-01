@@ -225,12 +225,12 @@ public class MuseIdlePresenceTests
         Assert.Equal((33.0, 45.0), poses[0]);
         // +35° dédupliqué (écart < 10° avec 33°)
         Assert.DoesNotContain(poses, p => p.Pitch == 45.0 && Math.Abs(p.Yaw - 35.0) < 0.1);
-        // Passage haut central présent à +68°
-        Assert.Contains((0.0, 68.0), poses);
-        Assert.Contains((-35.0, 68.0), poses);
-        Assert.Contains((35.0, 68.0), poses);
-        Assert.DoesNotContain((-65.0, 68.0), poses);
-        Assert.DoesNotContain((65.0, 68.0), poses);
+        // Passage haut central présent à +54° (évite de fixer le plafond)
+        Assert.Contains((0.0, 54.0), poses);
+        Assert.Contains((-35.0, 54.0), poses);
+        Assert.Contains((35.0, 54.0), poses);
+        Assert.DoesNotContain((-65.0, 54.0), poses);
+        Assert.DoesNotContain((65.0, 54.0), poses);
     }
 
     [Fact]

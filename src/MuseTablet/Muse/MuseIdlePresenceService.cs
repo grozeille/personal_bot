@@ -107,7 +107,7 @@ internal sealed class IdlePresenceMachine
     public const double MaxFaceWidthNorm = 0.45;
     public const float MinConfirmScore = MuseFaceTracker.DefaultTrackScoreThreshold;
     public const double LowSearchPitchDeg = MuseHeadController.ActiveRestPitchDeg;
-    public const double HighSearchPitchDeg = MuseFaceFramingController.SearchHighPitchDeg;
+    public const double HighSearchPitchDeg = 54.0; // léger regard vers le haut (adulte debout), évite de fixer le plafond
 
     private static readonly double[] LowYawBaseOrder = { 0.0, -35.0, 35.0, -65.0, 65.0 };
     private static readonly double[] HighYawCentralOrder = { 0.0, -35.0, 35.0 };
@@ -568,9 +568,10 @@ internal sealed class IdlePresenceMachine
 /// </summary>
 internal sealed class MuseIdlePresenceService : IDisposable
 {
-    public const int StepSettleMs = 400;
+    public const int StepSettleMs = 700;
     public const int SamplesPerPosition = 3;
-    public const int MaxCycleMs = 20000;
+    public const int MaxCycleMs = 30000;
+    public const double SlowMoveDegPerSec = 28.0;
 
     private readonly string _configPath;
     private readonly Action<string>? _log;
@@ -876,6 +877,25 @@ internal sealed class MuseIdlePresenceService : IDisposable
                 return (null, w, h);
             }
 
+            async Task MoveSlowlyToAsync(double targetYaw, double targetPitch, double? maxSpeedDegPerSec = null)
+            {
+                double clampedYaw = Math.Clamp(targetYaw, MuseFaceFramingController.MinYawDeg, MuseFaceFramingController.MaxYawDeg);
+                double clampedPitch = Math.Clamp(targetPitch, MuseHeadController.MinGesturePitchDeg, MuseFaceFramingController.MaxPitchDeg);
+                double dist = Math.Max(Math.Abs(clampedYaw - currentYaw), Math.Abs(clampedPitch - currentPitch));
+                if (dist < 1.5) return;
+
+                double speed = maxSpeedDegPerSec ?? SlowMoveDegPerSec;
+                double durationSec = Math.Clamp(dist / speed, 0.45, 3.2);
+                string movesJson = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "[{{\"t\":0.0,\"yaw\":{0:F1},\"pitch\":{1:F1},\"roll\":0.0}},{{\"t\":{2:F2},\"yaw\":{3:F1},\"pitch\":{4:F1},\"roll\":0.0}}]",
+                    currentYaw, currentPitch, durationSec, clampedYaw, clampedPitch);
+                await head.SendAbsoluteMovesJsonAsync(movesJson, ct).ConfigureAwait(false);
+                currentYaw = clampedYaw;
+                currentPitch = clampedPitch;
+                await Task.Delay((int)Math.Round(durationSec * 1000.0) + StepSettleMs, ct).ConfigureAwait(false);
+            }
+
             async Task CenterOnFaceAsync(DetectedFace initialFace, int fw, int fh)
             {
                 DetectedFace f = initialFace;
@@ -891,13 +911,10 @@ internal sealed class MuseIdlePresenceService : IDisposable
                         break;
                     }
                     double nextYaw = Math.Clamp(currentYaw + dYaw, MuseFaceFramingController.MinYawDeg, MuseFaceFramingController.MaxYawDeg);
-                    double nextPitch = Math.Clamp(currentPitch + dPitch, MuseFaceFramingController.MinPitchDeg, MuseFaceFramingController.MaxPitchDeg);
-                    await head.SendPoseAsync(nextYaw, nextPitch, null, ct).ConfigureAwait(false);
-                    currentYaw = nextYaw;
-                    currentPitch = nextPitch;
+                    double nextPitch = Math.Clamp(currentPitch + dPitch, MuseFaceFramingController.MinPitchDeg, IdlePresenceMachine.HighSearchPitchDeg);
+                    await MoveSlowlyToAsync(nextYaw, nextPitch, maxSpeedDegPerSec: 36.0).ConfigureAwait(false);
                     head.GestureAnchorYawDeg = currentYaw;
                     head.GestureAnchorPitchDeg = currentPitch;
-                    await Task.Delay(StepSettleMs, ct).ConfigureAwait(false);
                     var (nextF, nw, nh) = await SamplePositionAsync(1, warmup: false).ConfigureAwait(false);
                     if (nextF is null) break;
                     f = nextF;
@@ -932,10 +949,7 @@ internal sealed class MuseIdlePresenceService : IDisposable
 
                         if (Math.Abs(yaw - currentYaw) >= 1.5 || Math.Abs(pitch - currentPitch) >= 1.5)
                         {
-                            await head.SendPoseAsync(yaw, pitch, null, ct).ConfigureAwait(false);
-                            currentYaw = yaw;
-                            currentPitch = pitch;
-                            await Task.Delay(StepSettleMs, ct).ConfigureAwait(false);
+                            await MoveSlowlyToAsync(yaw, pitch).ConfigureAwait(false);
                         }
 
                         var (hit, w, h) = await SamplePositionAsync(SamplesPerPosition, warmup: first).ConfigureAwait(false);
@@ -952,9 +966,7 @@ internal sealed class MuseIdlePresenceService : IDisposable
 
                     if (!foundFace)
                     {
-                        await head.SendPoseAsync(0.0, MuseHeadController.ActiveRestPitchDeg, null, ct).ConfigureAwait(false);
-                        currentYaw = 0.0;
-                        currentPitch = MuseHeadController.ActiveRestPitchDeg;
+                        await MoveSlowlyToAsync(0.0, MuseHeadController.ActiveRestPitchDeg).ConfigureAwait(false);
                         head.ResetGestureAnchor();
                     }
                 }
