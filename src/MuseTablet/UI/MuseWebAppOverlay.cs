@@ -39,12 +39,20 @@ internal sealed class MuseWebAppOverlay : Panel
     private static readonly Color ChipListening = Color.FromArgb(22, 128, 155);
     private static readonly Color ChipWorking = Color.FromArgb(62, 52, 108);
 
-    private const string BridgeScript = """
+    private const string BridgeScriptCore = """
         (function() {
+          if (window.__patateBridgeLoaded) return;
+          window.__patateBridgeLoaded = true;
+
           function post(obj) {
             try {
-              if (window.chrome && window.chrome.webview) {
-                window.chrome.webview.postMessage(JSON.stringify(obj));
+              var topWv = (window.top && window.top !== window && window.top.chrome && window.top.chrome.webview)
+                ? window.top.chrome.webview
+                : null;
+              var selfWv = (window.chrome && window.chrome.webview) ? window.chrome.webview : null;
+              var wv = topWv || selfWv;
+              if (wv) {
+                wv.postMessage(JSON.stringify(obj));
               }
             } catch (e) {}
           }
@@ -143,8 +151,44 @@ internal sealed class MuseWebAppOverlay : Panel
           ['pointerdown', 'touchstart', 'wheel', 'keydown'].forEach(function(evt) {
             window.addEventListener(evt, pingActivity, { passive: true, capture: true });
           });
+
+          if (window === window.top && typeof HTMLIFrameElement !== 'undefined') {
+            try {
+              var desc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'srcdoc');
+              if (desc && typeof desc.set === 'function') {
+                var origSet = desc.set;
+                Object.defineProperty(HTMLIFrameElement.prototype, 'srcdoc', {
+                  configurable: true,
+                  enumerable: desc.enumerable,
+                  get: desc.get,
+                  set: function(val) {
+                    try {
+                      var s = String(val === null || val === undefined ? '' : val);
+                      if (s.indexOf('__patateBridgeLoaded') === -1 && window.__patateBridgeSource) {
+                        var tag = '<script>' + window.__patateBridgeSource + '<\/script>';
+                        if (/<head[^>]*>/i.test(s)) {
+                          s = s.replace(/<head[^>]*>/i, function(m) { return m + tag; });
+                        } else if (/<html[^>]*>/i.test(s)) {
+                          s = s.replace(/<html[^>]*>/i, function(m) { return m + tag; });
+                        } else {
+                          s = tag + s;
+                        }
+                        val = s;
+                      }
+                    } catch (e) {}
+                    return origSet.call(this, val);
+                  }
+                });
+              }
+            } catch (e) {}
+          }
         })();
         """;
+
+    private static string BuildBridgeBootstrapScript() =>
+        $"window.__patateBridgeSource = {JsonSerializer.Serialize(BridgeScriptCore)};\n{BridgeScriptCore}";
+
+    internal static string BridgeScriptForTests => BridgeScriptCore;
 
     private const string DomInspectScript = """
         (function() {
@@ -1626,8 +1670,22 @@ internal sealed class MuseWebAppOverlay : Panel
             }
         };
 
-        await core.AddScriptToExecuteOnDocumentCreatedAsync(BridgeScript).ConfigureAwait(true);
+        await core.AddScriptToExecuteOnDocumentCreatedAsync(BuildBridgeBootstrapScript()).ConfigureAwait(true);
         core.WebMessageReceived += (_, e) => HandleWebMessage(e.TryGetWebMessageAsString());
+        core.FrameCreated += (_, e) =>
+        {
+            try
+            {
+                e.Frame.WebMessageReceived += (_, fe) =>
+                {
+                    if (_disposed) return;
+                    try { HandleWebMessage(fe.TryGetWebMessageAsString()); } catch { }
+                };
+            }
+            catch
+            {
+            }
+        };
 
         return wv;
     }

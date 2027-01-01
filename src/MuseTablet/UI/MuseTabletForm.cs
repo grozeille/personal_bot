@@ -4893,6 +4893,7 @@ internal sealed class MuseTabletForm : Form
                 AppendLog($"FaceTracker start parse warning: {ex.Message}");
             }
 
+            AppendLog($"FaceTracker action: face_tracking_start (targetHz={targetHz?.ToString() ?? "default"}, threads={intraOpNumThreads?.ToString() ?? "default"})");
             _webAppOverlay.TouchActivity();
             Volatile.Write(ref _activeFacePushGen, _webAppOverlay.CurrentFaceStreamGeneration);
             _ = _faceTracker.StartAsync(targetHz, intraOpNumThreads, _appCts.Token);
@@ -4905,6 +4906,7 @@ internal sealed class MuseTabletForm : Form
             {
                 return true;
             }
+            AppendLog("FaceTracker action: face_tracking_stop");
             long gen = Interlocked.Exchange(ref _activeFacePushGen, -1);
             if (gen >= 0)
             {

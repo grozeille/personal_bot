@@ -190,4 +190,15 @@ public class MuseFaceTrackerTests
             MuseDeviceTools.HighResCameraGate.Release();
         }
     }
+
+    [Fact]
+    public void BridgeScript_SupportsSrcdocIframes_AndDoesNotContainClosingScriptTag()
+    {
+        string bridge = MuseTablet.UI.MuseWebAppOverlay.BridgeScriptForTests;
+        Assert.Contains("__patateBridgeLoaded", bridge, StringComparison.Ordinal);
+        Assert.Contains("window.top.chrome.webview", bridge, StringComparison.Ordinal);
+        Assert.Contains("HTMLIFrameElement.prototype", bridge, StringComparison.Ordinal);
+        Assert.Contains("'srcdoc'", bridge, StringComparison.Ordinal);
+        Assert.DoesNotContain("</script>", bridge, StringComparison.OrdinalIgnoreCase);
+    }
 }
