@@ -1527,7 +1527,15 @@
   var faceLastAt = 0;         // performance.now() du dernier échantillon (tout type)
   var faceLastFoundAt = 0;    // idem, dernier found:true
   var faceSmooth = null;      // {cx, cy} lissé affichage, alpha ~0,5
-  var faceLost = false, faceLostSince = 0, faceStableSince = 0, faceLostPromptShown = false;
+  var faceLost = false, faceLostSince = 0, faceBackSince = 0, faceLostPromptShown = false;
+  // Seuils visage perdu / retrouvé. Le flux réel peut être intermittent
+  // ou plus lent que les 12 Hz visés : perte seulement après 900 ms
+  // sans aucun found, reprise dès que des found récents reviennent
+  // (compte à rebours court), sans exiger ni retour près de la
+  // référence ni stabilité de position — le joueur peut être déjà
+  // penché du bon côté quand on le revoit.
+  var FACE_LOST_MS = 900;   // aucun found depuis > 900 ms = perdu
+  var FACE_BACK_MS = 600;   // « Je te revois ! » puis reprise
   var faceMsg = "", faceMsgUntil = 0;
   var faceReturn = "start";   // après calibration : start | resume | leveldone | victory
   var faceReturnState = "idle";
@@ -1609,7 +1617,7 @@
   }
   function exitFaceMode(msg) {
     faceMode = false;
-    faceLost = false;
+    faceLost = false; faceBackSince = 0;
     faceLostPromptShown = false;
     faceZone = null;
     stopFaceTracking();
@@ -1627,7 +1635,7 @@
     faceTracking = false;
     var wasCalibrating = state === "calibrating" || state === "facecheck";
     faceMode = false;
-    faceLost = false;
+    faceLost = false; faceBackSince = 0;
     faceLostPromptShown = false;
     faceZone = null;
     if (wasCalibrating) {
@@ -1721,7 +1729,7 @@
     faceReturnState = state;
     state = "calibrating";
     paused = false;
-    faceLost = false;
+    faceLost = false; faceBackSince = 0;
     faceLostPromptShown = false;
     faceZone = null;
     calib.collect = [];
@@ -1951,27 +1959,55 @@
     var now = performance.now();
     if (state === "calibrating") { tickCalibration(now); return; }
     if (state === "facecheck") tickFaceCheck(now);
-    if (!faceCal || !faceSmooth || faceLost) return;
+    if (!faceCal || !faceSmooth) return;
+    // Perdu et pas encore revu : robot figé. Pendant le compte à
+    // rebours « Je te revois ! », le robot suit déjà la tête.
+    if (faceLost && !faceBackSince) return;
     if (state !== "wall" && state !== "banner" && state !== "verdict" &&
         state !== "facecheck") return;
-    if (now - faceLastFoundAt > 500) return; // visage périmé : robot figé
+    if (now - faceLastFoundAt > FACE_LOST_MS) return; // visage périmé : robot figé
     var d = faceDxDy(faceSmooth.cx, faceSmooth.cy);
     head.tx = clampNum(480 + clampNum(d.dx, -1.2, 1.2) * 300, 70, W - 70);
     head.ty = clampNum(330 + clampNum(d.dy, -0.4, 1.1) * 180, 90, H - 70);
   }
-  // Visage perdu > 500 ms en approche : couloir gelé (voir update),
-  // reprise après ~400 ms de visage stable, options après 10 s.
+  function recentFoundCount(now, windowMs) {
+    var n = 0;
+    for (var i = 0; i < faceSamples.length; i++) {
+      if (faceSamples[i].found && now - faceSamples[i].at <= windowMs) n++;
+    }
+    return n;
+  }
+  function faceLogFields(now) {
+    var d = (faceCal && faceSmooth) ? faceDxDy(faceSmooth.cx, faceSmooth.cy) : null;
+    return {
+      lastFoundAgoMs: faceLastFoundAt ? Math.round(now - faceLastFoundAt) : null,
+      recentFound: recentFoundCount(now, 700),
+      dx: d ? r1(d.dx * 100) / 100 : null,
+      dy: d ? r1(d.dy * 100) / 100 : null
+    };
+  }
+  // Visage perdu : aucun found depuis > 900 ms en approche, couloir
+  // gelé (voir update). Reprise dès que des found récents reviennent,
+  // quelle que soit la position : « Je te revois ! » + compte à
+  // rebours de 600 ms, validé par au moins 2 found récents (un seul
+  // échantillon isolé ne relance pas le mur). Boutons Recalibrer /
+  // Continuer au doigt seulement après 10 s réelles sans found.
   function faceLostTick() {
     if (!faceMode || demo || !faceCal) return;
     if (state !== "wall" && state !== "banner") return;
     var now = performance.now();
+    var age = faceLastFoundAt ? now - faceLastFoundAt : Infinity;
     if (!faceLost) {
-      if (now - faceLastFoundAt > 500) {
+      if (age > FACE_LOST_MS) {
         faceLost = true;
-        faceLostSince = faceLastFoundAt + 500;
-        faceStableSince = 0;
+        faceLostSince = faceLastFoundAt ? faceLastFoundAt + FACE_LOST_MS : now;
+        faceBackSince = 0;
         faceLostPromptShown = false;
-        faceLog({ event: "face_lost", level: level, wall: currentWall() });
+        var lf = faceLogFields(now);
+        faceLog({ event: "face_lost", level: level, wall: currentWall(),
+                  lastFoundAgoMs: lf.lastFoundAgoMs,
+                  recentFound: lf.recentFound, dx: lf.dx, dy: lf.dy });
+        refreshFaceOverlay();
       } else {
         // Recalibration proposée si la distance a beaucoup changé (w ±35 %)
         if (now - faceDriftWarnedAt > 60000) {
@@ -1991,18 +2027,44 @@
       }
       return;
     }
-    if (now - faceLastFoundAt <= 200) {
-      if (!faceStableSince) faceStableSince = now;
-      else if (now - faceStableSince >= 400) {
+    if (age <= FACE_LOST_MS) {
+      // On revoit le visage (peut-être par intermittence) : compte à
+      // rebours de reprise, boutons d'options masqués.
+      if (!faceBackSince) {
+        faceBackSince = now;
+        if (faceLostPromptShown) {
+          faceLostPromptShown = false;
+          refreshFaceOverlay();
+        }
+        var sf = faceLogFields(now);
+        faceLog({ event: "face_seen_again",
+                  lostMs: Math.round(now - faceLostSince),
+                  lastFoundAgoMs: sf.lastFoundAgoMs,
+                  recentFound: sf.recentFound, dx: sf.dx, dy: sf.dy });
+      }
+      if (now - faceBackSince >= FACE_BACK_MS &&
+          recentFoundCount(now, FACE_LOST_MS) >= 2 && age <= 700) {
         faceLost = false;
+        faceBackSince = 0;
         faceLostPromptShown = false;
-        faceLog({ event: "face_back", lostMs: Math.round(now - faceLostSince) });
+        var bf = faceLogFields(now);
+        faceLog({ event: "face_back",
+                  lostMs: Math.round(now - faceLostSince),
+                  lastFoundAgoMs: bf.lastFoundAgoMs,
+                  recentFound: bf.recentFound, dx: bf.dx, dy: bf.dy });
         refreshFaceOverlay();
       }
-    } else {
-      faceStableSince = 0;
+      return;
     }
-    if (faceLost && !faceLostPromptShown && now - faceLostSince > 10000) {
+    if (faceBackSince) {
+      // Revu un instant puis plus rien : nouvelle période de perte,
+      // le délai de 10 s avant les boutons repart de zéro.
+      faceBackSince = 0;
+      faceLostSince = faceLastFoundAt + FACE_LOST_MS;
+      faceLostPromptShown = false;
+      refreshFaceOverlay();
+    }
+    if (!faceLostPromptShown && now - faceLostSince > 10000) {
       faceLostPromptShown = true;
       refreshFaceOverlay();
     }
@@ -2307,7 +2369,7 @@
     hitsThisLevel = 0; totalHits = 0; totalCleared = 0; totalAttempted = 0;
     endless = false; victoryStars = 0; victoryNotified = false;
     paused = false;
-    faceLost = false; faceLostPromptShown = false;
+    faceLost = false; faceBackSince = 0; faceLostPromptShown = false;
     if (faceMode && !faceTracking) startFaceTracking(); // revanche caméra
     head.tx = 480; head.ty = 330; head.dizzy = 0;
     particles.length = 0;
@@ -2342,12 +2404,15 @@
         // jamais un BOUM — et disparaître ne valide pas « baisse-toi ».
         faceLost = true;
         faceLostSince = performance.now();
-        faceStableSince = 0;
+        faceBackSince = 0;
         faceLostPromptShown = false;
         wall.t = Math.max(0, wall.t - 0.8);
         wall.d = D_FAR - ((D_FAR - D_NEAR) / wallDuration()) * wall.t;
+        var vf = faceLogFields(performance.now());
         faceLog({ event: "verdict_deferred", level: level, wall: currentWall(),
-                  need: faceZoneFr(wall.zone) });
+                  need: faceZoneFr(wall.zone),
+                  lastFoundAgoMs: vf.lastFoundAgoMs,
+                  recentFound: vf.recentFound, dx: vf.dx, dy: vf.dy });
         refreshFaceOverlay();
         return;
       }
@@ -2431,7 +2496,7 @@
     hitsThisLevel = 0;
     teleResetLevel();
     paused = false;
-    faceLost = false; faceLostPromptShown = false;
+    faceLost = false; faceBackSince = 0; faceLostPromptShown = false;
     if (faceMode && !faceTracking) startFaceTracking();
     head.tx = 480; head.ty = 330;
     sndLevel();
@@ -2448,7 +2513,7 @@
     hitsThisLevel = 0;
     teleResetLevel();
     paused = false;
-    faceLost = false; faceLostPromptShown = false;
+    faceLost = false; faceBackSince = 0; faceLostPromptShown = false;
     if (faceMode && !faceTracking) startFaceTracking();
     head.tx = 480; head.ty = 330;
     sndLevel();
@@ -3706,8 +3771,14 @@
   // cx déjà en miroir) + boîte du visage. Renvoie true si frais.
   function drawFaceDot() {
     var g = hctx, now = performance.now();
-    var s = faceSamples.length ? faceSamples[faceSamples.length - 1] : null;
-    if (!s || !s.found || now - s.at > 500) return false;
+    // Dernier échantillon found (le flux peut intercaler des
+    // found:false), fraîcheur alignée sur le seuil de perte : le
+    // point ne clignote pas entre deux détections intermittentes.
+    var s = null;
+    for (var i = faceSamples.length - 1; i >= 0; i--) {
+      if (faceSamples[i].found) { s = faceSamples[i]; break; }
+    }
+    if (!s || now - s.at > FACE_LOST_MS) return false;
     var x = s.cx * W, y = s.cy * H;
     g.strokeStyle = "rgba(255,255,255,0.35)";
     g.lineWidth = 3;
@@ -3792,12 +3863,25 @@
     bigText("Tiens la pose un petit instant !", 480, 472, 30, "#ffffff", 700);
   }
   function drawFaceLost() {
-    var g = hctx;
+    var g = hctx, now = performance.now();
     g.fillStyle = "rgba(10,6,26,0.58)";
     g.fillRect(0, 0, W, H);
-    bigText("Je ne te vois plus !", 480, 210, 64, "#ffd93b");
-    bigText("Remets ta tête devant Patate", 480, 282, 36, "#ffffff");
-    bigText("Le mur t'attend, promis.", 480, 330, 32, "#ffffff", 700);
+    if (faceBackSince) {
+      // Des found reviennent : on le dit, compte à rebours de reprise.
+      bigText("Je te revois !", 480, 210, 64, "#7dffb0");
+      bigText("On repart dans un instant…", 480, 282, 36, "#ffffff");
+      var p = Math.min(1, (now - faceBackSince) / FACE_BACK_MS);
+      g.fillStyle = "rgba(255,255,255,0.25)";
+      rr(g, 330, 318, 300, 20, 10); g.fill();
+      if (p > 0) {
+        g.fillStyle = "#35e065";
+        rr(g, 330, 318, 300 * p, 20, 10); g.fill();
+      }
+    } else {
+      bigText("Je ne te vois plus !", 480, 210, 64, "#ffd93b");
+      bigText("Remets ta tête devant Patate", 480, 282, 36, "#ffffff");
+      bigText("Le mur t'attend, promis.", 480, 330, 32, "#ffffff", 700);
+    }
     drawFaceDot();
   }
   function drawHUD() {
@@ -4072,6 +4156,9 @@
       face: {
         mode: faceMode, tracking: faceTracking, status: faceStatus,
         calibrated: !!faceCal, lost: faceLost, zone: faceZone,
+        reSeen: !!faceBackSince,
+        lostPrompt: faceLostPromptShown,
+        recentFound: recentFoundCount(performance.now(), 700),
         checkStep: state === "facecheck" ? faceCheck.step : null,
         thr: { left: faceThr.left, right: faceThr.right, down: faceThr.down },
         cal: faceCal ? { cx0: faceCal.cx0, cy0: faceCal.cy0,
