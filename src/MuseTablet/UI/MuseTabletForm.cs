@@ -31,6 +31,8 @@ internal sealed class MuseTabletForm : Form
     private readonly MuseVoiceNoteClient _ttsPlayer = new();
     private readonly SKControl _canvas;
     private readonly MuseWebAppOverlay _webAppOverlay;
+    private readonly MuseFaceTracker _faceTracker;
+    private long _activeFacePushGen = -1;
     private readonly System.Windows.Forms.Timer _frameTimer;
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private readonly string? _requestedVmId;
@@ -351,6 +353,21 @@ internal sealed class MuseTabletForm : Form
             }
         };
         _webAppOverlay.WebActionRequested += HandleWebOverlayAction;
+        _faceTracker = new MuseFaceTracker(log: AppendLog);
+        _faceTracker.SampleReady += sample =>
+        {
+            long gen = Volatile.Read(ref _activeFacePushGen);
+            if (gen < 0) return;
+            _webAppOverlay.PushFaceSample(sample, gen);
+        };
+        _webAppOverlay.FaceTrackingShouldStop += reason =>
+        {
+            if (Interlocked.Exchange(ref _activeFacePushGen, -1) >= 0 || _faceTracker.IsRunning)
+            {
+                AppendLog($"FaceTracker auto-stop ({reason})");
+                _ = _faceTracker.StopAsync();
+            }
+        };
         _webAppOverlay.WebListenRequested += prompt => Ui(() =>
         {
             if (!_recording && !_speaking)
@@ -4846,9 +4863,64 @@ internal sealed class MuseTabletForm : Form
         }
     }
 
+    private bool HandleFaceTrackingAction(string actionName, string dataJson)
+    {
+        if (string.Equals(actionName, "face_tracking_start", StringComparison.OrdinalIgnoreCase))
+        {
+            int? targetHz = null;
+            int? intraOpNumThreads = null;
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(dataJson) ? "{}" : dataJson);
+                JsonElement root = doc.RootElement;
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    if (root.TryGetProperty("targetHz", out JsonElement hzEl) && hzEl.ValueKind == JsonValueKind.Number)
+                    {
+                        if (hzEl.TryGetInt32(out int hzInt)) targetHz = hzInt;
+                        else targetHz = (int)Math.Round(hzEl.GetDouble());
+                    }
+                    if (root.TryGetProperty("intraOpNumThreads", out JsonElement thEl)
+                        && thEl.ValueKind == JsonValueKind.Number
+                        && thEl.TryGetInt32(out int thInt))
+                    {
+                        intraOpNumThreads = thInt;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"FaceTracker start parse warning: {ex.Message}");
+            }
+
+            _webAppOverlay.TouchActivity();
+            Volatile.Write(ref _activeFacePushGen, _webAppOverlay.CurrentFaceStreamGeneration);
+            _ = _faceTracker.StartAsync(targetHz, intraOpNumThreads, _appCts.Token);
+            return true;
+        }
+
+        if (string.Equals(actionName, "face_tracking_stop", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!_faceTracker.IsRunning && Volatile.Read(ref _activeFacePushGen) < 0)
+            {
+                return true;
+            }
+            long gen = Interlocked.Exchange(ref _activeFacePushGen, -1);
+            if (gen >= 0)
+            {
+                _webAppOverlay.PushFaceSample(FaceSample.ForStatus("stopped", 0), gen);
+            }
+            _ = _faceTracker.StopAsync();
+            return true;
+        }
+
+        return false;
+    }
+
     private void HandleWebOverlayAction(string actionName, string dataJson)
     {
         if (HandlePetGameAction(actionName, dataJson)) return;
+        if (HandleFaceTrackingAction(actionName, dataJson)) return;
 
         MuseLiveLink? link = _liveLink;
         if (link is null) return;
@@ -5688,6 +5760,8 @@ internal sealed class MuseTabletForm : Form
         _appCts.Cancel();
         _recordCts?.Cancel();
         _wakeListener?.Dispose();
+        Volatile.Write(ref _activeFacePushGen, -1);
+        try { _faceTracker.DisposeAsync().AsTask().Wait(1500); } catch { }
         _webAppOverlay.Dispose();
         InterruptSpeech();
         _frameTimer.Stop();

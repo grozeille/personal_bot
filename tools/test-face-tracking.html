@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Diagnostic suivi visage Patate</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #0b1220;
+      color: #eef5ff;
+      font-family: 'Segoe UI', sans-serif;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      padding: 12px 16px;
+      background: #131d33;
+      border-bottom: 1px solid #24355a;
+    }
+    button, select {
+      background: #1e3358;
+      color: #fff;
+      border: 1px solid #35548c;
+      border-radius: 10px;
+      padding: 10px 16px;
+      font-size: 16px;
+      cursor: pointer;
+    }
+    button.start { background: #147a5b; border-color: #21a67e; }
+    button.stop { background: #8a2c38; border-color: #b84252; }
+    .status { font-weight: 600; color: #7ad7f0; margin-left: auto; }
+    .main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 290px;
+      gap: 12px;
+      padding: 12px 16px;
+      min-height: 0;
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      background: #070c16;
+      border: 1px solid #24355a;
+      border-radius: 12px;
+      display: block;
+    }
+    .stats {
+      background: #111a2e;
+      border: 1px solid #24355a;
+      border-radius: 12px;
+      padding: 14px;
+      font-family: Consolas, monospace;
+      font-size: 14px;
+      line-height: 1.6;
+      overflow: auto;
+    }
+    .hint {
+      font-family: 'Segoe UI', sans-serif;
+      font-size: 13px;
+      color: #9cb2d6;
+      margin-top: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <button class="start" id="btnStart">Démarrer caméra</button>
+    <button class="stop" id="btnStop">Arrêter</button>
+    <label>Hz:
+      <select id="selHz">
+        <option value="8">8</option>
+        <option value="10">10</option>
+        <option value="12" selected>12</option>
+        <option value="15">15</option>
+      </select>
+    </label>
+    <label>Threads:
+      <select id="selThreads">
+        <option value="2" selected>2</option>
+        <option value="1">1</option>
+      </select>
+    </label>
+    <span class="status" id="status">inactif</span>
+  </div>
+  <div class="main">
+    <canvas id="view" width="800" height="520"></canvas>
+    <div class="stats">
+      <div id="readout">En attente d'échantillons…</div>
+      <div class="hint">
+        Vérification §8.2 :<br>
+        • Penche-toi à <strong>ta droite</strong> : <code>cx</code> doit <strong>augmenter</strong> et le point aller à droite.<br>
+        • Sinon, lancer MuseTablet avec <code>MUSE_FACE_TRACK_MIRROR_X=0</code>.
+      </div>
+    </div>
+  </div>
+  <script>
+    (function () {
+      var canvas = document.getElementById('view');
+      var ctx = canvas.getContext('2d');
+      var statusEl = document.getElementById('status');
+      var readoutEl = document.getElementById('readout');
+      var ring = [];
+      var lastSample = null;
+      var lastStatus = 'inactif';
+
+      function draw() {
+        var W = canvas.width, H = canvas.height;
+        ctx.clearRect(0, 0, W, H);
+        ctx.strokeStyle = '#1f2e4f';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(W / 2, 0); ctx.lineTo(W / 2, H);
+        ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2);
+        ctx.stroke();
+
+        // Ovale guide centre
+        ctx.strokeStyle = '#33528a';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.ellipse(W / 2, H * 0.45, W * 0.13, H * 0.22, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        if (lastSample && lastSample.found) {
+          var x = lastSample.cx * W;
+          var y = lastSample.cy * H;
+          var bw = lastSample.w * W;
+          var bh = lastSample.h * H;
+          ctx.strokeStyle = 'rgba(78, 224, 174, 0.55)';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(x - bw / 2, y - bh / 2, bw, bh);
+
+          ctx.fillStyle = '#4ee0ae';
+          ctx.beginPath();
+          ctx.arc(x, y, 10, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      window.__patateFace = function (s) {
+        if (!s || typeof s !== 'object') return;
+        if (s.status) {
+          lastStatus = s.status;
+          statusEl.textContent = s.status;
+        }
+        if (typeof s.inferMs === 'number' && !s.status) {
+          lastStatus = s.found ? 'visage détecté' : 'aucun visage';
+          statusEl.textContent = lastStatus;
+        }
+        lastSample = s;
+        ring.push({ t: performance.now(), s: s });
+        if (ring.length > 30) ring.shift();
+
+        var hz = 0;
+        var det = ring.filter(function (x) { return !x.s.status; });
+        if (det.length >= 2) {
+          var dt = (det[det.length - 1].t - det[0].t) / 1000;
+          if (dt > 0) hz = (det.length - 1) / dt;
+        }
+        var avgInfer = 0;
+        if (det.length > 0) {
+          var sum = 0;
+          for (var i = 0; i < det.length; i++) sum += (det[i].s.inferMs || 0);
+          avgInfer = sum / det.length;
+        }
+
+        readoutEl.innerHTML =
+          'status  : ' + lastStatus + '<br>' +
+          'found   : ' + String(!!s.found) + '<br>' +
+          'faces   : ' + (s.faces ?? 0) + '<br>' +
+          'cx      : ' + (s.found ? s.cx.toFixed(4) : '-') + '<br>' +
+          'cy      : ' + (s.found ? s.cy.toFixed(4) : '-') + '<br>' +
+          'w       : ' + (s.found ? s.w.toFixed(4) : '-') + '<br>' +
+          'h       : ' + (s.found ? s.h.toFixed(4) : '-') + '<br>' +
+          'score   : ' + (s.found ? s.score.toFixed(4) : '-') + '<br>' +
+          'tms     : ' + (s.tms ?? 0) + ' ms<br>' +
+          'inferMs : ' + (typeof s.inferMs === 'number' ? s.inferMs.toFixed(1) : '-') + ' ms<br>' +
+          'avgInf  : ' + avgInfer.toFixed(1) + ' ms<br>' +
+          'hz réel : ' + hz.toFixed(1) + ' Hz';
+        draw();
+      };
+
+      document.getElementById('btnStart').addEventListener('click', function () {
+        if (!window.patate || typeof window.patate.action !== 'function') {
+          statusEl.textContent = 'error:no_bridge';
+          return;
+        }
+        ring = [];
+        window.patate.action('face_tracking_start', {
+          targetHz: Number(document.getElementById('selHz').value),
+          intraOpNumThreads: Number(document.getElementById('selThreads').value)
+        });
+      });
+
+      document.getElementById('btnStop').addEventListener('click', function () {
+        if (!window.patate || typeof window.patate.action !== 'function') return;
+        window.patate.action('face_tracking_stop', {});
+      });
+
+      draw();
+    })();
+  </script>
+</body>
+</html>

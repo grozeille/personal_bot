@@ -64,7 +64,8 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
         int inputWidth = 320,
         int inputHeight = 256,
         float scoreThreshold = 0.60f,
-        float nmsThreshold = 0.30f)
+        float nmsThreshold = 0.30f,
+        int intraOpNumThreads = 2)
     {
         if (onnxBytes is not { Length: > 0 })
         {
@@ -76,7 +77,7 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
 
         using var opts = new SessionOptions
         {
-            IntraOpNumThreads = 2,
+            IntraOpNumThreads = Math.Clamp(intraOpNumThreads, 1, 4),
             InterOpNumThreads = 1,
             GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
         };
@@ -103,7 +104,8 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
         int inputWidth = 320,
         int inputHeight = 256,
         float scoreThreshold = 0.60f,
-        float nmsThreshold = 0.30f)
+        float nmsThreshold = 0.30f,
+        int intraOpNumThreads = 2)
     {
         using Stream? stream = typeof(MuseYuNetFaceDetector).Assembly.GetManifestResourceStream(DefaultResourceName);
         if (stream is null)
@@ -112,7 +114,7 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
         }
         using var ms = new MemoryStream();
         stream.CopyTo(ms);
-        return new MuseYuNetFaceDetector(ms.ToArray(), inputWidth, inputHeight, scoreThreshold, nmsThreshold);
+        return new MuseYuNetFaceDetector(ms.ToArray(), inputWidth, inputHeight, scoreThreshold, nmsThreshold, intraOpNumThreads);
     }
 
     public IReadOnlyList<DetectedFace> DetectFromJpeg(byte[] jpegBytes)

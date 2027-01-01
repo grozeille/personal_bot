@@ -216,6 +216,8 @@ internal sealed class MuseWebAppOverlay : Panel
     private bool _subresourceFilterActive;
     private bool _lastWebSiteOrAppOpen;
     private DateTime _lastActivityUtc = DateTime.UtcNow;
+    private long _faceStreamGen;
+    private long _lastFacePushErrTicks;
     private bool _disposed;
 
     public bool IsOpen => _isOpen && !_isSpotifyBackground;
@@ -271,7 +273,69 @@ internal sealed class MuseWebAppOverlay : Panel
     public event Action<string?>? WebListenRequested;
     public event Action<string>? WebMessageToPatate;
     public event Action<string, string>? WebActionRequested;
+    public event Action<string>? FaceTrackingShouldStop;
     public event Action<string>? LogMessage;
+
+    public long CurrentFaceStreamGeneration => Volatile.Read(ref _faceStreamGen);
+
+    private void InvalidateFaceTracking(string reason)
+    {
+        Interlocked.Increment(ref _faceStreamGen);
+        FaceTrackingShouldStop?.Invoke(reason);
+    }
+
+    public void PushFaceSample(FaceSample sample, long? expectedGeneration = null)
+    {
+        if (_disposed || !_isOpen || sample is null) return;
+        long gen = expectedGeneration ?? Volatile.Read(ref _faceStreamGen);
+        if (Volatile.Read(ref _faceStreamGen) != gen) return;
+        if (_webView?.CoreWebView2 is null) return;
+
+        string script = MuseFaceTracker.BuildPushScript(sample);
+
+        void DispatchOnUi()
+        {
+            try
+            {
+                if (_disposed || !_isOpen || Volatile.Read(ref _faceStreamGen) != gen) return;
+                CoreWebView2? core = _webView?.CoreWebView2;
+                if (core is null) return;
+                _ = core.ExecuteScriptAsync(script);
+            }
+            catch (Exception ex)
+            {
+                LogFacePushErrorThrottled(ex);
+            }
+        }
+
+        try
+        {
+            if (InvokeRequired)
+            {
+                if (!IsHandleCreated) return;
+                BeginInvoke(new Action(DispatchOnUi));
+            }
+            else
+            {
+                DispatchOnUi();
+            }
+        }
+        catch (Exception ex)
+        {
+            LogFacePushErrorThrottled(ex);
+        }
+    }
+
+    private void LogFacePushErrorThrottled(Exception ex)
+    {
+        long nowTicks = DateTime.UtcNow.Ticks;
+        long prevTicks = Interlocked.Read(ref _lastFacePushErrTicks);
+        if (nowTicks - prevTicks < TimeSpan.TicksPerSecond) return;
+        if (Interlocked.CompareExchange(ref _lastFacePushErrTicks, nowTicks, prevTicks) == prevTicks)
+        {
+            LogMessage?.Invoke($"WebApp face push error: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
 
     internal sealed record WebAppDeclaredAction(string Name, string Description, string ParamsSummary);
     internal sealed record WebAppActionSpec(string App, IReadOnlyList<WebAppDeclaredAction> Actions);
@@ -570,6 +634,7 @@ internal sealed class MuseWebAppOverlay : Panel
     public async Task ShowHtmlAsync(string html, string? title)
     {
         if (_disposed) return;
+        InvalidateFaceTracking("show_html");
         NotifyIfLeavingSpotifyMode();
         TouchActivity();
         _isOpen = true;
@@ -620,6 +685,7 @@ internal sealed class MuseWebAppOverlay : Panel
         if (_disposed || string.IsNullOrWhiteSpace(url)) return;
         if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out Uri? uri)) return;
 
+        InvalidateFaceTracking("show_url");
         NotifyIfLeavingSpotifyMode();
         TouchActivity();
         _isOpen = true;
@@ -671,6 +737,10 @@ internal sealed class MuseWebAppOverlay : Panel
         if (_disposed || string.IsNullOrWhiteSpace(loopbackPlayerUrl)) return;
 
         bool alreadyShowingSpotify = _isOpen && string.Equals(_currentMode, "spotify", StringComparison.Ordinal) && _webView is not null;
+        if (!alreadyShowingSpotify)
+        {
+            InvalidateFaceTracking("show_spotify");
+        }
         TouchActivity();
         _isOpen = true;
         _isSpotifyBackground = background;
@@ -831,6 +901,7 @@ internal sealed class MuseWebAppOverlay : Panel
     public async Task ShowSpotifyOAuthAsync(string authUrl, string title = "Connexion Spotify (lecture seule)")
     {
         if (_disposed || string.IsNullOrWhiteSpace(authUrl)) return;
+        InvalidateFaceTracking("show_spotify_oauth");
         NotifyIfLeavingSpotifyMode();
         TouchActivity();
 
@@ -1095,6 +1166,7 @@ internal sealed class MuseWebAppOverlay : Panel
     public async Task ShowVideoAsync(byte[] videoBytes, string? mimeType, string? title, bool autoCloseOnEnd = true)
     {
         if (_disposed || videoBytes is not { Length: > 0 }) return;
+        InvalidateFaceTracking("show_video");
         NotifyIfLeavingSpotifyMode();
         TouchActivity();
         _isOpen = true;
@@ -1220,6 +1292,7 @@ internal sealed class MuseWebAppOverlay : Panel
 
     public void CloseApp()
     {
+        InvalidateFaceTracking("close_app");
         if (!_isOpen && _webView is null) return;
         bool wasSpotify = string.Equals(_currentMode, "spotify", StringComparison.Ordinal);
         bool wasSpotifyOAuth = string.Equals(_currentMode, "spotify_oauth", StringComparison.Ordinal);
@@ -1376,6 +1449,7 @@ internal sealed class MuseWebAppOverlay : Panel
                 || uri.StartsWith("blob:", StringComparison.OrdinalIgnoreCase)
                 || uri.StartsWith(VirtualMediaOrigin, StringComparison.OrdinalIgnoreCase))
             {
+                InvalidateFaceTracking("navigation");
                 return;
             }
 
@@ -1386,6 +1460,10 @@ internal sealed class MuseWebAppOverlay : Panel
                     e.Cancel = true;
                     RecordBlockedUrl(uri);
                     AddWebLog("warn", $"Spotify OAuth navigation blocked: {uri}", "nav");
+                }
+                else
+                {
+                    InvalidateFaceTracking("navigation");
                 }
                 return;
             }
@@ -1398,6 +1476,10 @@ internal sealed class MuseWebAppOverlay : Panel
                     RecordBlockedUrl(uri);
                     AddWebLog("warn", $"Spotify navigation blocked: {uri}", "nav");
                 }
+                else
+                {
+                    InvalidateFaceTracking("navigation");
+                }
                 return;
             }
 
@@ -1409,6 +1491,10 @@ internal sealed class MuseWebAppOverlay : Panel
                     RecordBlockedUrl(uri);
                     AddWebLog("warn", $"Navigation blocked outside {_allowedExternalRootHost}: {uri}", "nav");
                 }
+                else
+                {
+                    InvalidateFaceTracking("navigation");
+                }
                 return;
             }
 
@@ -1418,6 +1504,10 @@ internal sealed class MuseWebAppOverlay : Panel
                 e.Cancel = true;
                 RecordBlockedUrl(uri);
                 AddWebLog("warn", $"Navigation blocked: {uri}", "nav");
+            }
+            else
+            {
+                InvalidateFaceTracking("navigation");
             }
         };
         core.HistoryChanged += (_, _) => UpdateNavBackVisibility();
@@ -1615,6 +1705,7 @@ internal sealed class MuseWebAppOverlay : Panel
 
     private void DestroyWebView()
     {
+        InvalidateFaceTracking("destroy_webview");
         ClearActionSpecAndPending();
         _subresourceFilterActive = false;
         WebView2? wv = _webView;
