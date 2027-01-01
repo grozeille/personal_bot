@@ -659,6 +659,10 @@ internal sealed class MuseIdlePresenceService : IDisposable
         bool gateAcquired = false;
         var sw = Stopwatch.StartNew();
         int totalSamples = 0;
+        double lastLuma = 0.0;
+        float bestScoreSeen = 0.0f;
+        float bestFaceScoreSeen = 0.0f;
+        double bestWidthSeen = 0.0;
         double currentYaw = 0.0;
         double currentPitch = IdlePresenceMachine.LowSearchPitchDeg;
         bool foundFace = false;
@@ -741,13 +745,14 @@ internal sealed class MuseIdlePresenceService : IDisposable
 
             byte[]? frameBuf = null;
 
-            async Task<(DetectedFace? Face, int W, int H)> SamplePositionAsync(int maxSamples, bool warmup)
+            async Task<(DetectedFace? Face, int W, int H)> SamplePositionAsync(int maxSamples, bool warmup, int interSampleDelayMs = 80)
             {
                 int taken = 0;
+                int warmFrames = 0;
                 int w = 0;
                 int h = 0;
                 int attempts = 0;
-                int maxAttempts = warmup ? 18 : 10;
+                int maxAttempts = warmup ? 28 : 12;
                 var posSw = Stopwatch.StartNew();
 
                 while (attempts < maxAttempts && taken < maxSamples && !ct.IsCancellationRequested)
@@ -788,12 +793,16 @@ internal sealed class MuseIdlePresenceService : IDisposable
                         continue;
                     }
 
-                    if (warmup && posSw.ElapsedMilliseconds < 950)
+                    double luma = CameraCapture.MeasureAverageLuma(frameBuf!);
+                    lastLuma = luma;
+                    if (warmup)
                     {
-                        double luma = CameraCapture.MeasureAverageLuma(frameBuf!);
-                        if (luma < 12.0)
+                        warmFrames++;
+                        bool aeReady = (warmFrames >= 3 && posSw.ElapsedMilliseconds >= 350 && luma >= 28.0)
+                            || posSw.ElapsedMilliseconds >= 1500;
+                        if (!aeReady)
                         {
-                            await Task.Delay(60, ct).ConfigureAwait(false);
+                            await Task.Delay(80, ct).ConfigureAwait(false);
                             continue;
                         }
                         warmup = false;
@@ -802,12 +811,22 @@ internal sealed class MuseIdlePresenceService : IDisposable
                     taken++;
                     totalSamples++;
                     IReadOnlyList<DetectedFace> faces = detector.DetectFromBgra(frameBuf!, w, h);
+                    if (detector.LastMaxScore > bestScoreSeen) bestScoreSeen = detector.LastMaxScore;
+                    if (faces.Count > 0)
+                    {
+                        double fwNorm = (double)faces[0].Width / w;
+                        if (faces[0].Score >= bestFaceScoreSeen)
+                        {
+                            bestFaceScoreSeen = faces[0].Score;
+                            bestWidthSeen = fwNorm;
+                        }
+                    }
                     DetectedFace? valid = faces.FirstOrDefault(f => IdlePresenceMachine.IsValidPresenceFace(f, w, h));
                     if (valid is not null)
                     {
                         return (valid, w, h);
                     }
-                    await Task.Delay(60, ct).ConfigureAwait(false);
+                    await Task.Delay(interSampleDelayMs, ct).ConfigureAwait(false);
                 }
 
                 return (null, w, h);
@@ -847,7 +866,7 @@ internal sealed class MuseIdlePresenceService : IDisposable
             {
                 if (isWatchCheck)
                 {
-                    var (hit, w, h) = await SamplePositionAsync(2, warmup: true).ConfigureAwait(false);
+                    var (hit, w, h) = await SamplePositionAsync(4, warmup: true, interSampleDelayMs: 160).ConfigureAwait(false);
                     if (hit is not null)
                     {
                         foundFace = true;
@@ -929,10 +948,10 @@ internal sealed class MuseIdlePresenceService : IDisposable
 
             _log?.Invoke(string.Format(
                 CultureInfo.InvariantCulture,
-                "IdlePresence cycle mode={0} result={1} yaw={2:F1} pitch={3:F1} samples={4} ms={5}",
+                "IdlePresence cycle mode={0} result={1} yaw={2:F1} pitch={3:F1} samples={4} luma={5:F0} maxScore={6:F2} bestW={7:F2} ms={8}",
                 isWatchCheck ? "watch" : "scan",
                 foundFace ? "face" : "none",
-                currentYaw, currentPitch, totalSamples, sw.ElapsedMilliseconds));
+                currentYaw, currentPitch, totalSamples, lastLuma, bestScoreSeen, bestWidthSeen, sw.ElapsedMilliseconds));
 
             if (foundFace && !isWatchCheck)
             {
