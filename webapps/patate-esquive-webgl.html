@@ -44,6 +44,12 @@
     font-size: 17px; font-weight: 700;
   }
   #fps.slow { background: #3a1408; border-color: #8a4a12; color: #ffb35c; }
+  #faceDiag {
+    background: #0f2b33; border-color: #2fb3ba; color: #a7f3ea;
+    font-size: 14px; font-weight: 700;
+  }
+  #faceDiag[hidden] { display: none; }
+  #faceDiag.stale { background: #3a2a08; border-color: #8a6d12; color: #ffd93b; }
   #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; position: relative; }
   #stageInner {
     position: relative;
@@ -131,6 +137,7 @@
   @media (max-width: 560px) {
     .pill { font-size: 15px; padding: 4px 10px; }
     #fps { font-size: 14px; }
+    #faceDiag { font-size: 12.5px; }
     #levels button { font-size: 12.5px; padding: 4px 2px; }
     #moves button { min-height: 58px; }
     #hint { display: none; }
@@ -154,6 +161,7 @@
     <span class="pill" id="levelLabel">Niveau 1 · Bonbons</span>
     <span class="pill" id="dots" aria-label="Murs réussis dans le niveau"></span>
     <span class="pill" id="fps" title="Images par seconde · temps d'image moyen · pire image de la dernière seconde">-- FPS · -- ms · pire -- ms</span>
+    <span class="pill" id="faceDiag" hidden title="Visage détecté : échantillons par seconde (2 s glissantes) · âge du dernier échantillon">📷 -- Hz</span>
   </div>
 
   <div id="stage">
@@ -1506,14 +1514,20 @@
 
   /* ================================================================
      Mode caméra « Avec ma tête » (spec esquive-murs-camera §5-7).
-     Le natif MuseTablet détecte le visage en local (YuNet, 12 Hz) et
-     pousse des coordonnées normalisées, cx déjà en miroir : pencher
-     à sa droite fait augmenter cx, le robot va à droite. Ici :
-     calibration par médianes, validation éclair qui adapte les
-     seuils, classification en largeurs de visage avec hystérésis,
-     verdict sur la médiane des échantillons bruts des dernières
-     ~350 ms, pause douce si le visage est perdu (jamais de BOUM
-     injuste, disparaître ne valide pas « baisse-toi »).
+     Le natif MuseTablet détecte le visage en local (YuNet, cible
+     20 Hz demandée) et pousse des coordonnées normalisées, cx déjà
+     en miroir : pencher à sa droite fait augmenter cx, le robot va
+     à droite. Ici : calibration par médianes, validation éclair qui
+     adapte les seuils, classification en largeurs de visage avec
+     hystérésis, verdict tolérant au flux intermittent (médiane des
+     found des dernières ~800 ms, sinon dernière position connue).
+     Le flux réel est fortement intermittent (trous > 900 ms
+     fréquents) : aucun gel ni message pour un trou court, le robot
+     tient sa dernière position et le mur continue ; écran perdu
+     seulement après 2,5 s sans aucun found. Le mouvement est
+     reconstruit à 60 FPS par un filtre position-vitesse avec
+     extrapolation saturante (≤ 300 ms) puis maintien, lissé par un
+     ressort d'affichage — pas de sauts entre échantillons lents.
      Télémétrie console [esquive-face], jamais patate.send.
      ================================================================ */
   var faceMode = false;       // mode caméra choisi (survit à victoire/défaite pour la revanche)
@@ -1523,19 +1537,25 @@
   var FACE_THR_DEFAULT = { left: 0.75, right: 0.75, down: 0.65 };
   var faceThr = { left: 0.75, right: 0.75, down: 0.65 };
   var faceZone = null;        // zone courante avec hystérésis : left|right|down|null
-  var faceSamples = [];       // anneau borné, 30 derniers échantillons reçus
+  var faceSamples = [];       // anneau borné, 90 derniers échantillons reçus
   var faceLastAt = 0;         // performance.now() du dernier échantillon (tout type)
   var faceLastFoundAt = 0;    // idem, dernier found:true
-  var faceSmooth = null;      // {cx, cy} lissé affichage, alpha ~0,5
+  var faceSmooth = null;      // {cx, cy, w, h} position affichée, ressort à 60 FPS
+  var faceTrack = null;       // {cx, cy, vx, vy, w, h, at} mesure + vitesse estimée
+  var faceDispV = { x: 0, y: 0 }; // vitesse du ressort d'affichage (unités/s)
+  var faceDispAt = 0;         // dernier pas du ressort (performance.now)
+  var faceGaps = [];          // {at, gapMs} trous entre found, pour le diagnostic
+  var faceDiagLastLogAt = 0;  // dernier log [esquive-face] diag (toutes les 5 s)
   var faceLost = false, faceLostSince = 0, faceBackSince = 0, faceLostPromptShown = false;
-  // Seuils visage perdu / retrouvé. Le flux réel peut être intermittent
-  // ou plus lent que les 12 Hz visés : perte seulement après 900 ms
-  // sans aucun found, reprise dès que des found récents reviennent
-  // (compte à rebours court), sans exiger ni retour près de la
-  // référence ni stabilité de position — le joueur peut être déjà
-  // penché du bon côté quand on le revoit.
-  var FACE_LOST_MS = 900;   // aucun found depuis > 900 ms = perdu
-  var FACE_BACK_MS = 600;   // « Je te revois ! » puis reprise
+  // Seuils visage perdu / retrouvé. Le flux réel est fortement
+  // intermittent : perte seulement après 2,5 s sans aucun found
+  // (avant ça, aucun gel, aucun message, le mur continue et le robot
+  // tient sa dernière position). Reprise dès le premier found revenu,
+  // compte à rebours court, sans exiger ni retour près de la
+  // référence ni stabilité — le joueur peut être déjà penché du bon
+  // côté quand on le revoit.
+  var FACE_LOST_MS = 2500;  // aucun found depuis > 2,5 s = perdu
+  var FACE_BACK_MS = 400;   // « Je te revois ! » puis reprise
   var faceMsg = "", faceMsgUntil = 0;
   var faceReturn = "start";   // après calibration : start | resume | leveldone | victory
   var faceReturnState = "idle";
@@ -1597,13 +1617,113 @@
     faceZone = z === "centre" ? null : z;
   }
 
+  // Filtre position-vitesse : à chaque found, vitesse estimée par
+  // différence des mesures (lissée, bornée, amortie après un long
+  // trou). Entre échantillons, la cible affichée extrapole avec une
+  // avance saturante — pleine sur ~150 ms, figée après 300 ms — puis
+  // tient la dernière position connue pendant les trous. Le ressort
+  // d'affichage (critiquement amorti, tau 60 ms, intégré à chaque
+  // image) rend la trajectoire continue à 60 FPS même à 3-6 Hz
+  // d'échantillons irréguliers, sans saut à l'arrivée d'une mesure.
+  function faceLead(v, ageMs) {
+    var a = Math.min(ageMs, 300) / 1000;
+    return v * 0.14 * (1 - Math.exp(-a / 0.14));
+  }
+  function faceTrackUpdate(sample, now) {
+    if (!faceTrack || now - faceTrack.at > FACE_LOST_MS) {
+      faceTrack = { cx: sample.cx, cy: sample.cy, vx: 0, vy: 0,
+                    w: sample.w, h: sample.h, at: now };
+      if (!faceSmooth) {
+        faceSmooth = { cx: sample.cx, cy: sample.cy, w: sample.w, h: sample.h };
+        faceDispV.x = 0; faceDispV.y = 0; faceDispAt = now;
+      }
+      return;
+    }
+    var gap = (now - faceTrack.at) / 1000;
+    var rawVx = clampNum((sample.cx - faceTrack.cx) / Math.max(gap, 0.05), -0.7, 0.7);
+    var rawVy = clampNum((sample.cy - faceTrack.cy) / Math.max(gap, 0.05), -0.7, 0.7);
+    var a = 1 - Math.exp(-gap / 0.22);
+    var decay = gap > 0.6 ? Math.exp(-(gap - 0.6) / 0.5) : 1;
+    faceTrack.vx = clampNum((faceTrack.vx + a * (rawVx - faceTrack.vx)) * decay, -0.6, 0.6);
+    faceTrack.vy = clampNum((faceTrack.vy + a * (rawVy - faceTrack.vy)) * decay, -0.6, 0.6);
+    faceTrack.cx = sample.cx;
+    faceTrack.cy = sample.cy;
+    faceTrack.w += (sample.w - faceTrack.w) * 0.3;
+    faceTrack.h += (sample.h - faceTrack.h) * 0.3;
+    faceTrack.at = now;
+  }
+  function faceDisplayTick(now) {
+    if (!faceTrack) return;
+    if (!faceSmooth) {
+      faceSmooth = { cx: faceTrack.cx, cy: faceTrack.cy,
+                     w: faceTrack.w, h: faceTrack.h };
+      faceDispV.x = 0; faceDispV.y = 0; faceDispAt = now;
+      return;
+    }
+    var dt = Math.min(0.1, Math.max(0, (now - faceDispAt) / 1000));
+    faceDispAt = now;
+    if (dt <= 0) return;
+    var ageMs = now - faceTrack.at;
+    // Zone morte sur la vitesse : pas de dérive d'extrapolation au repos
+    var vx = faceTrack.vx > 0.02 ? faceTrack.vx - 0.02 :
+             faceTrack.vx < -0.02 ? faceTrack.vx + 0.02 : 0;
+    var vy = faceTrack.vy > 0.02 ? faceTrack.vy - 0.02 :
+             faceTrack.vy < -0.02 ? faceTrack.vy + 0.02 : 0;
+    var tx = clampNum(faceTrack.cx + faceLead(vx, ageMs), 0, 1);
+    var ty = clampNum(faceTrack.cy + faceLead(vy, ageMs), 0, 1);
+    var tau = 0.06, steps = Math.max(1, Math.ceil(dt / 0.008)), h = dt / steps, i;
+    for (i = 0; i < steps; i++) {
+      faceDispV.x = clampNum(faceDispV.x +
+        ((tx - faceSmooth.cx) / (tau * tau) - 2 * faceDispV.x / tau) * h, -0.9, 0.9);
+      faceDispV.y = clampNum(faceDispV.y +
+        ((ty - faceSmooth.cy) / (tau * tau) - 2 * faceDispV.y / tau) * h, -0.9, 0.9);
+      faceSmooth.cx = clampNum(faceSmooth.cx + faceDispV.x * h, -0.05, 1.05);
+      faceSmooth.cy = clampNum(faceSmooth.cy + faceDispV.y * h, -0.05, 1.05);
+    }
+    var kw = 1 - Math.exp(-dt / 0.15);
+    faceSmooth.w += (faceTrack.w - faceSmooth.w) * kw;
+    faceSmooth.h += (faceTrack.h - faceSmooth.h) * kw;
+  }
+  // Diagnostic flux : taux found réel sur 2 s glissantes (affiché à
+  // côté du compteur FPS) + log toutes les 5 s en mode caméra.
+  function faceFoundHz(now) { return recentFoundCount(now, 2000) / 2; }
+  function faceDiagTick(now) {
+    if (!faceMode) return;
+    if (!faceDiagLastLogAt) { faceDiagLastLogAt = now; return; }
+    if (now - faceDiagLastLogAt < 5000) return;
+    faceDiagLastLogAt = now;
+    var maxGap = faceLastFoundAt ? now - faceLastFoundAt : 0, i, s;
+    while (faceGaps.length && now - faceGaps[0].at > 6000) faceGaps.shift();
+    for (i = 0; i < faceGaps.length; i++) {
+      if (now - faceGaps[i].at <= 5000 && faceGaps[i].gapMs > maxGap) {
+        maxGap = faceGaps[i].gapMs;
+      }
+    }
+    var inferSum = 0, inferN = 0, scoreSum = 0, scoreN = 0;
+    for (i = 0; i < faceSamples.length; i++) {
+      s = faceSamples[i];
+      if (now - s.at > 5000) continue;
+      if (s.inferMs != null) { inferSum += s.inferMs; inferN++; }
+      if (s.found) { scoreSum += s.score; scoreN++; }
+    }
+    faceLog({
+      event: "diag", state: state,
+      foundHz: r1(faceFoundHz(now)),
+      maxGapMs: Math.round(maxGap),
+      inferMsAvg: inferN ? r1(inferSum / inferN) : null,
+      scoreAvg: scoreN ? Math.round(scoreSum / scoreN * 100) / 100 : null,
+      lastFoundAgoMs: faceLastFoundAt ? Math.round(now - faceLastFoundAt) : null,
+      lost: faceLost
+    });
+  }
+
   function patateActionAvailable() {
     return !!(window.patate && typeof window.patate.action === "function");
   }
   function startFaceTracking() {
     if (!patateActionAvailable()) return false;
     try {
-      window.patate.action("face_tracking_start", { targetHz: 12 });
+      window.patate.action("face_tracking_start", { targetHz: 20 });
       faceTracking = true;
       faceStatus = "starting";
       return true;
@@ -1684,17 +1804,18 @@
       at: now
     };
     faceSamples.push(sample);
-    if (faceSamples.length > 30) faceSamples.shift();
+    if (faceSamples.length > 90) faceSamples.shift();
     if (found) {
       var prevFoundAt = faceLastFoundAt;
       faceLastFoundAt = now;
-      if (!faceSmooth) faceSmooth = { cx: sample.cx, cy: sample.cy };
-      else {
-        faceSmooth.cx += (sample.cx - faceSmooth.cx) * 0.5;
-        faceSmooth.cy += (sample.cy - faceSmooth.cy) * 0.5;
+      if (prevFoundAt) {
+        faceGaps.push({ at: now, gapMs: now - prevFoundAt });
+        while (faceGaps.length && now - faceGaps[0].at > 6000) faceGaps.shift();
       }
+      faceTrackUpdate(sample, now);
       if (faceCal) {
-        var d = faceDxDy(sample.cx, sample.cy);
+        var zp = faceSmooth || sample;
+        var d = faceDxDy(zp.cx, zp.cy);
         updateFaceZone(d.dx, d.dy);
       }
       if (state === "calibrating" && !paused) {
@@ -1732,6 +1853,7 @@
     faceLost = false; faceBackSince = 0;
     faceLostPromptShown = false;
     faceZone = null;
+    if (faceTrack) { faceTrack.vx = 0; faceTrack.vy = 0; }
     calib.collect = [];
     calib.startedAt = performance.now();
     calib.msg = "";
@@ -1755,6 +1877,10 @@
     faceMsg = "";
     faceSamples.length = 0;
     faceSmooth = null;
+    faceTrack = null;
+    faceDispV.x = 0; faceDispV.y = 0; faceDispAt = 0;
+    faceGaps.length = 0;
+    faceDiagLastLogAt = performance.now();
     faceLastFoundAt = 0;
     if (!startFaceTracking()) {
       faceMode = false;
@@ -1844,6 +1970,7 @@
   }
   function acceptCalibration(now, st, forcedReason) {
     faceCal = { cx0: st.cx0, cy0: st.cy0, w0: st.w0, h0: st.h0 };
+    if (faceTrack) { faceTrack.vx = 0; faceTrack.vy = 0; } // pose immobile
     faceThr = { left: FACE_THR_DEFAULT.left, right: FACE_THR_DEFAULT.right,
                 down: FACE_THR_DEFAULT.down };
     faceZone = null;
@@ -1940,7 +2067,7 @@
     var step = FACE_CHECK_STEPS[faceCheck.step];
     if (!step) return;
     var disp = 0;
-    if (faceSmooth && faceCal && now - faceLastFoundAt <= 500) {
+    if (faceSmooth && faceCal && now - faceLastFoundAt <= 1500) {
       var d = faceDxDy(faceSmooth.cx, faceSmooth.cy);
       disp = step.zone === "left" ? -d.dx : step.zone === "right" ? d.dx : d.dy;
     }
@@ -1951,21 +2078,24 @@
       finishCheckStep(now);
     }
   }
-  // Avant le lissage de la tête : calibration/validation, et robot qui
-  // suit dx,dy en continu (bornés ±1,2 / -0,4…1,1), interpolé par le
-  // lissage existant entre les échantillons à 12 Hz.
+  // Avant le lissage de la tête : ressort d'affichage + diagnostic,
+  // calibration/validation, et robot qui suit dx,dy en continu
+  // (bornés ±1,2 / -0,4…1,1). Aucun gel pour un trou court : la
+  // position affichée extrapole ≤ 300 ms puis tient la dernière
+  // position connue, le mur continue. Même perdu (> 2,5 s), le robot
+  // reste là derrière l'écran perdu et repart en glissant dès le
+  // retour du visage.
   function facePreUpdate() {
-    if (!faceMode || demo || paused) return;
+    if (!faceMode || demo) return;
     var now = performance.now();
+    if (paused) { faceDispAt = now; faceDiagLastLogAt = now; return; }
+    faceDisplayTick(now);
+    faceDiagTick(now);
     if (state === "calibrating") { tickCalibration(now); return; }
     if (state === "facecheck") tickFaceCheck(now);
     if (!faceCal || !faceSmooth) return;
-    // Perdu et pas encore revu : robot figé. Pendant le compte à
-    // rebours « Je te revois ! », le robot suit déjà la tête.
-    if (faceLost && !faceBackSince) return;
     if (state !== "wall" && state !== "banner" && state !== "verdict" &&
         state !== "facecheck") return;
-    if (now - faceLastFoundAt > FACE_LOST_MS) return; // visage périmé : robot figé
     var d = faceDxDy(faceSmooth.cx, faceSmooth.cy);
     head.tx = clampNum(480 + clampNum(d.dx, -1.2, 1.2) * 300, 70, W - 70);
     head.ty = clampNum(330 + clampNum(d.dy, -0.4, 1.1) * 180, 90, H - 70);
@@ -1986,12 +2116,14 @@
       dy: d ? r1(d.dy * 100) / 100 : null
     };
   }
-  // Visage perdu : aucun found depuis > 900 ms en approche, couloir
-  // gelé (voir update). Reprise dès que des found récents reviennent,
-  // quelle que soit la position : « Je te revois ! » + compte à
-  // rebours de 600 ms, validé par au moins 2 found récents (un seul
-  // échantillon isolé ne relance pas le mur). Boutons Recalibrer /
-  // Continuer au doigt seulement après 10 s réelles sans found.
+  // Visage perdu : aucun found depuis > 2,5 s en approche seulement
+  // (avant ça, aucun gel ni message : le mur continue, le robot tient
+  // sa dernière position). Couloir gelé pendant l'écran perdu.
+  // Reprise dès le premier found revenu, quelle que soit la position :
+  // « Je te revois ! » + compte à rebours de 400 ms, sans exiger de
+  // second échantillon — si le flux retombe, on ne reperd le visage
+  // qu'après 2,5 s d'absence, donc pas d'alternance perdu/revu.
+  // Boutons Recalibrer / Continuer au doigt après 10 s sans found.
   function faceLostTick() {
     if (!faceMode || demo || !faceCal) return;
     if (state !== "wall" && state !== "banner") return;
@@ -2013,10 +2145,10 @@
         if (now - faceDriftWarnedAt > 60000) {
           var ws = [], i;
           for (i = 0; i < faceSamples.length; i++) {
-            var s = faceSamples[i];
-            if (s.found && now - s.at <= 3000) ws.push(s.w);
+            var smp = faceSamples[i];
+            if (smp.found && now - smp.at <= 4000) ws.push(smp.w);
           }
-          if (ws.length >= 20) {
+          if (ws.length >= 6) {
             var wMed = medianOf(ws);
             if (wMed < faceCal.w0 * 0.65 || wMed > faceCal.w0 * 1.35) {
               faceDriftWarnedAt = now;
@@ -2028,8 +2160,8 @@
       return;
     }
     if (age <= FACE_LOST_MS) {
-      // On revoit le visage (peut-être par intermittence) : compte à
-      // rebours de reprise, boutons d'options masqués.
+      // Un found est revenu : compte à rebours de reprise, boutons
+      // d'options masqués, robot déjà en train de suivre la tête.
       if (!faceBackSince) {
         faceBackSince = now;
         if (faceLostPromptShown) {
@@ -2042,8 +2174,7 @@
                   lastFoundAgoMs: sf.lastFoundAgoMs,
                   recentFound: sf.recentFound, dx: sf.dx, dy: sf.dy });
       }
-      if (now - faceBackSince >= FACE_BACK_MS &&
-          recentFoundCount(now, FACE_LOST_MS) >= 2 && age <= 700) {
+      if (now - faceBackSince >= FACE_BACK_MS) {
         faceLost = false;
         faceBackSince = 0;
         faceLostPromptShown = false;
@@ -2057,14 +2188,15 @@
       return;
     }
     if (faceBackSince) {
-      // Revu un instant puis plus rien : nouvelle période de perte,
-      // le délai de 10 s avant les boutons repart de zéro.
+      // Revu un instant puis plus rien depuis 2,5 s : nouvelle période
+      // de perte (le délai de 10 s avant les boutons court depuis le
+      // dernier found, il n'est pas remis à zéro par un éclair).
       faceBackSince = 0;
       faceLostSince = faceLastFoundAt + FACE_LOST_MS;
       faceLostPromptShown = false;
       refreshFaceOverlay();
     }
-    if (!faceLostPromptShown && now - faceLostSince > 10000) {
+    if (!faceLostPromptShown && age > 10000) {
       faceLostPromptShown = true;
       refreshFaceOverlay();
     }
@@ -2084,20 +2216,41 @@
              down: r1(faceThr.down * 100) / 100 }
     });
   }
-  // Verdict caméra à l'impact : médiane dx,dy des échantillons found
-  // des dernières ~350 ms. < 2 valides : null (pause, pas de BOUM).
+  // Verdict caméra à l'impact, tolérant au flux intermittent :
+  // médiane dx,dy des 3 found les plus récents dans les dernières
+  // ~800 ms ; aucun found récent mais dernière position connue
+  // vieille de < 2,5 s (dont < 1,5 s à coup sûr) : on juge sur elle
+  // plutôt que de différer/geler. Différé (null) seulement si rien
+  // depuis > 2,5 s — disparaître ne valide pas « baisse-toi », la
+  // dernière position connue doit vraiment être en bas.
   function faceVerdict(needZone) {
+    if (!faceCal) return null;
     var now = performance.now();
-    var dxs = [], dys = [], inferSum = 0, inferN = 0, i;
+    var recent = [], i, s;
     for (i = 0; i < faceSamples.length; i++) {
-      var s = faceSamples[i];
-      if (!s.found || now - s.at > 350) continue;
-      var d = faceDxDy(s.cx, s.cy);
-      dxs.push(d.dx); dys.push(d.dy);
-      if (s.inferMs != null) { inferSum += s.inferMs; inferN++; }
+      s = faceSamples[i];
+      if (s.found && now - s.at <= 800) recent.push(s);
     }
-    if (dxs.length < 2 || !faceCal) return null;
-    var dx = medianOf(dxs), dy = medianOf(dys);
+    var dx, dy, source, used, inferSum = 0, inferN = 0;
+    if (recent.length) {
+      var last3 = recent.slice(-3), dxs = [], dys = [];
+      for (i = 0; i < last3.length; i++) {
+        var d = faceDxDy(last3[i].cx, last3[i].cy);
+        dxs.push(d.dx); dys.push(d.dy);
+        if (last3[i].inferMs != null) { inferSum += last3[i].inferMs; inferN++; }
+      }
+      dx = medianOf(dxs); dy = medianOf(dys);
+      source = last3.length >= 2 ? "median800" : "single800";
+      used = last3.length;
+    } else if (faceSmooth && faceLastFoundAt &&
+               now - faceLastFoundAt <= FACE_LOST_MS) {
+      var dk = faceDxDy(faceSmooth.cx, faceSmooth.cy);
+      dx = dk.dx; dy = dk.dy;
+      source = "last_known";
+      used = 0;
+    } else {
+      return null;
+    }
     var got = classifyFace(dx, dy);
     var ok = got === needZone;
     faceStats.verdicts++;
@@ -2106,7 +2259,8 @@
       event: "verdict", level: level, wall: currentWall(),
       need: faceZoneFr(needZone), got: faceZoneFr(got),
       dx: r1(dx * 100) / 100, dy: r1(dy * 100) / 100, ok: ok,
-      samples: dxs.length,
+      samples: used, source: source,
+      lastFoundAgoMs: faceLastFoundAt ? Math.round(now - faceLastFoundAt) : null,
       inferMs: inferN ? r1(inferSum / inferN) : null
     });
     return ok;
@@ -2226,6 +2380,18 @@
   var elLevel = document.getElementById("levelLabel");
   var elDots = document.getElementById("dots");
   var elFps = document.getElementById("fps");
+  var elFaceDiag = document.getElementById("faceDiag");
+  // Diagnostic caméra à côté du compteur FPS : taux found réel sur
+  // 2 s glissantes + âge du dernier found (ambre si > 900 ms).
+  function updateFaceDiag(now) {
+    if (!elFaceDiag) return;
+    if (!faceMode) { elFaceDiag.hidden = true; return; }
+    elFaceDiag.hidden = false;
+    var age = faceLastFoundAt ? now - faceLastFoundAt : null;
+    elFaceDiag.textContent = "📷 " + fmt(faceFoundHz(now).toFixed(1)) + " Hz · " +
+      (age == null ? "—" : "il y a " + fmt((age / 1000).toFixed(1)) + " s");
+    elFaceDiag.classList.toggle("stale", age == null || age > 900);
+  }
   var elStats = document.getElementById("stats");
   var btnStart = document.getElementById("btnStart");
   var btnFace = document.getElementById("btnFace");
@@ -2236,7 +2402,7 @@
   var btnFaceTouch = document.getElementById("btnFaceTouch");
   var btnFaceCancel = document.getElementById("btnFaceCancel");
   // Boutons caméra selon la phase : calibration (Annuler), validation
-  // éclair (Jouer directement / Annuler), visage perdu > 10 s ou pause
+  // éclair (Jouer directement / Annuler), visage absent > 10 s ou pause
   // en mode caméra (Recalibrer / Continuer au doigt).
   function refreshFaceOverlay() {
     if (!elFaceOverlay) return;
@@ -2400,10 +2566,11 @@
       // Verdict caméra sur l'ouverture finale (après bascule éventuelle)
       ok = faceVerdict(wall.zone);
       if (ok === null) {
-        // Moins de 2 échantillons valides : pause douce, mur repoussé,
-        // jamais un BOUM — et disparaître ne valide pas « baisse-toi ».
+        // Rien depuis > 2,5 s : pause douce, mur repoussé, jamais un
+        // BOUM — et disparaître ne valide pas « baisse-toi ».
         faceLost = true;
-        faceLostSince = performance.now();
+        faceLostSince = faceLastFoundAt ?
+          faceLastFoundAt + FACE_LOST_MS : performance.now();
         faceBackSince = 0;
         faceLostPromptShown = false;
         wall.t = Math.max(0, wall.t - 0.8);
@@ -2558,7 +2725,11 @@
   function update(dt) {
     elapsed += dt;
     facePreUpdate();
-    var k = Math.min(1, dt * 11);
+    // En mode caméra, la position affichée est déjà lissée par le
+    // ressort : la tête la suit de près (tau ~20 ms) sans ajouter de
+    // latence perceptible. Au doigt, lissage historique inchangé.
+    var k = (faceMode && !demo) ? 1 - Math.exp(-dt / 0.02) :
+            Math.min(1, dt * 11);
     var prevHeadX = head.x;
     head.x += (head.tx - head.x) * k;
     head.y += (head.ty - head.y) * k;
@@ -2575,8 +2746,9 @@
     }
     if (paused) return;
     faceLostTick();
-    // Visage perdu en approche : couloir et mur gelés jusqu'au retour
-    // stable du visage (ou choix Recalibrer / Continuer au doigt).
+    // Visage perdu > 2,5 s en approche : couloir et mur gelés jusqu'au
+    // retour du visage (ou choix Recalibrer / Continuer au doigt).
+    // Un trou plus court ne gèle rien.
     if (faceMode && faceLost && (state === "wall" || state === "banner")) return;
 
     // Le couloir avance : pendant l'approche, camDist progresse exactement
@@ -3767,27 +3939,27 @@
     }
     g.globalAlpha = 1;
   }
-  // Point du visage détecté en direct (coordonnées caméra normalisées,
-  // cx déjà en miroir) + boîte du visage. Renvoie true si frais.
+  // Point du visage en direct : position affichée lissée (ressort),
+  // pas l'échantillon brut — il bouge en continu entre détections et
+  // tient sa place pendant les trous, en s'estompant si le dernier
+  // found vieillit (> 900 ms), jusqu'au seuil de perte de 2,5 s.
   function drawFaceDot() {
     var g = hctx, now = performance.now();
-    // Dernier échantillon found (le flux peut intercaler des
-    // found:false), fraîcheur alignée sur le seuil de perte : le
-    // point ne clignote pas entre deux détections intermittentes.
-    var s = null;
-    for (var i = faceSamples.length - 1; i >= 0; i--) {
-      if (faceSamples[i].found) { s = faceSamples[i]; break; }
-    }
-    if (!s || now - s.at > FACE_LOST_MS) return false;
-    var x = s.cx * W, y = s.cy * H;
+    if (!faceSmooth || !faceLastFoundAt ||
+        now - faceLastFoundAt > FACE_LOST_MS) return false;
+    var age = now - faceLastFoundAt;
+    var x = faceSmooth.cx * W, y = faceSmooth.cy * H;
+    g.globalAlpha = age > 900 ? 0.45 : 1;
     g.strokeStyle = "rgba(255,255,255,0.35)";
     g.lineWidth = 3;
-    rr(g, x - s.w * W / 2, y - s.h * H / 2, s.w * W, s.h * H, 26);
+    rr(g, x - faceSmooth.w * W / 2, y - faceSmooth.h * H / 2,
+       faceSmooth.w * W, faceSmooth.h * H, 26);
     g.stroke();
     g.fillStyle = "#35e065";
     g.strokeStyle = "#ffffff";
     g.lineWidth = 4;
     g.beginPath(); g.arc(x, y, 15, 0, 7); g.fill(); g.stroke();
+    g.globalAlpha = 1;
     return true;
   }
   function drawCalibration() {
@@ -3801,7 +3973,7 @@
     // point n'a pas à être au centre : la référence absorbe le
     // décalage réel de la caméra.
     var lastS = faceSamples.length ? faceSamples[faceSamples.length - 1] : null;
-    var seen = !!(lastS && lastS.found && now - lastS.at <= 500);
+    var seen = !!(lastS && lastS.found && now - lastS.at <= 1200);
     if (calib.msg) bigText(calib.msg, 480, 140, 32, "#ffd93b");
     else if (!seen) {
       bigText(faceStatus === "starting" || !faceSamples.length ?
@@ -3831,7 +4003,7 @@
     // Diagnostic pendant la calibration seulement : valeurs brutes
     // du natif, pour vérifier le mapping sur la vraie tablette.
     var s = faceSamples.length ? faceSamples[faceSamples.length - 1] : null;
-    if (s && s.found && now - s.at <= 500) {
+    if (s && s.found && now - s.at <= 1200) {
       g.font = "700 19px " + FONT_STACK;
       g.textAlign = "left";
       g.textBaseline = "middle";
@@ -3988,6 +4160,7 @@
       elFps.textContent = fpsShown + " FPS · " + fmt(msEma.toFixed(1)) +
         " ms · pire " + fmt(Math.round(worstMs)) + " ms";
       elFps.classList.toggle("slow", fpsShown < 24);
+      updateFaceDiag(now);
     }
     update(Math.min(dtMs, 50) / 1000 * vitesse);
     renderGL();
@@ -4159,6 +4332,12 @@
         reSeen: !!faceBackSince,
         lostPrompt: faceLostPromptShown,
         recentFound: recentFoundCount(performance.now(), 700),
+        foundHz: r1(faceFoundHz(performance.now())),
+        head: { x: Math.round(head.x), y: Math.round(head.y),
+                tx: Math.round(head.tx), ty: Math.round(head.ty) },
+        smooth: faceSmooth ? {
+          cx: Math.round(faceSmooth.cx * 1000) / 1000,
+          cy: Math.round(faceSmooth.cy * 1000) / 1000 } : null,
         checkStep: state === "facecheck" ? faceCheck.step : null,
         thr: { left: faceThr.left, right: faceThr.right, down: faceThr.down },
         cal: faceCal ? { cx0: faceCal.cx0, cy0: faceCal.cy0,
