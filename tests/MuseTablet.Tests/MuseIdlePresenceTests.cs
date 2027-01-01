@@ -341,19 +341,30 @@ public class MuseIdlePresenceTests
         Assert.Equal((IdlePresenceAction.StartScan, null),
             machine.TryTriggerFromSound(t1, AllOkGuards()));
 
-        // Anti-spam cooldown 3 min
+        // Anti-spam cooldown 10 min
         Assert.Equal((IdlePresenceAction.None, "cooldown"),
             machine.TryTriggerFromSound(t1.AddSeconds(60), AllOkGuards()));
+        Assert.Equal((IdlePresenceAction.None, "cooldown"),
+            machine.TryTriggerFromSound(t1.AddMinutes(9), AllOkGuards()));
         Assert.Equal((IdlePresenceAction.StartScan, null),
-            machine.TryTriggerFromSound(t1.AddMinutes(3), AllOkGuards()));
+            machine.TryTriggerFromSound(t1.AddMinutes(10), AllOkGuards()));
 
         // Ne relance pas si déjà en scanning ou watching
         machine.BeginScan();
         Assert.Equal((IdlePresenceAction.None, "active"),
-            machine.TryTriggerFromSound(t1.AddMinutes(6), AllOkGuards()));
-        machine.RecordScanResult(t1.AddMinutes(6).AddSeconds(2), t1.AddMinutes(6).AddSeconds(2), found: true, yaw: 0, pitch: 45);
+            machine.TryTriggerFromSound(t1.AddMinutes(21), AllOkGuards()));
+        machine.RecordScanResult(t1.AddMinutes(21).AddSeconds(2), t1.AddMinutes(21).AddSeconds(2), found: true, yaw: 0, pitch: 45);
         Assert.Equal((IdlePresenceAction.None, "active"),
-            machine.TryTriggerFromSound(t1.AddMinutes(10), AllOkGuards()));
+            machine.TryTriggerFromSound(t1.AddMinutes(32), AllOkGuards()));
+
+        // Bloqué juste après un balayage minuteur ou annulé (cooldown recent_cycle 10 min)
+        var m2 = new IdlePresenceMachine(new IdlePresenceConfig(Enabled: true, AfterMinutes: 5.0, IntervalMinutes: 15.0), t0);
+        m2.BeginScan();
+        m2.AbortScan(t0.AddMinutes(5));
+        Assert.Equal((IdlePresenceAction.None, "recent_cycle"),
+            m2.TryTriggerFromSound(t0.AddMinutes(5).AddSeconds(6), AllOkGuards()));
+        Assert.Equal((IdlePresenceAction.StartScan, null),
+            m2.TryTriggerFromSound(t0.AddMinutes(15), AllOkGuards()));
     }
 
     [Fact]

@@ -100,7 +100,7 @@ internal sealed class IdlePresenceMachine
 {
     public const double JitterFraction = 0.30;
     public static readonly TimeSpan WatchRecheckInterval = TimeSpan.FromSeconds(20);
-    public static readonly TimeSpan SoundTriggerCooldown = TimeSpan.FromMinutes(3);
+    public static readonly TimeSpan SoundTriggerCooldown = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan SoundTriggerQuietAfterActivity = TimeSpan.FromSeconds(30);
     public const int MaxWatchMisses = 2;
     public const double MinFaceWidthNorm = 0.08;
@@ -455,6 +455,11 @@ internal sealed class IdlePresenceMachine
             return (IdlePresenceAction.None, "cooldown");
         }
 
+        if (_lastCycleUtc.HasValue && (utcNow - _lastCycleUtc.Value) < SoundTriggerCooldown)
+        {
+            return (IdlePresenceAction.None, "recent_cycle");
+        }
+
         _lastSoundTriggerUtc = utcNow;
         _blockReason = null;
         return (IdlePresenceAction.StartScan, null);
@@ -562,6 +567,7 @@ internal sealed class IdlePresenceMachine
 
     public void AbortScan(DateTime utcNow, double jitterUnitRandom = 0.0)
     {
+        _lastCycleUtc = utcNow;
         if (!_config.Enabled)
         {
             _state = IdlePresenceState.Disabled;
@@ -585,7 +591,7 @@ internal sealed class MuseIdlePresenceService : IDisposable
 {
     public const int StepSettleMs = 700;
     public const int SamplesPerPosition = 3;
-    public const int MaxCycleMs = 30000;
+    public const int MaxCycleMs = 45000;
     public const double SlowMoveDegPerSec = 28.0;
 
     private readonly string _configPath;
