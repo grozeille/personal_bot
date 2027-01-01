@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta name="color-scheme" content="dark" />
 <link rel="icon" href="data:," />
-<title>Patate Esquive WebGL</title>
+<title>Esquive les murs</title>
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   html, body { height: 100%; }
@@ -145,13 +145,30 @@
   }
   #btnModeTouch { background: rgba(23,85,122,.92); border-color: #2f8fc4; }
   #btnModeFace  { background: rgba(29,122,61,.92); border-color: #35b35e; }
-  #btnDemo {
-    position: absolute; right: 14px;
+  #btnDemo, #btnDebug {
+    position: absolute;
     bottom: max(14px, env(safe-area-inset-bottom, 0px));
     min-height: 40px; padding: 6px 14px; font-size: 14px; font-weight: 700;
     border-radius: 999px; background: rgba(20,16,40,.5);
     border: 2px solid rgba(255,255,255,.3); color: #cfc4ee;
   }
+  #btnDemo { right: 14px; }
+  /* Interrupteur Debug discret, coin bas-gauche du menu : éteint par
+     défaut (FPS et diagnostic caméra masqués en jeu), choix gardé
+     pour la session, retour au menu compris. */
+  #btnDebug { left: 14px; display: flex; align-items: center; gap: 8px; }
+  .debugTrack {
+    position: relative; flex: none; width: 32px; height: 18px;
+    border-radius: 999px; background: rgba(255,255,255,.22);
+    border: 2px solid rgba(255,255,255,.35);
+  }
+  .debugKnob {
+    position: absolute; top: 1px; left: 1px; width: 12px; height: 12px;
+    border-radius: 50%; background: #cfc4ee;
+  }
+  #btnDebug.on { color: #d9ffe2; border-color: rgba(53,224,101,.65); }
+  #btnDebug.on .debugTrack { background: #1d7a3d; border-color: #35b35e; }
+  #btnDebug.on .debugKnob { left: 15px; background: #ffffff; }
   #fallback {
     position: absolute; inset: 0; z-index: 7; display: none;
     align-items: center; justify-content: center; text-align: center;
@@ -194,7 +211,7 @@
       </div>
       <div class="hudGroup hudRight">
         <span class="pill" id="faceDiag" hidden title="Visage détecté : échantillons par seconde (2 s glissantes) · âge du dernier échantillon · temps d'inférence moyen">📷 -- Hz</span>
-        <span class="pill" id="fps" title="Images par seconde · temps d'image moyen · pire image de la dernière seconde">-- FPS</span>
+        <span class="pill" id="fps" hidden title="Images par seconde · temps d'image moyen · pire image de la dernière seconde">-- FPS</span>
       </div>
     </div>
 
@@ -222,13 +239,14 @@
         <button type="button" id="btnModeTouch">👆 Avec mon doigt</button>
         <button type="button" id="btnModeFace">😀 Avec ma tête</button>
       </div>
+      <button type="button" id="btnDebug" aria-pressed="false" aria-label="Afficher les statistiques de débogage"><span class="debugTrack" aria-hidden="true"><span class="debugKnob"></span></span>Debug</button>
       <button type="button" id="btnDemo">Démo auto</button>
     </div>
 
     <div id="fallback">
       <div class="box">
-        <h2 id="fallbackTitle">WebGL n'est pas disponible</h2>
-        <p id="fallbackText">Ce prototype a besoin de WebGL pour dessiner le couloir en 3D. Essaie de rouvrir le jeu, ou joue à la version Canvas « Esquive les murs ».</p>
+        <h2 id="fallbackTitle">Le jeu ne peut pas démarrer</h2>
+        <p id="fallbackText">Esquive les murs n'a pas pu démarrer sur cet appareil. Essaie de rouvrir le jeu.</p>
         <button type="button" id="btnReload">Recharger le jeu</button>
       </div>
     </div>
@@ -1442,10 +1460,10 @@
   function showFallback(contextLost) {
     var fb = document.getElementById("fallback");
     document.getElementById("fallbackTitle").textContent =
-      contextLost ? "Le rendu 3D s'est interrompu" : "WebGL n'est pas disponible";
+      contextLost ? "Oups, le jeu s'est interrompu" : "Le jeu ne peut pas démarrer";
     document.getElementById("fallbackText").textContent = contextLost
-      ? "Le contexte WebGL a été perdu (souvent un manque de mémoire graphique). Recharge le jeu pour repartir, ou joue à la version Canvas « Esquive les murs »."
-      : "Ce prototype a besoin de WebGL pour dessiner le couloir en 3D. Essaie de rouvrir le jeu, ou joue à la version Canvas « Esquive les murs ».";
+      ? "Recharge le jeu pour repartir !"
+      : "Esquive les murs n'a pas pu démarrer sur cet appareil. Essaie de rouvrir le jeu.";
     fb.classList.add("show");
   }
   document.getElementById("btnReload").addEventListener("click", function () {
@@ -2490,12 +2508,17 @@
   var elDots = document.getElementById("dots");
   var elFps = document.getElementById("fps");
   var elFaceDiag = document.getElementById("faceDiag");
+  // Stats de débogage (FPS + diagnostic caméra) : masquées par
+  // défaut, interrupteur « Debug » au menu. Choix en mémoire pour la
+  // session seulement (retour au menu compris), aucun stockage
+  // permanent. La télémétrie console tourne dans les deux cas.
+  var debugStats = false;
   // Diagnostic caméra à côté du compteur FPS : taux found réel sur
   // 2 s glissantes + âge du dernier found (ambre si > 900 ms) +
   // inferMs moyen, pour trancher latence native vs filtre.
   function updateFaceDiag(now) {
     if (!elFaceDiag) return;
-    if (!faceMode) { elFaceDiag.hidden = true; return; }
+    if (!debugStats || !faceMode) { elFaceDiag.hidden = true; return; }
     elFaceDiag.hidden = false;
     // Borné à 0 : un échantillon peut arriver après l'horodatage
     // de l'image en cours (affichait « il y a -0,0 s »).
@@ -2515,6 +2538,14 @@
   var btnDown = document.getElementById("btnDown");
   var btnRight = document.getElementById("btnRight");
   var btnDemo = document.getElementById("btnDemo");
+  var btnDebug = document.getElementById("btnDebug");
+  function applyDebugStats() {
+    elFps.hidden = !debugStats;
+    if (!debugStats || !faceMode) elFaceDiag.hidden = true;
+    else elFaceDiag.hidden = false;
+    btnDebug.classList.toggle("on", debugStats);
+    btnDebug.setAttribute("aria-pressed", debugStats ? "true" : "false");
+  }
   var elFaceOverlay = document.getElementById("faceOverlay");
   var btnFaceSkip = document.getElementById("btnFaceSkip");
   var btnFaceRecalib = document.getElementById("btnFaceRecalib");
@@ -2586,6 +2617,7 @@
     btnPause.setAttribute("aria-label", paused ? "Reprendre" : "Pause");
     btnMenu.hidden = inMenu;
     refreshFaceOverlay();
+    applyDebugStats(); // FPS/diagnostic caméra selon l'interrupteur Debug
     syncResolution(); // 640×400 en visage, 800×500 sinon
   }
 
@@ -4183,10 +4215,11 @@
       g.lineCap = "butt";
     }
     drawFaceDot();
-    // Diagnostic pendant la calibration seulement : valeurs brutes
-    // du natif, pour vérifier le mapping sur la vraie tablette.
+    // Diagnostic pendant la calibration seulement, et seulement si
+    // l'interrupteur Debug est allumé : valeurs brutes du natif,
+    // pour vérifier le mapping sur la vraie tablette.
     var s = faceSamples.length ? faceSamples[faceSamples.length - 1] : null;
-    if (s && s.found && now - s.at <= 1200) {
+    if (debugStats && s && s.found && now - s.at <= 1200) {
       g.font = "700 19px " + FONT_STACK;
       g.textAlign = "left";
       g.textBaseline = "middle";
@@ -4238,6 +4271,34 @@
       bigText("Le mur t'attend, promis.", 480, 330, 32, "#ffffff", 700);
     }
     drawFaceDot();
+  }
+  // Bandeau transitoire (faceMsg : distance changée, erreur caméra…)
+  // en bas de l'écran, centré — en haut il chevauchait le HUD DOM
+  // (score, cœurs, niveau, diagnostic, FPS). Remonté au-dessus de
+  // l'élément du bas quand il est visible : flèche tactile ↓ en mode
+  // tactile, boutons d'écran de fin, ou boutons caméra (pause /
+  // visage perdu). Position mesurée sur le DOM réel, donc juste à
+  // toutes les tailles d'écran. Patate au centre (y≈330) n'est pas
+  // masquée : le bandeau vit sous y≈470.
+  function drawFaceMsgBanner() {
+    var g = hctx;
+    var bh = 54;
+    var bottom = H - 14;
+    var bottomEl = !btnDown.hidden ? btnDown :
+      !elOverlay.hidden ? elOverlay :
+      !elFaceOverlay.hidden ? elFaceOverlay : null;
+    if (bottomEl) {
+      var stageRect = hudCanvas.getBoundingClientRect();
+      var elRect = bottomEl.getBoundingClientRect();
+      if (stageRect.height > 0 && elRect.height > 0) {
+        var elTop = (elRect.top - stageRect.top) / stageRect.height * H;
+        bottom = Math.min(bottom, elTop - 10);
+      }
+    }
+    var top = bottom - bh;
+    g.fillStyle = "rgba(10,6,26,0.72)";
+    rr(g, 480 - 430, top, 860, bh, 27); g.fill();
+    bigText(faceMsg, 480, top + bh / 2, 29, "#ffd93b");
   }
   function drawHUD() {
     var g = hctx;
@@ -4307,14 +4368,9 @@
       else if (faceMode && !demo) bigText("On va réessayer !", 480, 452, 34, "#ffffff");
       else bigText("Touche Rejouer !", 480, 452, 34, "#ffffff");
     }
-    if (faceMode && faceLost && (state === "wall" || state === "banner")) {
-      drawFaceLost();
-    } else if (faceMsg && performance.now() < faceMsgUntil &&
-               state !== "idle" && state !== "calibrating" && state !== "facecheck") {
-      g.fillStyle = "rgba(10,6,26,0.72)";
-      rr(g, 480 - 430, 14, 860, 54, 27); g.fill();
-      bigText(faceMsg, 480, 42, 29, "#ffd93b");
-    }
+    var faceLostShown = faceMode && faceLost &&
+      (state === "wall" || state === "banner");
+    if (faceLostShown) drawFaceLost();
     drawParticles();
     if (paused && state !== "idle" && state !== "gameover" &&
         state !== "leveldone" && state !== "victory") {
@@ -4323,6 +4379,13 @@
       bigText("PAUSE", 480, 280, 72, "#ffffff");
       bigText(faceMode ? "Reprendre, Recalibrer ou Continuer au doigt" :
         "Touche ▶ pour continuer", 480, 360, 32, "#ffffff", 700);
+    }
+    // Bandeau après le voile pause : le message « Pause, puis
+    // Recalibrer ! » reste lisible une fois en pause, au-dessus des
+    // boutons Recalibrer / Continuer au doigt.
+    if (!faceLostShown && faceMsg && performance.now() < faceMsgUntil &&
+        state !== "idle" && state !== "calibrating" && state !== "facecheck") {
+      drawFaceMsgBanner();
     }
   }
 
@@ -4544,6 +4607,10 @@
     updateHud();
   }
   btnDemo.addEventListener("click", toggleDemo);
+  btnDebug.addEventListener("click", function () {
+    debugStats = !debugStats;
+    applyDebugStats();
+  });
 
 
 
@@ -4559,7 +4626,7 @@
   function gameState() {
     var snap = teleSnapshot();
     var out = {
-      state: state, paused: paused, demo: demo,
+      state: state, paused: paused, demo: demo, debug: debugStats,
       level: level, levelName: LEVELS[level - 1].name,
       score: score, lives: lives, successes: successes,
       wallsTotal: wallsForLevel(), endless: endless,
