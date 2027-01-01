@@ -347,6 +347,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`head.look_at_face()` (OBLIGATOIRE pour « regarde-moi » / « tourne-toi vers moi » / « trouve mon visage » : tourne Pan+Tilt vers le visage SANS prendre de photo — n'appelle JAMAIS `camera.capture` pour ça), " +
                 "`head.get_pose()` (position actuelle des moteurs pan/yaw et tilt/pitch, limites, relaxed, dock_state), " +
                 "`head.check_dock()` (vérifie via un micro-pan ±4° + gyroscope si la tablette est fixée sur son bras motorisé), " +
+                "`head.idle_scan(enabled?, after_minutes?, interval_minutes?, quiet_hours?)` (configure ou lit le balayage de présence autonome en inactivité, désactivé par défaut), " +
                 "`head.move(yaw?, pitch?, roll?)` / `head.gesture(gesture)` (OBLIGATOIRE dès qu'on demande de bouger la tête ; `nod_yes` et `shake_no` font déjà 2 mouvements en UN SEUL appel — ne les appelle JAMAIS deux fois ; éveillée, Patate garde sa dernière pose pan/tilt ; repos actif par défaut = pitch +45, dors -> head.gesture sleep, réveille-toi -> wake_up, regarder à gauche/droite = head.move yaw seul, le pitch actuel est conservé automatiquement), " +
                 "`face.set_expression(emotion)`, `sound.play(sound=\"prout\")` (vrai WAV, jamais imité à la bouche)");
         }
@@ -2485,6 +2486,19 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                         ["required"] = new Dictionary<string, object?>(),
                         ["optional"] = new Dictionary<string, object?>(),
                         ["timeout_ms"] = 10000,
+                    },
+                    ["head.idle_scan"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Read or configure the autonomous idle presence head scan (disabled by default, persisted locally). Call with no arguments to read state without changing settings. Disable during games, stories, sleep, or when asked not to move. Never takes photos or speaks on ordinary detection.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["enabled"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Enable or disable autonomous idle presence scanning." },
+                            ["after_minutes"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Minutes of inactivity before first scan (default 3, range 0.1..120)." },
+                            ["interval_minutes"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Minutes between repeated scans with ±30% jitter (default 5, range 0.2..240)." },
+                            ["quiet_hours"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Local quiet hours 'HH:mm-HH:mm' (default '21:00-07:00', '' = never)." },
+                        },
+                        ["timeout_ms"] = 5000,
                     },
                     ["room.scan"] = new Dictionary<string, object?>
                     {

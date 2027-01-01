@@ -35,9 +35,12 @@ internal sealed class IdleController
     public bool IsTiredShown => _tiredShown;
 
     /// <summary>Vrai une seule fois quand le seuil fatigué est franchi.</summary>
-    public bool PollTired(TimeSpan now)
+    public bool PollTired(TimeSpan now) => PollTired(now, presenceHeld: false);
+
+    /// <summary>Vrai une seule fois quand le seuil fatigué est franchi (différé si <paramref name="presenceHeld"/>).</summary>
+    public bool PollTired(TimeSpan now, bool presenceHeld)
     {
-        if (_tiredShown || now - _lastActivity < _tiredAfter)
+        if (presenceHeld || _tiredShown || now - _lastActivity < _tiredAfter)
         {
             return false;
         }
@@ -46,5 +49,8 @@ internal sealed class IdleController
     }
 
     /// <summary>Vrai quand le seuil d'endormissement est atteint.</summary>
-    public bool SleepDue(TimeSpan now) => now - _lastActivity >= _sleepAfter;
+    public bool SleepDue(TimeSpan now) => SleepDue(now, presenceHeld: false);
+
+    /// <summary>Vrai quand le seuil d'endormissement est atteint (différé si <paramref name="presenceHeld"/>).</summary>
+    public bool SleepDue(TimeSpan now, bool presenceHeld) => !presenceHeld && now - _lastActivity >= _sleepAfter;
 }

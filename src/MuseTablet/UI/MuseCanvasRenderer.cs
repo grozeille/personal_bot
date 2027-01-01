@@ -120,6 +120,7 @@ internal sealed class MuseCanvasRenderer : IDisposable
     public RobotExpression CurrentExpression => _expression.Current;
     public bool IsSleeping => !_sleep.IsAwake;
     public bool IsIdleTired => _idle.IsTiredShown;
+    public bool PresenceHeld { get; set; }
 
     public bool HasOverlayImage
     {
@@ -484,11 +485,11 @@ internal sealed class MuseCanvasRenderer : IDisposable
             }
             else
             {
-                if (_idle.PollTired(now))
+                if (_idle.PollTired(now, PresenceHeld))
                 {
                     _expression.SetExpression(RobotExpression.Tired, now);
                 }
-                if (_idle.SleepDue(now))
+                if (_idle.SleepDue(now, PresenceHeld))
                 {
                     _sleep.FallAsleep(now);
                 }

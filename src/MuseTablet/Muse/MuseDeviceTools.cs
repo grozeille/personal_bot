@@ -72,6 +72,7 @@ internal sealed class MuseDeviceTools
     private readonly Func<CancellationToken, Task<MuseSpeakerLookResult?>> _speakerLookRunner;
     private readonly Func<DeviceBatterySnapshot> _batteryProvider;
     private MuseDockDetector _dockDetector;
+    private MuseIdlePresenceService? _idlePresence;
     private Func<(double Gx, double Gy, double Gz, double Ax, double Ay, double Az)?> _motionReader;
     private MuseRoomMapStore _roomMaps;
     private readonly Func<string, CancellationToken, Task<byte[]?>> _quickRoomFrameCapturer;
@@ -138,6 +139,12 @@ internal sealed class MuseDeviceTools
     public void SetRoomMapStore(MuseRoomMapStore store)
     {
         _roomMaps = store ?? throw new ArgumentNullException(nameof(store));
+    }
+
+    /// <summary>Branche le service autonome de présence en inactivité (`head.idle_scan`).</summary>
+    public void SetIdlePresenceService(MuseIdlePresenceService service)
+    {
+        _idlePresence = service ?? throw new ArgumentNullException(nameof(service));
     }
 
     /// <summary>Callback optionnel de diagnostic (ex. trace détaillée du cadrage visage ONNX).</summary>
@@ -462,6 +469,9 @@ internal sealed class MuseDeviceTools
 
             case "head.check_dock":
                 return await HandleHeadCheckDockAsync(ct).ConfigureAwait(false);
+
+            case "head.idle_scan":
+                return HandleHeadIdleScan(paramsEl);
 
             case "room.scan":
                 return await HandleRoomScanAsync(paramsEl, ct).ConfigureAwait(false);
@@ -3731,6 +3741,7 @@ internal sealed class MuseDeviceTools
             return HeadBlockedByWebApp();
         }
         MuseFaceFramer.CancelActiveSpeakerLook();
+        _idlePresence?.CancelActiveCycle("head.gesture", returnToRestIfDisabled: false);
         string? rawName = ReadString(paramsEl, "gesture") ?? ReadString(paramsEl, "name");
         if (!MuseHeadController.TryGetGesture(rawName, out MuseHeadGesture gesture))
         {
@@ -3831,6 +3842,7 @@ internal sealed class MuseDeviceTools
             return HeadBlockedByWebApp();
         }
         MuseFaceFramer.CancelActiveSpeakerLook();
+        _idlePresence?.CancelActiveCycle("head.move", returnToRestIfDisabled: false);
         double? yaw = ReadDouble(paramsEl, "yaw");
         double? pitch = ReadDouble(paramsEl, "pitch");
         double? roll = ReadDouble(paramsEl, "roll");
@@ -3944,6 +3956,7 @@ internal sealed class MuseDeviceTools
             return HeadBlockedByWebApp();
         }
 
+        _idlePresence?.CancelActiveCycle("head.check_dock", returnToRestIfDisabled: false);
         MuseDockProbeResult res = await _dockDetector.ProbeAsync(
             _head,
             isPluggedIn: () => _batteryProvider().PluggedIn == true,
@@ -4316,6 +4329,114 @@ internal sealed class MuseDeviceTools
         });
     }
 
+    private Dictionary<string, object?> HandleHeadIdleScan(JsonElement paramsEl)
+    {
+        MuseIdlePresenceService? svc = _idlePresence;
+        if (svc is null)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = "Service head.idle_scan non initialisé.",
+            };
+        }
+
+        bool hasArgs = paramsEl.ValueKind == JsonValueKind.Object
+            && (paramsEl.TryGetProperty("enabled", out _)
+                || paramsEl.TryGetProperty("after_minutes", out _)
+                || paramsEl.TryGetProperty("interval_minutes", out _)
+                || paramsEl.TryGetProperty("quiet_hours", out _));
+
+        IdlePresenceStatusSnapshot snap;
+        if (!hasArgs)
+        {
+            snap = svc.GetSnapshot();
+        }
+        else
+        {
+            bool? enabled = null;
+            double? afterMinutes = null;
+            double? intervalMinutes = null;
+            string? quietHours = null;
+
+            if (paramsEl.TryGetProperty("enabled", out JsonElement enEl))
+            {
+                if (enEl.ValueKind is JsonValueKind.True or JsonValueKind.False) enabled = enEl.GetBoolean();
+                else return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "enabled doit être un booléen (true/false)." };
+            }
+            if (paramsEl.TryGetProperty("after_minutes", out JsonElement amEl))
+            {
+                if (amEl.ValueKind == JsonValueKind.Number && amEl.TryGetDouble(out double am) && double.IsFinite(am)
+                    && am >= IdlePresenceConfig.MinAfterMinutes && am <= IdlePresenceConfig.MaxAfterMinutes)
+                {
+                    afterMinutes = am;
+                }
+                else
+                {
+                    return new Dictionary<string, object?>
+                    {
+                        ["ok"] = false,
+                        ["error"] = $"after_minutes invalide (attendu entre {IdlePresenceConfig.MinAfterMinutes} et {IdlePresenceConfig.MaxAfterMinutes}).",
+                    };
+                }
+            }
+            if (paramsEl.TryGetProperty("interval_minutes", out JsonElement imEl))
+            {
+                if (imEl.ValueKind == JsonValueKind.Number && imEl.TryGetDouble(out double im) && double.IsFinite(im)
+                    && im >= IdlePresenceConfig.MinIntervalMinutes && im <= IdlePresenceConfig.MaxIntervalMinutes)
+                {
+                    intervalMinutes = im;
+                }
+                else
+                {
+                    return new Dictionary<string, object?>
+                    {
+                        ["ok"] = false,
+                        ["error"] = $"interval_minutes invalide (attendu entre {IdlePresenceConfig.MinIntervalMinutes} et {IdlePresenceConfig.MaxIntervalMinutes}).",
+                    };
+                }
+            }
+            if (paramsEl.TryGetProperty("quiet_hours", out JsonElement qhEl))
+            {
+                if (qhEl.ValueKind == JsonValueKind.String)
+                {
+                    string rawQh = qhEl.GetString() ?? "";
+                    if (!IdlePresenceMachine.TryParseQuietHours(rawQh, out _, out _))
+                    {
+                        return new Dictionary<string, object?>
+                        {
+                            ["ok"] = false,
+                            ["error"] = "quiet_hours invalide (format attendu \"HH:mm-HH:mm\", ex. \"21:00-07:00\", ou \"\").",
+                        };
+                    }
+                    quietHours = rawQh.Trim();
+                }
+                else
+                {
+                    return new Dictionary<string, object?>
+                    {
+                        ["ok"] = false,
+                        ["error"] = "quiet_hours doit être une chaîne (ex. \"21:00-07:00\" ou \"\").",
+                    };
+                }
+            }
+
+            snap = svc.UpdateConfig(enabled, afterMinutes, intervalMinutes, quietHours);
+        }
+
+        return Ok(new Dictionary<string, object?>
+        {
+            ["enabled"] = snap.Enabled,
+            ["after_minutes"] = snap.AfterMinutes,
+            ["interval_minutes"] = snap.IntervalMinutes,
+            ["quiet_hours"] = snap.QuietHours,
+            ["state"] = snap.State,
+            ["last_cycle_at"] = snap.LastCycleAtUtc?.ToString("O"),
+            ["last_face_at"] = snap.LastFaceAtUtc?.ToString("O"),
+            ["last_face_yaw"] = snap.LastFaceYaw,
+        });
+    }
+
     private async Task<Dictionary<string, object?>> HandleRoomLookAtAsync(JsonElement paramsEl, CancellationToken ct)
     {
         if (IsSettingsOpenNow())
@@ -4327,6 +4448,7 @@ internal sealed class MuseDeviceTools
             return HeadBlockedByWebApp();
         }
 
+        _idlePresence?.CancelActiveCycle("room.look_at", returnToRestIfDisabled: false);
         string query = ReadString(paramsEl, "landmark")
             ?? ReadString(paramsEl, "target")
             ?? ReadString(paramsEl, "name")
@@ -4663,6 +4785,7 @@ internal sealed class MuseDeviceTools
             return HeadBlockedByWebApp();
         }
 
+        _idlePresence?.CancelActiveCycle("head.look_at_face", returnToRestIfDisabled: false);
         MuseSpeakerLookResult? res = await _speakerLookRunner(ct).ConfigureAwait(false);
         if (res is { FoundFace: true, FaceJpegBytes.Length: > 0 })
         {

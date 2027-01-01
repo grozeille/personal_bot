@@ -68,7 +68,11 @@ internal sealed class MuseTabletForm : Form
     private bool IsSilentStopActive() => DateTime.UtcNow.Ticks < Interlocked.Read(ref _silentStopUntilTicks);
     private void ArmSilentStop(double seconds = 5.0) => Interlocked.Exchange(ref _silentStopUntilTicks, DateTime.UtcNow.AddSeconds(seconds).Ticks);
     private void ClearSilentStop() => Interlocked.Exchange(ref _silentStopUntilTicks, 0L);
-    private void MarkWebAppTurnActivity() => Interlocked.Exchange(ref _lastWebAppTurnUtcTicks, DateTime.UtcNow.Ticks);
+    private void MarkWebAppTurnActivity()
+    {
+        Interlocked.Exchange(ref _lastWebAppTurnUtcTicks, DateTime.UtcNow.Ticks);
+        _idlePresence?.NotifyActivity();
+    }
     private DateTime GetLastWebAppTurnUtc()
     {
         long ticks = Interlocked.Read(ref _lastWebAppTurnUtcTicks);
@@ -159,6 +163,8 @@ internal sealed class MuseTabletForm : Form
     private int _updateApplyInProgress;
     private readonly MuseDockDetector _dockDetector = new();
     private readonly MuseRoomMapStore _roomMapStore = new();
+    private readonly MuseIdlePresenceService _idlePresence;
+    private int _autoDockProbeInFlight;
     private int _roomScanPromptedForDock;
     private PowerLineStatus? _lastPowerLine;
     private bool _lowBatteryNotified;
@@ -243,12 +249,52 @@ internal sealed class MuseTabletForm : Form
         Controls.Add(_canvas);
 
         _webAppOverlay = new MuseWebAppOverlay(_store.StateDirectory);
+        _idlePresence = new MuseIdlePresenceService(_store.StateDirectory, log: AppendLog);
+        _idlePresence.FaceConfirmed += (_, _) => Ui(() =>
+        {
+            if (!_recording && !_speaking && !_agentBusy && !_webAppOverlay.IsOpen && !_renderer.IsSleeping)
+            {
+                if (_renderer.IsIdleTired)
+                {
+                    _renderer.SetEmotionFromMuse("neutral", _clock.Elapsed, holdSeconds: 4.0);
+                }
+                _canvas.Invalidate();
+            }
+        });
+        _idlePresence.ReunionDetected += evt =>
+        {
+            MuseLiveLink? link = _liveLink;
+            if (link is not { IsConnected: true } || _recording || _speaking || _agentBusy || _webAppOverlay.IsOpen)
+            {
+                return;
+            }
+            string payloadJson = JsonSerializer.Serialize(new
+            {
+                type = "presence_reunion",
+                last_seen_hours_ago = evt.LastSeenHoursAgo,
+                yaw = evt.Yaw,
+                pitch = evt.Pitch,
+            });
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    string directive = $"Événement présence : {payloadJson}. Quelqu'un est de retour après {evt.LastSeenHoursAgo:F1} h d'absence. Tu peux montrer brièvement ton visage kawaii et saluer chaleureusement si approprié.";
+                    await link.SendSystemDirectiveAsync("Retrouvaille", directive, voiceOutput: false, ct: _appCts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Ui(() => AppendLog($"IdlePresence reunion directive error: {ex.Message}"));
+                }
+            });
+        };
         _webAppOverlay.TalkRequested += HandleFaceTap;
         _webAppOverlay.LogMessage += AppendLog;
         _webAppOverlay.WebSiteOrAppOpenChanged += isWeb => Ui(() =>
         {
             if (isWeb)
             {
+                _idlePresence.CancelActiveCycle("webapp_open", returnToRestIfDisabled: false);
                 _wakeListener?.Pause();
                 AppendLog("WakeWord paused (website/webapp open)");
             }
@@ -500,6 +546,7 @@ internal sealed class MuseTabletForm : Form
                     bool sentSleeping = sleepingNow;
                     if (sentSleeping)
                     {
+                        _idlePresence.CancelActiveCycle("sleep", returnToRestIfDisabled: false);
                         MuseFaceFramer.CancelActiveSpeakerLook();
                         ResetConversationFaceLook();
                         ClearPendingSpeakerFace();
@@ -698,6 +745,7 @@ internal sealed class MuseTabletForm : Form
                     return;
                 }
                 AppendLog($"WakeWord detected: model={engine.ModelName} score={score:F3} prefixBytes={wakePcm.Length}");
+                _idlePresence.NotifyActivity();
                 // Plus de bip au réveil : on ouvre directement le flux d'écoute (avec vérif wake word côté PC STT ou fallback Muse)
                 _ = RecordAndSendVoiceNoteAsync(wakePrefixPcm16k: wakePcm, wakeScore: score);
             });
@@ -774,6 +822,7 @@ internal sealed class MuseTabletForm : Form
             displayName: "MuseTablet");
         link.DeviceTools.SetDockIntegration(_dockDetector, _sensors.ReadMotionSnapshot);
         link.DeviceTools.SetRoomMapStore(_roomMapStore);
+        link.DeviceTools.SetIdlePresenceService(_idlePresence);
         link.DeviceTools.DiagnosticLog = msg => Ui(() => AppendLog(msg));
 
         link.ConnectionChanged += (connected, registered, status) => Ui(() =>
@@ -1510,6 +1559,7 @@ internal sealed class MuseTabletForm : Form
     private void OnCanvasMouseDown(object? sender, MouseEventArgs e)
     {
         if (e.Button != MouseButtons.Left) return;
+        _idlePresence.NotifyActivity();
         if (_renderer.SettingsOpen)
         {
             _lastSettingsActivityUtc = DateTime.UtcNow;
@@ -3118,6 +3168,7 @@ internal sealed class MuseTabletForm : Form
 
     private void HandleFaceTap()
     {
+        _idlePresence.NotifyActivity();
         if (_finishRecordingTcs is { Task.IsCompleted: false } tcs)
         {
             tcs.TrySetResult();
@@ -5508,6 +5559,32 @@ internal sealed class MuseTabletForm : Form
             }
             _lastPowerLine = line;
 
+            // Présence en inactivité autonome (désactivée par défaut via head.idle_scan)
+            _renderer.PresenceHeld = _idlePresence.IsPresenceHeld;
+            if (_liveLink?.DeviceTools is { } presenceTools)
+            {
+                bool onLowBattery = line != PowerLineStatus.Online && hasBattery && pct < 0.30f;
+                var guards = new IdlePresenceGuardInput(
+                    IsDocked: _dockDetector.IsDocked,
+                    IsSleeping: _renderer.IsSleeping,
+                    HeadReachable: true,
+                    OverlayOpen: _webAppOverlay.IsOpen || _renderer.SettingsOpen || _renderer.UnoTable is not null,
+                    MediaPlaying: _singController.IsActive || _spotifyDucking.IsPlaying || _webAppOverlay.IsVideoPlaying,
+                    IsBusy: _recording || _speaking || _agentBusy,
+                    IsAmbientDark: _sensors.IsAmbientDark,
+                    FaceDown: _faceDown,
+                    CameraBusy: MuseFaceFramer.IsCameraFramingActive,
+                    OnLowBattery: onLowBattery,
+                    QuietHoursActive: IdlePresenceMachine.IsWithinQuietHours(DateTime.Now, _idlePresence.GetSnapshot().QuietHours),
+                    ProbeActive: Volatile.Read(ref _autoDockProbeInFlight) != 0);
+                var (presenceAction, _) = _idlePresence.PollDue(guards, DateTime.UtcNow);
+                if (presenceAction is IdlePresenceAction.StartScan or IdlePresenceAction.CheckWatch)
+                {
+                    bool isWatch = presenceAction == IdlePresenceAction.CheckWatch;
+                    _ = Task.Run(() => _idlePresence.RunCycleAsync(presenceTools.Head, isWatch, _appCts.Token));
+                }
+            }
+
             if (_dockDetector.ShouldRunAutoProbe(
                 pluggedIn: line == PowerLineStatus.Online,
                 isAmbientDark: _sensors.IsAmbientDark,
@@ -5519,6 +5596,8 @@ internal sealed class MuseTabletForm : Form
                 lastActivityUtc: _lastAgentActivityUtc)
                 && _liveLink?.DeviceTools is { } dockTools)
             {
+                _idlePresence.CancelActiveCycle("dock_probe", returnToRestIfDisabled: false);
+                Interlocked.Exchange(ref _autoDockProbeInFlight, 1);
                 _ = Task.Run(async () =>
                 {
                     try
@@ -5543,6 +5622,10 @@ internal sealed class MuseTabletForm : Form
                     catch (Exception ex)
                     {
                         Ui(() => AppendLog($"DockCheck(auto) error: {ex.Message}"));
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _autoDockProbeInFlight, 0);
                     }
                 });
             }
@@ -5781,6 +5864,7 @@ internal sealed class MuseTabletForm : Form
         _appCts.Cancel();
         _recordCts?.Cancel();
         _wakeListener?.Dispose();
+        _idlePresence.Dispose();
         Volatile.Write(ref _activeFacePushGen, -1);
         try { _faceTracker.DisposeAsync().AsTask().Wait(1500); } catch { }
         _webAppOverlay.Dispose();
