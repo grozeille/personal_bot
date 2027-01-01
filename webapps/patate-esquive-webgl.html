@@ -1531,7 +1531,8 @@
   var faceMsg = "", faceMsgUntil = 0;
   var faceReturn = "start";   // après calibration : start | resume | leveldone | victory
   var faceReturnState = "idle";
-  var calib = { collect: [], startedAt: 0, msg: "" };
+  var calib = { collect: [], startedAt: 0, msg: "", seenSince: 0,
+                fail: "", lastRejectLogAt: 0, lastRejectReason: "" };
   var FACE_CHECK_STEPS = [
     { zone: "left",  label: "Penche-toi à GAUCHE !", arrow: "left",  hold: 0.45 },
     { zone: "right", label: "Penche-toi à DROITE !", arrow: "right", hold: 0.45 },
@@ -1677,6 +1678,7 @@
     faceSamples.push(sample);
     if (faceSamples.length > 30) faceSamples.shift();
     if (found) {
+      var prevFoundAt = faceLastFoundAt;
       faceLastFoundAt = now;
       if (!faceSmooth) faceSmooth = { cx: sample.cx, cy: sample.cy };
       else {
@@ -1687,8 +1689,21 @@
         var d = faceDxDy(sample.cx, sample.cy);
         updateFaceZone(d.dx, d.dy);
       }
-      if (state === "calibrating" && !paused && calib.collect.length < 80) {
+      if (state === "calibrating" && !paused) {
+        // Fenêtre glissante : on ne vide jamais la collecte sur un
+        // échantillon instable, les vieux échantillons sortent seuls.
+        // Rétention longue (8 s) pour rester calibrable même si le
+        // flux réel est bien plus lent que les 12 Hz visés.
+        if (!calib.seenSince || (prevFoundAt && now - prevFoundAt > 1500)) {
+          calib.seenSince = now;
+        }
         calib.collect.push(sample);
+        while (calib.collect.length && now - calib.collect[0].at > 8000) {
+          calib.collect.shift();
+        }
+        if (calib.collect.length > 96) {
+          calib.collect.splice(0, calib.collect.length - 96);
+        }
       }
     }
     if (faceMode && (state === "wall" || state === "banner" || state === "verdict")) {
@@ -1712,6 +1727,10 @@
     calib.collect = [];
     calib.startedAt = performance.now();
     calib.msg = "";
+    calib.seenSince = 0;
+    calib.fail = "";
+    calib.lastRejectLogAt = 0;
+    calib.lastRejectReason = "";
     head.tx = 150; head.ty = 452; // robot garé en bas à gauche, ovale libre
     refreshFaceOverlay();
     updateHud();
@@ -1765,47 +1784,71 @@
     refreshFaceOverlay();
     updateHud();
   }
-  function evaluateCalibration(now) {
-    var c = calib.collect;
+  // Statistiques de calibration sur une fenêtre d'échantillons :
+  // médianes (référence), écart-type et écart médian absolu (MAD,
+  // robuste au bruit YuNet et aux échantillons aberrants isolés).
+  function calibStats(c) {
     var cxs = [], cys = [], ws = [], hs = [], scoreSum = 0, i;
     for (i = 0; i < c.length; i++) {
       cxs.push(c[i].cx); cys.push(c[i].cy); ws.push(c[i].w); hs.push(c[i].h);
       scoreSum += c[i].score;
     }
     var cx0 = medianOf(cxs), cy0 = medianOf(cys);
-    var w0 = medianOf(ws), h0 = medianOf(hs);
-    var scoreAvg = scoreSum / c.length;
-    var varX = 0, varY = 0;
+    var varX = 0, varY = 0, devX = [], devY = [];
     for (i = 0; i < c.length; i++) {
       varX += (c[i].cx - cx0) * (c[i].cx - cx0);
       varY += (c[i].cy - cy0) * (c[i].cy - cy0);
+      devX.push(Math.abs(c[i].cx - cx0));
+      devY.push(Math.abs(c[i].cy - cy0));
     }
-    var stdX = Math.sqrt(varX / c.length), stdY = Math.sqrt(varY / c.length);
-    var fail = "";
-    if (w0 < 0.15) fail = "Rapproche-toi un peu de Patate !";
-    else if (w0 > 0.38) fail = "Recule un peu, tu es trop près !";
-    else if (cx0 < 0.32 || cx0 > 0.68 || cy0 < 0.25 || cy0 > 0.65) {
-      fail = "Mets-toi bien en face de Patate !";
-    } else if (stdX >= 0.02 || stdY >= 0.02) fail = "Tiens-toi tranquille, comme une statue !";
-    else if (scoreAvg < 0.65) fail = "Il fait trop sombre, cherche la lumière !";
-    if (fail) {
-      calib.msg = fail;
-      calib.collect = [];
-      calib.startedAt = now;
-      tone(220, 0.18, "triangle", 0.1);
-      faceLog({ event: "calibration_retry", reason: fail,
-                cx0: r1(cx0 * 100) / 100, cy0: r1(cy0 * 100) / 100,
-                w0: r1(w0 * 100) / 100, samples: c.length });
-      return;
+    return {
+      cx0: cx0, cy0: cy0, w0: medianOf(ws), h0: medianOf(hs),
+      score: scoreSum / c.length,
+      stdX: Math.sqrt(varX / c.length), stdY: Math.sqrt(varY / c.length),
+      madX: medianOf(devX), madY: medianOf(devY), n: c.length
+    };
+  }
+  // Critères volontairement larges : la classification est relative à
+  // cx0/cy0, donc un visage détecté à droite au repos (décalage réel
+  // de la caméra, angle de la tablette) est une référence valide —
+  // le centrage n'est qu'un garde-fou extrême. Idem taille : à ~1 m
+  // de la tablette, w ≈ 0,10 est normal. Retourne "" si acceptable.
+  function calibFailReason(st) {
+    if (st.w0 < 0.08) return "Rapproche-toi un peu de Patate !";
+    if (st.w0 > 0.45) return "Recule un peu, tu es trop près !";
+    if (st.cx0 < 0.15 || st.cx0 > 0.85 || st.cy0 < 0.12 || st.cy0 > 0.85) {
+      return "Mets-toi bien en face de Patate !";
     }
-    faceCal = { cx0: cx0, cy0: cy0, w0: w0, h0: h0 };
+    if (st.madX > 0.035 || st.madY > 0.035 || st.stdX > 0.05 || st.stdY > 0.05) {
+      return "Tiens-toi tranquille, comme une statue !";
+    }
+    if (st.score < 0.5) return "Il fait trop sombre, cherche la lumière !";
+    return "";
+  }
+  function calibLogValues(st, now) {
+    function r3(x) { return Math.round(x * 1000) / 1000; }
+    return {
+      cx0: r3(st.cx0), cy0: r3(st.cy0), w0: r3(st.w0), h0: r3(st.h0),
+      score: r3(st.score), stdX: r3(st.stdX), stdY: r3(st.stdY),
+      madX: r3(st.madX), madY: r3(st.madY), samples: st.n,
+      seenMs: calib.seenSince ? Math.round(now - calib.seenSince) : 0
+    };
+  }
+  function acceptCalibration(now, st, forcedReason) {
+    faceCal = { cx0: st.cx0, cy0: st.cy0, w0: st.w0, h0: st.h0 };
     faceThr = { left: FACE_THR_DEFAULT.left, right: FACE_THR_DEFAULT.right,
                 down: FACE_THR_DEFAULT.down };
     faceZone = null;
-    faceLog({ event: "calibration_ok", cx0: r1(cx0 * 1000) / 1000,
-              cy0: r1(cy0 * 1000) / 1000, w0: r1(w0 * 1000) / 1000,
-              h0: r1(h0 * 1000) / 1000, samples: c.length,
-              score: r1(scoreAvg * 100) / 100 });
+    calib.fail = "";
+    calib.msg = "";
+    var vals = calibLogValues(st, now);
+    if (forcedReason) {
+      vals.event = "calibration_forced";
+      vals.bypassed = forcedReason;
+    } else {
+      vals.event = "calibration_ok";
+    }
+    faceLog(vals);
     sndLevel();
     state = "facecheck";
     faceCheck.step = 0;
@@ -1816,16 +1859,52 @@
     refreshFaceOverlay();
     updateHud();
   }
+  // Évaluée à chaque image sur fenêtre glissante, jamais de remise à
+  // zéro : dès que la médiane des ~1,7 dernières secondes est stable
+  // on accepte (~1,5 s à 12 Hz, plus si le flux réel est plus lent).
+  // Filet de sécurité : après 6 s de visage vu en continu (ou 12 s
+  // de calibration avec détection intermittente), on accepte la
+  // médiane même si un critère mou échoue — sauf taille/position
+  // vraiment hors limites. La calibration ne peut plus boucler.
   function tickCalibration(now) {
-    var elapsedMs = now - calib.startedAt;
-    if (elapsedMs < 1500) return;
-    if (calib.collect.length >= 10) { evaluateCalibration(now); return; }
-    if (elapsedMs >= 3000) {
-      calib.msg = now - faceLastFoundAt > 500 ?
-        "Je ne te vois pas, mets-toi en face de Patate !" :
-        "Encore un petit instant, ne bouge plus !";
-      calib.collect = [];
-      calib.startedAt = now;
+    while (calib.collect.length && now - calib.collect[0].at > 8000) {
+      calib.collect.shift();
+    }
+    if (!faceLastFoundAt || now - faceLastFoundAt > 1500) calib.seenSince = 0;
+    if (!faceLastFoundAt || now - faceLastFoundAt > 800) {
+      calib.fail = "";
+      calib.msg = faceSamples.length ?
+        "Je ne te vois pas, mets-toi en face de Patate !" : "";
+      return;
+    }
+    var recent = [], i;
+    for (i = 0; i < calib.collect.length; i++) {
+      if (now - calib.collect[i].at <= 1700) recent.push(calib.collect[i]);
+    }
+    var samples = recent.length >= 6 ? recent : calib.collect;
+    if (samples.length < 6) { calib.fail = ""; calib.msg = ""; return; }
+    var st = calibStats(samples);
+    var spanMs = samples[samples.length - 1].at - samples[0].at;
+    var fail = calibFailReason(st);
+    if (!fail && spanMs >= 1200) { acceptCalibration(now, st, ""); return; }
+    if (!fail) { calib.fail = ""; calib.msg = ""; return; } // encore un instant
+    calib.fail = fail;
+    calib.msg = fail;
+    if (fail !== calib.lastRejectReason || now - calib.lastRejectLogAt >= 2000) {
+      calib.lastRejectReason = fail;
+      calib.lastRejectLogAt = now;
+      var vals = calibLogValues(st, now);
+      vals.event = "calibration_retry";
+      vals.reason = fail;
+      faceLog(vals);
+    }
+    var seenMs = calib.seenSince ? now - calib.seenSince : 0;
+    var sizeOk = st.w0 >= 0.05 && st.w0 <= 0.60;
+    var posOk = st.cx0 >= 0.08 && st.cx0 <= 0.92 &&
+                st.cy0 >= 0.05 && st.cy0 <= 0.92;
+    if (sizeOk && posOk && (seenMs >= 6000 || now - calib.startedAt >= 12000)) {
+      acceptCalibration(now, st,
+        fail + (seenMs >= 6000 ? "" : " (détection intermittente)"));
     }
   }
   function finishCheckStep(now) {
@@ -3644,33 +3723,52 @@
     var g = hctx, now = performance.now();
     g.fillStyle = "rgba(10,6,26,0.52)";
     g.fillRect(0, 0, W, H);
-    bigText("Mets ta tête dans l'ovale", 480, 54, 46, "#ffd93b");
-    bigText("et ne bouge plus !", 480, 104, 40, "#ffffff");
-    // Ovale cible + anneau de progression de la collecte (~1,5 s)
+    bigText("Reste en face de Patate", 480, 46, 44, "#ffd93b");
+    bigText("et ne bouge plus !", 480, 92, 38, "#ffffff");
+    // Message au-dessus de l'ovale : le bouton Annuler (bas de
+    // l'écran) ne le masque plus. L'ovale n'est qu'un repère, le
+    // point n'a pas à être au centre : la référence absorbe le
+    // décalage réel de la caméra.
+    var lastS = faceSamples.length ? faceSamples[faceSamples.length - 1] : null;
+    var seen = !!(lastS && lastS.found && now - lastS.at <= 500);
+    if (calib.msg) bigText(calib.msg, 480, 140, 32, "#ffd93b");
+    else if (!seen) {
+      bigText(faceStatus === "starting" || !faceSamples.length ?
+        "Je prépare la caméra…" : "Je ne te vois pas encore…",
+        480, 140, 32, "#ffffff");
+    } else bigText("Je te vois ! Ne bouge plus…", 480, 140, 32, "#7dffb0");
     g.strokeStyle = "rgba(255,255,255,0.9)";
     g.lineWidth = 6;
-    g.beginPath(); g.ellipse(480, 295, 150, 165, 0, 0, 7); g.stroke();
+    g.beginPath(); g.ellipse(480, 330, 145, 140, 0, 0, 7); g.stroke();
+    // Anneau de progression : vert quand ça avance, ambre quand un
+    // critère bloque encore (acceptation forcée à 6 s de visage vu).
     var progress = 0;
-    if (calib.collect.length) {
-      progress = Math.min(1, (now - calib.collect[0].at) / 1500);
+    if (calib.seenSince) {
+      progress = Math.min(1, (now - calib.seenSince) / 1300);
     }
     if (progress > 0) {
-      g.strokeStyle = "#35e065";
+      g.strokeStyle = calib.fail ? "#ffb35c" : "#35e065";
       g.lineWidth = 12;
       g.lineCap = "round";
       g.beginPath();
-      g.ellipse(480, 295, 167, 182, 0, -Math.PI / 2,
+      g.ellipse(480, 330, 162, 157, 0, -Math.PI / 2,
                 -Math.PI / 2 + progress * Math.PI * 2);
       g.stroke();
       g.lineCap = "butt";
     }
-    var seen = drawFaceDot();
-    if (calib.msg) bigText(calib.msg, 480, 508, 33, "#ffd93b");
-    else if (!seen) {
-      bigText(faceStatus === "starting" || !faceSamples.length ?
-        "Je prépare la caméra…" : "Je ne te vois pas encore…",
-        480, 508, 33, "#ffffff");
-    } else bigText("Je te vois ! Ne bouge plus…", 480, 508, 33, "#7dffb0");
+    drawFaceDot();
+    // Diagnostic pendant la calibration seulement : valeurs brutes
+    // du natif, pour vérifier le mapping sur la vraie tablette.
+    var s = faceSamples.length ? faceSamples[faceSamples.length - 1] : null;
+    if (s && s.found && now - s.at <= 500) {
+      g.font = "700 19px " + FONT_STACK;
+      g.textAlign = "left";
+      g.textBaseline = "middle";
+      g.fillStyle = "rgba(255,255,255,0.78)";
+      g.fillText("cx " + fmt(s.cx.toFixed(2)) + " · cy " + fmt(s.cy.toFixed(2)) +
+                 " · w " + fmt(s.w.toFixed(2)) +
+                 " · score " + fmt(s.score.toFixed(2)), 18, 26);
+    }
   }
   function drawFaceCheck() {
     var g = hctx;
@@ -3683,15 +3781,15 @@
     var ay = step.zone === "down" ? 210 + bounce : 210;
     drawArrow(step.arrow, ax, ay, 52, "#ffd93b");
     drawFaceDot();
-    // Barre de tenue (~0,6 s dans la zone)
+    // Barre de tenue (~0,6 s dans la zone), au-dessus des boutons
     var hold = Math.min(1, faceCheck.holdMs / 600);
     g.fillStyle = "rgba(255,255,255,0.25)";
-    rr(g, 330, 448, 300, 20, 10); g.fill();
+    rr(g, 330, 430, 300, 20, 10); g.fill();
     if (hold > 0) {
       g.fillStyle = "#35e065";
-      rr(g, 330, 448, 300 * hold, 20, 10); g.fill();
+      rr(g, 330, 430, 300 * hold, 20, 10); g.fill();
     }
-    bigText("Tiens la pose un petit instant !", 480, 492, 30, "#ffffff", 700);
+    bigText("Tiens la pose un petit instant !", 480, 472, 30, "#ffffff", 700);
   }
   function drawFaceLost() {
     var g = hctx;
@@ -3979,6 +4077,12 @@
         cal: faceCal ? { cx0: faceCal.cx0, cy0: faceCal.cy0,
                          w0: faceCal.w0, h0: faceCal.h0 } : null,
         samples: faceSamples.length,
+        calib: state === "calibrating" ? {
+          collect: calib.collect.length,
+          seenMs: calib.seenSince ?
+            Math.round(performance.now() - calib.seenSince) : 0,
+          fail: calib.fail || null
+        } : null,
         lastFoundAgoMs: faceLastFoundAt ?
           Math.round(performance.now() - faceLastFoundAt) : null
       },
