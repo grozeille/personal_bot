@@ -16,207 +16,218 @@
     font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
     font-variant-numeric: tabular-nums;
     overflow: hidden;
-    padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
     user-select: none;
     -webkit-user-select: none;
     touch-action: manipulation;
   }
+  /* Plein écran : le jeu occupe toute la fenêtre (1280×800 sur la
+     Dell, ratio 8/5 exact), aucun panneau autour. Rendu interne
+     fixe 800×500 upscalé par le navigateur. */
   main {
+    position: fixed; inset: 0;
     height: calc(100dvh - max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px)));
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 6px 8px 8px;
-    max-width: 1400px;
-    margin: 0 auto;
   }
-  #hud { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 44px; }
+  #stageInner { position: absolute; inset: 0; overflow: hidden; background: #000; }
+  #stageInner canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
+  #gl { background: #000; }
+  #hud2d { touch-action: none; cursor: pointer; background: transparent; }
+  button {
+    font: inherit; font-weight: 700; color: #fff7e8;
+    background: rgba(44,33,80,.88); border: 3px solid rgba(255,255,255,.35);
+    border-radius: 16px; cursor: pointer;
+  }
+  button:active { transform: translateY(2px); }
+  [hidden] { display: none !important; }
+
+  /* HUD overlay minimal, semi-transparent */
+  #hudTop {
+    position: absolute; top: 0; left: 0; right: 0; z-index: 4;
+    display: flex; align-items: flex-start; gap: 8px;
+    padding: 8px 10px; pointer-events: none;
+  }
+  .hudGroup { display: flex; align-items: center; gap: 7px; }
+  .hudCenter { margin: 0 auto; }
+  .hudRight { margin-left: auto; }
   .pill {
-    background: #251d3d; border: 2px solid #3d2f63; border-radius: 999px;
-    padding: 5px 14px; font-size: 19px; font-weight: 700; line-height: 1.25; white-space: nowrap;
+    background: rgba(20,16,40,.55); border: 2px solid rgba(255,255,255,.28);
+    border-radius: 999px; padding: 4px 13px;
+    font-size: clamp(14px, 2.2vw, 19px); font-weight: 700; line-height: 1.25; white-space: nowrap;
   }
   #lives { letter-spacing: 2px; color: #ff5d73; }
-  #lives .lost { color: #4a4066; }
+  #lives .lost { color: rgba(255,255,255,.35); }
   #dots { color: #ffd93b; letter-spacing: 2px; font-size: 12.5px; }
-  #dots .off { color: #4a4066; }
-  #fps {
-    margin-left: auto; background: #0d2b1a; border-color: #1f6b41; color: #7dffb0;
-    font-size: 17px; font-weight: 700;
+  #dots .off { color: rgba(255,255,255,.35); }
+  #fps { color: #7dffb0; font-size: clamp(11px, 1.6vw, 13.5px); padding: 3px 10px; }
+  #fps.slow { color: #ffb35c; }
+  #faceDiag { color: #a7f3ea; font-size: clamp(11px, 1.6vw, 13.5px); padding: 3px 10px; }
+  #faceDiag.stale { color: #ffd93b; }
+  #hudTop.minimal .hudHide { display: none; }
+  #btnPause, #btnMenu {
+    pointer-events: auto; width: 44px; height: 44px; min-height: 44px;
+    border-radius: 50%; padding: 0; font-size: 19px; line-height: 1;
+    background: rgba(20,16,40,.55); border: 2px solid rgba(255,255,255,.35);
   }
-  #fps.slow { background: #3a1408; border-color: #8a4a12; color: #ffb35c; }
-  #faceDiag {
-    background: #0f2b33; border-color: #2fb3ba; color: #a7f3ea;
-    font-size: 14px; font-weight: 700;
+
+  /* Petits boutons flèches en overlay sur les côtés (tactile) */
+  .arrowBtn {
+    position: absolute; z-index: 4;
+    width: clamp(56px, 9vmin, 72px); height: clamp(56px, 9vmin, 72px);
+    border-radius: 50%; padding: 0;
+    font-size: clamp(26px, 4.5vmin, 34px); line-height: 1;
+    background: rgba(20,16,40,.42); border: 3px solid rgba(255,255,255,.45);
+    color: #fff; text-shadow: 0 2px 6px rgba(0,0,0,.6);
   }
-  #faceDiag[hidden] { display: none; }
-  #faceDiag.stale { background: #3a2a08; border-color: #8a6d12; color: #ffd93b; }
-  #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; position: relative; }
-  #stageInner {
-    position: relative;
-    width: min(100%, calc((100dvh - 225px) * 1.6));
-    max-width: 100%; max-height: 100%;
-    aspect-ratio: 8 / 5;
-  }
-  #stageInner canvas {
-    position: absolute; inset: 0; display: block; width: 100%; height: 100%;
-    border-radius: 14px;
-  }
-  #gl { border: 3px solid #3d2f63; background: #000; }
-  #hud2d { touch-action: none; cursor: pointer; background: transparent; }
-  #overlay {
-    position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
+  .arrowBtn:active { background: rgba(255,217,59,.75); color: #4a2f00; transform: none; }
+  #btnLeft  { left: 14px; top: 50%; transform: translateY(-50%); }
+  #btnRight { right: 14px; top: 50%; transform: translateY(-50%); }
+  #btnLeft:active, #btnRight:active { transform: translateY(-50%); }
+  #btnDown  { left: 50%; transform: translateX(-50%);
+              bottom: max(14px, env(safe-area-inset-bottom, 0px)); }
+  #btnDown:active { transform: translateX(-50%); }
+
+  /* Boutons d'écran de fin / caméra, au-dessus de la flèche bas */
+  #overlay, #faceOverlay {
+    position: absolute; left: 50%; transform: translateX(-50%);
+    bottom: max(92px, calc(env(safe-area-inset-bottom, 0px) + 84px));
     display: flex; flex-wrap: wrap; justify-content: center; gap: 10px;
-    width: max-content; max-width: 98%; z-index: 3;
+    width: max-content; max-width: 98%; z-index: 5;
   }
-  #overlay[hidden] { display: none; }
-  #overlay button {
+  #overlay button, #faceOverlay button {
     min-height: 58px; padding: 10px 22px; font-size: clamp(17px, 3vw, 22px);
     font-weight: 800; border-radius: 18px; box-shadow: 0 6px 18px rgba(0,0,0,.45);
   }
   #btnNext { background: #1d7a3d; border-color: #35b35e; }
   #btnReplay { background: #b8860b; border-color: #ffd93b; color: #fffbe8; }
   #btnEndless { background: #4a2d8a; border-color: #8a5cff; }
-  #resSel {
-    position: absolute; top: 6px; right: 6px; z-index: 3;
-    display: flex; flex-direction: column; gap: 3px; align-items: stretch;
-    background: rgba(13,10,26,.55); border: 1px solid rgba(255,255,255,.16);
-    border-radius: 14px; padding: 3px;
+  #btnFaceSkip { background: #1d7a3d; border-color: #35b35e; }
+  #btnFaceRecalib { background: #0f5e63; border-color: #2fb3ba; }
+  #btnFaceTouch { background: #6b2d7a; border-color: #a44fc0; }
+  #btnFaceCancel { background: #4a2d8a; border-color: #8a5cff; }
+
+  /* Menu de départ plein écran : Patate visible au centre derrière */
+  #menu {
+    position: absolute; inset: 0; z-index: 6;
+    display: flex; flex-direction: column; align-items: center;
+    padding: clamp(14px, 4vh, 36px) 16px max(20px, env(safe-area-inset-bottom, 0px));
+    background: linear-gradient(rgba(10,6,26,.62), rgba(10,6,26,0) 34%,
+                                rgba(10,6,26,0) 60%, rgba(10,6,26,.62));
+    text-align: center;
   }
-  #resSel span { display: none; }
-  #resSel button {
-    min-height: 36px; min-width: 60px; padding: 2px 6px; font-size: 11.5px; font-weight: 700;
-    border-radius: 999px; border: 2px solid transparent; background: transparent; color: #cfc4ee;
+  #menu h1 {
+    margin: 0; font-size: clamp(44px, 11vmin, 88px); line-height: 1.02;
+    font-weight: 900; letter-spacing: 1px; color: #ffd93b;
+    text-shadow: 0 4px 0 rgba(20,10,40,.85), 0 8px 24px rgba(0,0,0,.55);
   }
-  #resSel button.active { background: #ffd93b; color: #4a2f00; border-color: #fff3b0; }
+  #menu h1 span { color: #ffffff; }
+  .menuSub {
+    margin: 10px 0 0; font-size: clamp(16px, 3.2vmin, 24px); font-weight: 700;
+    text-shadow: 0 2px 8px rgba(0,0,0,.8);
+  }
+  #menuMsg {
+    margin-top: 10px; min-height: 1.3em;
+    font-size: clamp(15px, 2.8vmin, 21px); font-weight: 800; color: #ffd93b;
+    text-shadow: 0 2px 8px rgba(0,0,0,.85);
+  }
+  #menuChoices {
+    margin-top: auto; display: flex; flex-wrap: wrap; justify-content: center;
+    gap: clamp(12px, 3vw, 26px); width: 100%; max-width: 860px;
+    padding-bottom: clamp(6px, 3vh, 26px);
+  }
+  #menuChoices button {
+    flex: 1 1 260px; max-width: 400px; min-height: clamp(72px, 14vmin, 104px);
+    font-size: clamp(22px, 4.6vmin, 34px); font-weight: 900; border-radius: 26px;
+    box-shadow: 0 10px 26px rgba(0,0,0,.5);
+  }
+  #btnModeTouch { background: rgba(23,85,122,.92); border-color: #2f8fc4; }
+  #btnModeFace  { background: rgba(29,122,61,.92); border-color: #35b35e; }
+  #btnDemo {
+    position: absolute; right: 14px;
+    bottom: max(14px, env(safe-area-inset-bottom, 0px));
+    min-height: 40px; padding: 6px 14px; font-size: 14px; font-weight: 700;
+    border-radius: 999px; background: rgba(20,16,40,.5);
+    border: 2px solid rgba(255,255,255,.3); color: #cfc4ee;
+  }
   #fallback {
-    position: absolute; inset: 0; z-index: 4; display: none;
+    position: absolute; inset: 0; z-index: 7; display: none;
     align-items: center; justify-content: center; text-align: center;
-    background: #1d1733; border: 3px solid #3d2f63; border-radius: 14px; padding: 24px;
+    background: #1d1733; padding: 24px;
   }
   #fallback.show { display: flex; }
   #fallback .box { max-width: 520px; }
   #fallback h2 { margin: 0 0 10px; font-size: 26px; color: #ffd93b; }
   #fallback p { margin: 0 0 18px; font-size: 17px; line-height: 1.45; color: #e8e0ff; }
   #fallback button { min-height: 52px; padding: 10px 26px; font-size: 18px; font-weight: 800; border-radius: 16px; background: #1d7a3d; border-color: #35b35e; }
-  #levels { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
-  button {
-    font: inherit; font-weight: 600; color: #fff7e8;
-    background: #2c2150; border: 3px solid #4a3785; border-radius: 16px;
-    min-height: 44px; padding: 6px 8px; cursor: pointer;
-  }
-  button:active { transform: translateY(2px); }
-  #levels button { font-size: 16px; min-height: 42px; }
-  #levels button.active { font-weight: 800; background: #ffd93b; border-color: #fff3b0; color: #4a2f00; }
-  #moves { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
-  #moves button { min-height: 64px; font-weight: 700; font-size: clamp(19px, 3.4vw, 27px); border-radius: 18px; }
-  #btnLeft { background: #17557a; border-color: #2f8fc4; }
-  #btnDown { background: #6b2d7a; border-color: #a44fc0; }
-  #btnRight { background: #7a3a17; border-color: #c46a2f; }
-  #actions { display: grid; grid-template-columns: 1.25fr 1fr 0.95fr 0.6fr; gap: 8px; }
-  #actions button { min-height: 54px; font-size: clamp(16px, 2.8vw, 23px); }
-  #btnStart { background: #1d7a3d; border-color: #35b35e; }
-  #btnStart.pause { background: #8a6d12; border-color: #c9a227; }
-  #btnFace { background: #0f5e63; border-color: #2fb3ba; }
-  #btnFace.on { background: #ffd93b; border-color: #fff3b0; color: #4a2f00; }
-  #btnDemo.on { background: #ffd93b; border-color: #fff3b0; color: #4a2f00; }
-  #faceOverlay {
-    position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
-    display: flex; flex-wrap: wrap; justify-content: center; gap: 10px;
-    width: max-content; max-width: 98%; z-index: 3;
-  }
-  #faceOverlay[hidden] { display: none; }
-  #faceOverlay button {
-    min-height: 58px; padding: 10px 22px; font-size: clamp(17px, 3vw, 22px);
-    font-weight: 800; border-radius: 18px; box-shadow: 0 6px 18px rgba(0,0,0,.45);
-  }
-  #btnFaceSkip { background: #1d7a3d; border-color: #35b35e; }
-  #btnFaceRecalib { background: #0f5e63; border-color: #2fb3ba; }
-  #btnFaceTouch { background: #6b2d7a; border-color: #a44fc0; }
-  #btnFaceCancel { background: #4a2d8a; border-color: #8a5cff; }
-  #hint { text-align: center; font-size: 13px; color: #a99cc9; line-height: 1.3; }
-  @media (max-width: 560px) {
-    .pill { font-size: 15px; padding: 4px 10px; }
-    #fps { font-size: 14px; }
-    #faceDiag { font-size: 12.5px; }
-    #levels button { font-size: 12.5px; padding: 4px 2px; }
-    #moves button { min-height: 58px; }
-    #hint { display: none; }
-    #stageInner { width: 100%; }
-    #resSel { flex-direction: column; top: 4px; right: 4px; padding: 3px; border-radius: 14px; }
-    #resSel span { display: none; }
-    #resSel button { min-width: 58px; min-height: 36px; font-size: 11px; padding: 2px 4px; }
-    #overlay { bottom: 6px; gap: 6px; }
-    #overlay button { min-height: 46px; padding: 6px 14px; font-size: 16px; }
-    #faceOverlay { bottom: 6px; gap: 6px; }
-    #faceOverlay button { min-height: 46px; padding: 6px 14px; font-size: 16px; }
-    #actions button { font-size: 14.5px; padding: 6px 4px; }
+  @media (max-width: 700px) {
+    #dots, #fps { display: none; }
+    .pill { padding: 3px 8px; font-size: 13.5px; }
+    #faceDiag { font-size: 11.5px; }
+    #hudTop { gap: 5px; padding: 7px 7px; }
+    .hudGroup { gap: 5px; }
+    #btnPause, #btnMenu { width: 38px; height: 38px; min-height: 38px; font-size: 16px; }
+    #menu { padding-bottom: 118px; }
+    #menuChoices button { flex-basis: 100%; }
+    #overlay button, #faceOverlay button { min-height: 50px; padding: 8px 16px; font-size: 17px; }
   }
 </style>
 </head>
 <body>
 <main>
-  <div id="hud" aria-label="Score et performance">
-    <span class="pill" id="score">⭐ 0</span>
-    <span class="pill" id="lives" aria-label="Vies">❤❤❤</span>
-    <span class="pill" id="levelLabel">Niveau 1 · Bonbons</span>
-    <span class="pill" id="dots" aria-label="Murs réussis dans le niveau"></span>
-    <span class="pill" id="fps" title="Images par seconde · temps d'image moyen · pire image de la dernière seconde">-- FPS · -- ms · pire -- ms</span>
-    <span class="pill" id="faceDiag" hidden title="Visage détecté : échantillons par seconde (2 s glissantes) · âge du dernier échantillon">📷 -- Hz</span>
-  </div>
+  <div id="stageInner">
+    <canvas id="gl" width="800" height="500"></canvas>
+    <canvas id="hud2d" width="800" height="500" aria-label="Zone de jeu : glisse ton doigt pour déplacer la tête"></canvas>
 
-  <div id="stage">
-    <div id="stageInner">
-      <canvas id="gl" width="800" height="500"></canvas>
-      <canvas id="hud2d" width="800" height="500" aria-label="Zone de jeu : glisse ton doigt pour déplacer la tête"></canvas>
-      <div id="resSel" aria-label="Résolution interne du rendu WebGL">
-        <span>Résolution</span>
-        <button type="button" data-res="640x400">640×400</button>
-        <button type="button" data-res="800x500" class="active">800×500</button>
-        <button type="button" data-res="960x600">960×600</button>
+    <div id="hudTop" aria-label="Score et performance">
+      <div class="hudGroup">
+        <button type="button" id="btnPause" aria-label="Pause">⏸</button>
+        <button type="button" id="btnMenu" aria-label="Retour au menu">⌂</button>
+        <span class="pill hudHide" id="score">⭐ 0</span>
+        <span class="pill hudHide" id="lives" aria-label="Vies">❤❤❤</span>
       </div>
-      <div id="overlay" hidden>
-        <button type="button" id="btnNext">Niveau suivant ➡</button>
-        <button type="button" id="btnReplay">↻ Rejouer</button>
-        <button type="button" id="btnEndless">Continuer en mode infini ∞</button>
+      <div class="hudGroup hudCenter">
+        <span class="pill hudHide" id="levelLabel">Niveau 1 · Bonbons</span>
+        <span class="pill hudHide" id="dots" aria-label="Murs réussis dans le niveau"></span>
       </div>
-      <div id="faceOverlay" hidden>
-        <button type="button" id="btnFaceSkip">Jouer directement ▶</button>
-        <button type="button" id="btnFaceRecalib">📷 Recalibrer</button>
-        <button type="button" id="btnFaceTouch">Continuer au doigt 👆</button>
-        <button type="button" id="btnFaceCancel">Annuler</button>
+      <div class="hudGroup hudRight">
+        <span class="pill" id="faceDiag" hidden title="Visage détecté : échantillons par seconde (2 s glissantes) · âge du dernier échantillon">📷 -- Hz</span>
+        <span class="pill" id="fps" title="Images par seconde · temps d'image moyen · pire image de la dernière seconde">-- FPS</span>
       </div>
-      <div id="fallback">
-        <div class="box">
-          <h2 id="fallbackTitle">WebGL n'est pas disponible</h2>
-          <p id="fallbackText">Ce prototype a besoin de WebGL pour dessiner le couloir en 3D. Essaie de rouvrir le jeu, ou joue à la version Canvas « Esquive les murs ».</p>
-          <button type="button" id="btnReload">Recharger le jeu</button>
-        </div>
+    </div>
+
+    <button type="button" class="arrowBtn" id="btnLeft" aria-label="Aller à gauche">⬅</button>
+    <button type="button" class="arrowBtn" id="btnRight" aria-label="Aller à droite">➡</button>
+    <button type="button" class="arrowBtn" id="btnDown" aria-label="Se baisser">⬇</button>
+
+    <div id="overlay" hidden>
+      <button type="button" id="btnNext">Niveau suivant ➡</button>
+      <button type="button" id="btnReplay">↻ Rejouer</button>
+      <button type="button" id="btnEndless">Continuer en mode infini ∞</button>
+    </div>
+    <div id="faceOverlay" hidden>
+      <button type="button" id="btnFaceSkip">Jouer directement ▶</button>
+      <button type="button" id="btnFaceRecalib">📷 Recalibrer</button>
+      <button type="button" id="btnFaceTouch">Continuer au doigt 👆</button>
+      <button type="button" id="btnFaceCancel">Annuler</button>
+    </div>
+
+    <div id="menu">
+      <h1>ESQUIVE<br><span>LES MURS !</span></h1>
+      <p class="menuSub">Mets ta tête du côté libre du mur avant qu'il arrive !</p>
+      <div id="menuMsg" role="status"></div>
+      <div id="menuChoices">
+        <button type="button" id="btnModeTouch">👆 Avec mon doigt</button>
+        <button type="button" id="btnModeFace">😀 Avec ma tête</button>
+      </div>
+      <button type="button" id="btnDemo">Démo auto</button>
+    </div>
+
+    <div id="fallback">
+      <div class="box">
+        <h2 id="fallbackTitle">WebGL n'est pas disponible</h2>
+        <p id="fallbackText">Ce prototype a besoin de WebGL pour dessiner le couloir en 3D. Essaie de rouvrir le jeu, ou joue à la version Canvas « Esquive les murs ».</p>
+        <button type="button" id="btnReload">Recharger le jeu</button>
       </div>
     </div>
   </div>
-
-  <nav id="levels" aria-label="Choisir un niveau">
-    <button type="button" data-level="1" class="active">1 · Bonbons</button>
-    <button type="button" data-level="2">2 · Océan</button>
-    <button type="button" data-level="3">3 · Désert</button>
-    <button type="button" data-level="4">4 · Espace</button>
-    <button type="button" data-level="5">5 · Château</button>
-  </nav>
-
-  <div id="moves">
-    <button type="button" id="btnLeft">⬅ Gauche</button>
-    <button type="button" id="btnDown">⬇ Baisse-toi</button>
-    <button type="button" id="btnRight">Droite ➡</button>
-  </div>
-
-  <div id="actions">
-    <button type="button" id="btnStart">▶ Commencer</button>
-    <button type="button" id="btnFace">📷 Avec ma tête</button>
-    <button type="button" id="btnDemo">Démo auto</button>
-    <button type="button" id="btnSound" aria-label="Activer ou couper le son">🔊 Son</button>
-  </div>
-
-  <div id="hint">Glisse ton doigt sur l'écran pour bouger la tête du côté libre du mur, touche Gauche / Baisse-toi / Droite, ou joue « Avec ma tête » : penche-toi vraiment à gauche, à droite ou baisse-toi devant la caméra de Patate. Dès le niveau 2, un mur gauche/droite peut basculer de côté en route… ou faire semblant ! Termine les 5 niveaux (6, 7, 8, 9 puis 10 murs) pour gagner le trophée. <span id="stats">Prototype WebGL : couloir 3D texturé par le GPU, aucune couture.</span></div>
 </main>
 
 <script>
@@ -241,8 +252,9 @@
      pixel sur la Dell (Désert 30 FPS, Château 40-50 FPS mesurés).
      Le robot Patate est une tête 3D low-poly dans le couloir ;
      seuls les textes et les confettis restent en HUD 2D par-dessus.
-     Résolution interne par défaut 800×500 (fill-rate de la Dell),
-     sélecteur 640×400 / 800×500 / 960×600, DPR forcé à 1.
+     Résolution interne fixe 800×500 (fill-rate de la Dell),
+     upscalée plein écran par le navigateur, DPR forcé à 1.
+     UI cible : menu doigt/tête, HUD et flèches en overlay.
      ================================================================ */
 
   var W = 960, H = 600; // coordonnées logiques du HUD / verdict
@@ -1464,7 +1476,7 @@
   }
 
   /* ---------------- Sons (WebAudio, comme la version Canvas) ---------------- */
-  var audioCtx = null, soundOn = true;
+  var audioCtx = null; // son toujours actif, pas d'option
   function initAudio() {
     if (audioCtx) return;
     try {
@@ -1473,7 +1485,7 @@
     } catch (e) { audioCtx = null; }
   }
   function tone(freq, dur, type, vol, slideTo, delay) {
-    if (!soundOn || !audioCtx) return;
+    if (!audioCtx) return;
     try {
       var t0 = audioCtx.currentTime + (delay || 0);
       var osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
@@ -1493,7 +1505,7 @@
   function sndLevel() { [392, 523, 659, 784].forEach(function (f, i) { tone(f, 0.26, "triangle", 0.14, null, i * 0.11); }); }
 
   /* ---------------- État du jeu ---------------- */
-  var state = "idle"; // idle | banner | wall | verdict | leveldone | victory | gameover
+  var state = "idle"; // idle (menu) | facewait | calibrating | facecheck | banner | wall | verdict | leveldone | victory | gameover
   var paused = false;
   var demo = false;
   var level = 1, score = 0, lives = 3, successes = 0;
@@ -1501,6 +1513,7 @@
   var hitsThisLevel = 0, totalHits = 0, totalCleared = 0, totalAttempted = 0;
   var victoryStars = 0, victoryNotified = false;
   var endTimer = 0, confettiTimer = 0;
+  var autoTimer = 0; // mains libres caméra : délai avant bascule auto (0 = aucune)
   var bannerText = "", bannerSub = "", bannerTimer = 0, bannerNext = null;
   var wall = null;    // {zone, t, d, event, eventAt, eventT, fromZone, beepStep, demoAt}
   var verdict = null; // {ok, timer, zone}
@@ -1559,6 +1572,8 @@
   var faceMsg = "", faceMsgUntil = 0;
   var faceReturn = "start";   // après calibration : start | resume | leveldone | victory
   var faceReturnState = "idle";
+  var faceWaitTimer = 0;      // « Recule-toi ! » avant calibration (mode tête)
+  var FACE_WAIT_SEC = 5;      // le temps de reculer après le choix au menu
   var calib = { collect: [], startedAt: 0, msg: "", seenSince: 0,
                 fail: "", lastRejectLogAt: 0, lastRejectReason: "" };
   var FACE_CHECK_STEPS = [
@@ -1736,6 +1751,8 @@
     faceTracking = false;
   }
   function exitFaceMode(msg) {
+    autoTimer = 0; // plus de caméra = plus de bascule automatique
+    faceWaitTimer = 0;
     faceMode = false;
     faceLost = false; faceBackSince = 0;
     faceLostPromptShown = false;
@@ -1753,7 +1770,8 @@
   function handleFaceError(status) {
     faceStatus = status;
     faceTracking = false;
-    var wasCalibrating = state === "calibrating" || state === "facecheck";
+    var wasCalibrating = state === "facewait" || state === "calibrating" || state === "facecheck";
+    autoTimer = 0;
     faceMode = false;
     faceLost = false; faceBackSince = 0;
     faceLostPromptShown = false;
@@ -1846,6 +1864,7 @@
   };
 
   function beginCalibration(ret) {
+    autoTimer = 0; // recalibration manuelle : la bascule auto attendra
     faceReturn = ret;
     faceReturnState = state;
     state = "calibrating";
@@ -1862,6 +1881,22 @@
     calib.lastRejectLogAt = 0;
     calib.lastRejectReason = "";
     head.tx = 150; head.ty = 452; // robot garé en bas à gauche, ovale libre
+    refreshFaceOverlay();
+    updateHud();
+  }
+  // Choix « Avec ma tête » au menu : on laisse ~5 s pour reculer et
+  // se mettre en face avant la calibration (le suivi tourne déjà,
+  // le point vert est visible). Annuler ramène au menu.
+  function beginFaceWait(ret) {
+    faceReturn = ret;
+    faceReturnState = state;
+    state = "facewait";
+    faceWaitTimer = FACE_WAIT_SEC;
+    paused = false;
+    faceLost = false; faceBackSince = 0;
+    faceLostPromptShown = false;
+    head.tx = 150; head.ty = 452; // robot garé en bas à gauche
+    faceLog({ event: "face_wait", sec: FACE_WAIT_SEC });
     refreshFaceOverlay();
     updateHud();
   }
@@ -1892,9 +1927,14 @@
     if (state === "wall" || state === "banner" || state === "verdict") ret = "resume";
     else if (state === "leveldone") ret = "leveldone";
     else if (state === "victory") ret = "victory";
-    beginCalibration(ret);
+    // Depuis le menu / un écran de fin, le joueur est près de la
+    // tablette : compte à rebours pour reculer. En pleine partie
+    // (recalibration), il est déjà en place : calibration directe.
+    if (ret === "resume") beginCalibration(ret);
+    else beginFaceWait(ret);
   }
   function cancelCalibration() {
+    faceWaitTimer = 0;
     var resume = faceReturn === "resume" && (faceReturnState === "wall" ||
       faceReturnState === "banner" || faceReturnState === "verdict");
     exitFaceMode();
@@ -2392,9 +2432,14 @@
       (age == null ? "—" : "il y a " + fmt((age / 1000).toFixed(1)) + " s");
     elFaceDiag.classList.toggle("stale", age == null || age > 900);
   }
-  var elStats = document.getElementById("stats");
-  var btnStart = document.getElementById("btnStart");
-  var btnFace = document.getElementById("btnFace");
+  var elHudTop = document.getElementById("hudTop");
+  var elMenu = document.getElementById("menu");
+  var elMenuMsg = document.getElementById("menuMsg");
+  var btnPause = document.getElementById("btnPause");
+  var btnMenu = document.getElementById("btnMenu");
+  var btnLeft = document.getElementById("btnLeft");
+  var btnDown = document.getElementById("btnDown");
+  var btnRight = document.getElementById("btnRight");
   var btnDemo = document.getElementById("btnDemo");
   var elFaceOverlay = document.getElementById("faceOverlay");
   var btnFaceSkip = document.getElementById("btnFaceSkip");
@@ -2407,7 +2452,7 @@
   function refreshFaceOverlay() {
     if (!elFaceOverlay) return;
     var show = false, skip = false, recalib = false, touch = false, cancel = false;
-    if (state === "calibrating") { show = true; cancel = true; }
+    if (state === "facewait" || state === "calibrating") { show = true; cancel = true; }
     else if (state === "facecheck") { show = true; skip = true; cancel = true; }
     else if (faceMode && faceLost && faceLostPromptShown &&
              (state === "wall" || state === "banner")) {
@@ -2426,8 +2471,6 @@
   var btnNext = document.getElementById("btnNext");
   var btnReplay = document.getElementById("btnReplay");
   var btnEndless = document.getElementById("btnEndless");
-  var levelBtns = Array.prototype.slice.call(document.querySelectorAll("#levels button"));
-  var resBtns = Array.prototype.slice.call(document.querySelectorAll("#resSel button"));
 
   function fmt(n) { return String(n).replace(".", ","); }
   function updateHud() {
@@ -2436,42 +2479,39 @@
     for (var i = 0; i < 3; i++) hearts += i < lives ? "❤" : '<span class="lost">❤</span>';
     elLives.innerHTML = hearts;
     var total = wallsForLevel();
-    elLevel.textContent = (endless ? "Mode infini" : "Niveau " + level) +
-      " · " + LEVELS[level - 1].name + " · Mur " + currentWall() + "/" + total;
+    elLevel.textContent = window.innerWidth < 700 ?
+      (endless ? "Infini" : "Niv. " + level) +
+        " · Mur " + currentWall() + "/" + total :
+      (endless ? "Mode infini" : "Niveau " + level) +
+        " · " + LEVELS[level - 1].name + " · Mur " + currentWall() + "/" + total;
     var dots = "";
     for (var d = 0; d < total; d++) dots += d < successes ? "●" : '<span class="off">●</span>';
     elDots.innerHTML = dots;
-    levelBtns.forEach(function (b) {
-      b.classList.toggle("active", parseInt(b.getAttribute("data-level"), 10) === level);
-    });
-    var showOverlay = state === "leveldone" || state === "victory";
+    var inMenu = state === "idle";
+    elMenu.hidden = !inMenu;
+    elHudTop.hidden = inMenu;
+    elHudTop.classList.toggle("minimal",
+      state === "facewait" || state === "calibrating" || state === "facecheck");
+    elMenuMsg.textContent =
+      faceMsg && performance.now() < faceMsgUntil ? faceMsg : "";
+    var showOverlay = state === "leveldone" || state === "victory" ||
+                      state === "gameover";
     elOverlay.hidden = !showOverlay;
     btnNext.style.display = state === "leveldone" ? "" : "none";
-    btnReplay.style.display = state === "victory" ? "" : "none";
+    btnReplay.style.display =
+      state === "victory" || state === "gameover" ? "" : "none";
     btnEndless.style.display = state === "victory" ? "" : "none";
-    if (state === "calibrating" || state === "facecheck") {
-      btnStart.textContent = "📷 Calibration…"; btnStart.classList.remove("pause");
-    } else if (state === "idle" || state === "gameover") {
-      btnStart.textContent = "▶ Commencer"; btnStart.classList.remove("pause");
-    } else if (state === "leveldone") {
-      btnStart.textContent = "▶ Niveau suivant"; btnStart.classList.remove("pause");
-    } else if (state === "victory") {
-      btnStart.textContent = "↻ Rejouer"; btnStart.classList.remove("pause");
-    } else if (paused) {
-      btnStart.textContent = "▶ Reprendre"; btnStart.classList.remove("pause");
-    } else {
-      btnStart.textContent = "⏸ Pause"; btnStart.classList.add("pause");
-    }
-    btnDemo.classList.toggle("on", demo);
-    btnDemo.textContent = demo ? "Démo auto : OUI" : "Démo auto";
-    btnFace.classList.toggle("on", faceMode);
-    btnFace.textContent = faceMode ? "📷 Tête : OUI" : "📷 Avec ma tête";
+    // Flèches overlay : mode tactile en partie seulement (masquées
+    // en mode visage et en démo pour ne pas distraire)
+    var showArrows = !faceMode && !demo && !paused &&
+      (state === "banner" || state === "wall" || state === "verdict");
+    btnLeft.hidden = btnDown.hidden = btnRight.hidden = !showArrows;
+    var inPlay = state === "banner" || state === "wall" || state === "verdict";
+    btnPause.hidden = !inPlay;
+    btnPause.textContent = paused ? "▶" : "⏸";
+    btnPause.setAttribute("aria-label", paused ? "Reprendre" : "Pause");
+    btnMenu.hidden = inMenu;
     refreshFaceOverlay();
-  }
-  function updateStats() {
-    elStats.textContent = "Prototype WebGL " + resW + "×" + resH +
-      " : couloir 3D texturé par le GPU, aucune couture" +
-      (triCount ? " · " + triCount + " triangles · " + drawCalls + " draw calls" : "") + ".";
   }
 
   function spawnConfetti(x, y, count) {
@@ -2530,6 +2570,7 @@
     state = "banner";
   }
   function startGame(fromLevel1) {
+    autoTimer = 0;
     if (fromLevel1) level = 1;
     score = 0; lives = 3; successes = 0;
     hitsThisLevel = 0; totalHits = 0; totalCleared = 0; totalAttempted = 0;
@@ -2541,23 +2582,6 @@
     particles.length = 0;
     teleStartSession();
     showBanner("PRÊTE ?", "Va du côté libre du mur !", 1.15, nextWall);
-    updateHud();
-  }
-  function setLevel(n) {
-    level = Math.max(1, Math.min(5, n));
-    successes = 0;
-    hitsThisLevel = 0;
-    endless = false;
-    teleResetLevel();
-    if (state === "leveldone" || state === "victory") {
-      state = "idle";
-      paused = false;
-      if (faceMode) exitFaceMode(); // retour accueil : caméra éteinte
-      head.tx = 480; head.ty = 330;
-    } else if (state !== "idle" && state !== "gameover") {
-      paused = false;
-      showBanner("NIVEAU " + level, LEVELS[level - 1].name + " !", 1.1, nextWall);
-    }
     updateHud();
   }
   function impact() {
@@ -2606,20 +2630,61 @@
     wall = null;
     updateHud();
   }
+  /* Mains libres en mode caméra uniquement : aux écrans de fin, on
+     bascule tout seul (niveau suivant ~4 s, victoire -> infini ~8 s
+     pour savourer, défaite -> redémarrage ~6 s), compte à rebours
+     affiché sur les dernières secondes, boutons toujours cliquables
+     pour partir tout de suite. Tactile et démo inchangés. Le suivi
+     caméra reste actif entre les écrans : pas de recalibration. */
+  function armAutoAdvance(sec) {
+    autoTimer = (faceMode && !demo) ? sec : 0;
+    if (autoTimer > 0) {
+      faceLog({ event: "auto_advance_armed", state: state, inSec: sec });
+    }
+  }
+  function autoCountdownText() {
+    if (!faceMode || demo || autoTimer <= 0) return "";
+    var n = Math.ceil(autoTimer);
+    if (state === "leveldone" && autoTimer <= 3) {
+      return "Niveau suivant dans " + n + "…";
+    }
+    if (state === "victory" && autoTimer <= 5) {
+      return "Mode infini dans " + n + "…";
+    }
+    if (state === "gameover" && autoTimer <= 5) {
+      return "On repart dans " + n + "…";
+    }
+    return "";
+  }
+  function tickAutoAdvance(dt) {
+    if (!faceMode || demo || autoTimer <= 0) return;
+    autoTimer -= dt;
+    if (autoTimer > 0) return;
+    autoTimer = 0;
+    faceLog({ event: "auto_advance", from: state });
+    if (state === "leveldone") nextLevel();
+    else if (state === "victory") startEndless();
+    else if (state === "gameover") startGame(); // même niveau, caméra gardée
+  }
   function levelStars() { return Math.max(1, 3 - hitsThisLevel); }
   function gameStars() { return totalHits === 0 ? 3 : totalHits <= 3 ? 2 : 1; }
   function enterLevelDone() {
     teleLevelEnd();
     state = "leveldone";
     endTimer = 1.7;
+    armAutoAdvance(4); // caméra : niveau suivant tout seul, sans clic
     head.tx = 480; head.ty = 372; head.dizzy = 0;
     spawnConfetti(480, 210, 60);
     sndLevel();
     updateHud();
   }
   function enterVictory() {
-    stopFaceTracking(); // caméra éteinte à la victoire (revanche : redémarrée)
+    // Caméra gardée active en mode tête : bascule auto en infini
+    // après ~8 s, sans recalibration. Hors mode tête, rien ne tourne.
+    if (faceMode && !faceTracking) startFaceTracking();
+    else if (!faceMode) stopFaceTracking();
     state = "victory";
+    armAutoAdvance(8);
     victoryStars = gameStars();
     if (!tele.wonEmitted) {
       tele.wonEmitted = true;
@@ -2657,6 +2722,7 @@
   }
   function nextLevel() {
     if (state !== "leveldone") return;
+    autoTimer = 0;
     if (lives < 3) lives++;
     level++;
     successes = 0;
@@ -2674,6 +2740,7 @@
   }
   function startEndless() {
     if (state !== "victory") return;
+    autoTimer = 0;
     endless = true;
     level = 5;
     successes = 0;
@@ -2698,8 +2765,12 @@
         });
       }
       faceLevelSummary();
-      stopFaceTracking(); // caméra éteinte à la défaite
+      // Caméra gardée active en mode tête : redémarrage auto après
+      // ~6 s, sans recalibration ni clic.
+      if (faceMode && !faceTracking) startFaceTracking();
+      else if (!faceMode) stopFaceTracking();
       state = "gameover";
+      armAutoAdvance(6);
       updateHud();
       return;
     }
@@ -2745,6 +2816,15 @@
       pt.rot += pt.vr * dt;
     }
     if (paused) return;
+    if (state === "facewait") {
+      faceWaitTimer -= dt;
+      if (faceWaitTimer <= 0) {
+        var ret = faceReturn;
+        state = faceReturnState; // beginCalibration mémorise l'état de retour
+        beginCalibration(ret);
+      }
+      return;
+    }
     faceLostTick();
     // Visage perdu > 2,5 s en approche : couloir et mur gelés jusqu'au
     // retour du visage (ou choix Recalibrer / Continuer au doigt).
@@ -2795,6 +2875,8 @@
       if (demo) {
         endTimer -= dt;
         if (endTimer <= 0) nextLevel();
+      } else {
+        tickAutoAdvance(dt); // caméra seulement, tactile inchangé
       }
     } else if (state === "victory") {
       confettiTimer -= dt;
@@ -2802,6 +2884,9 @@
         confettiTimer = 0.75;
         spawnConfetti(140 + Math.random() * 680, 150, 26);
       }
+      tickAutoAdvance(dt);
+    } else if (state === "gameover") {
+      tickAutoAdvance(dt);
     }
   }
 
@@ -3962,24 +4047,41 @@
     g.globalAlpha = 1;
     return true;
   }
+  function drawFaceWait() {
+    var g = hctx;
+    g.fillStyle = "rgba(10,6,26,0.45)";
+    g.fillRect(0, 0, W, H);
+    bigText("Recule-toi !", 480, 120, 76, "#ffd93b");
+    bigText("Mets-toi en face de Patate", 480, 196, 38, "#ffffff");
+    var n = Math.max(1, Math.ceil(faceWaitTimer));
+    bigText(String(n), 480, 330, 150, "#7dffb0");
+    var p = Math.min(1, Math.max(0, 1 - faceWaitTimer / FACE_WAIT_SEC));
+    g.fillStyle = "rgba(255,255,255,0.25)";
+    rr(g, 330, 440, 300, 20, 10); g.fill();
+    if (p > 0) {
+      g.fillStyle = "#35e065";
+      rr(g, 330, 440, 300 * p, 20, 10); g.fill();
+    }
+    drawFaceDot();
+  }
   function drawCalibration() {
     var g = hctx, now = performance.now();
     g.fillStyle = "rgba(10,6,26,0.52)";
     g.fillRect(0, 0, W, H);
-    bigText("Reste en face de Patate", 480, 46, 44, "#ffd93b");
-    bigText("et ne bouge plus !", 480, 92, 38, "#ffffff");
+    bigText("Reste en face de Patate", 480, 58, 44, "#ffd93b");
+    bigText("et ne bouge plus !", 480, 104, 38, "#ffffff");
     // Message au-dessus de l'ovale : le bouton Annuler (bas de
     // l'écran) ne le masque plus. L'ovale n'est qu'un repère, le
     // point n'a pas à être au centre : la référence absorbe le
     // décalage réel de la caméra.
     var lastS = faceSamples.length ? faceSamples[faceSamples.length - 1] : null;
     var seen = !!(lastS && lastS.found && now - lastS.at <= 1200);
-    if (calib.msg) bigText(calib.msg, 480, 140, 32, "#ffd93b");
+    if (calib.msg) bigText(calib.msg, 480, 148, 32, "#ffd93b");
     else if (!seen) {
       bigText(faceStatus === "starting" || !faceSamples.length ?
         "Je prépare la caméra…" : "Je ne te vois pas encore…",
-        480, 140, 32, "#ffffff");
-    } else bigText("Je te vois ! Ne bouge plus…", 480, 140, 32, "#7dffb0");
+        480, 148, 32, "#ffffff");
+    } else bigText("Je te vois ! Ne bouge plus…", 480, 148, 32, "#7dffb0");
     g.strokeStyle = "rgba(255,255,255,0.9)";
     g.lineWidth = 6;
     g.beginPath(); g.ellipse(480, 330, 145, 140, 0, 0, 7); g.stroke();
@@ -4010,7 +4112,7 @@
       g.fillStyle = "rgba(255,255,255,0.78)";
       g.fillText("cx " + fmt(s.cx.toFixed(2)) + " · cy " + fmt(s.cy.toFixed(2)) +
                  " · w " + fmt(s.w.toFixed(2)) +
-                 " · score " + fmt(s.score.toFixed(2)), 18, 26);
+                 " · score " + fmt(s.score.toFixed(2)), 18, 568);
     }
   }
   function drawFaceCheck() {
@@ -4062,7 +4164,9 @@
     g.setTransform(scale, 0, 0, scale, 0, 0);
     g.clearRect(0, 0, W, H);
     if (!glOK) return;
-    if (state === "calibrating") {
+    if (state === "facewait") {
+      drawFaceWait();
+    } else if (state === "calibrating") {
       drawCalibration();
     } else if (state === "facecheck") {
       drawFaceCheck();
@@ -4074,10 +4178,10 @@
       else g.fillRect(0, H * DOWN_EDGE, W, H * (1 - DOWN_EDGE));
       var z = ZONES[wall.zone];
       var bounce = Math.abs(Math.sin(elapsed * 6)) * 10;
-      drawArrow(z.arrow, z.labelX, 66 - bounce * 0.4, 40, "#ffd93b");
-      bigText(z.label, z.labelX, 132, 54, "#ffffff");
+      drawArrow(z.arrow, z.labelX, 92 - bounce * 0.4, 40, "#ffd93b");
+      bigText(z.label, z.labelX, 156, 54, "#ffffff");
       if (wall.event === "swap" && wall.eventT >= 0 && wall.eventT < 0.65) {
-        bigText("ÇA BASCULE !", 480, 52, 36, "#ffd93b");
+        bigText("ÇA BASCULE !", 480, 64, 36, "#ffd93b");
       }
     } else if (state === "verdict" && verdict) {
       g.globalAlpha = Math.min(0.85, verdict.timer);
@@ -4097,24 +4201,27 @@
     } else if (state === "leveldone") {
       bigText("NIVEAU " + level + " TERMINÉ !", 480, 104, 62, "#ffd93b");
       bigText(LEVELS[level - 1].name + " réussi !", 480, 168, 36, "#ffffff", 700);
-      if (lives < 3) bigText("+1 cœur pour le niveau suivant !", 480, 492, 32, "#ff8fa3", 700);
-      else bigText("Prête pour la suite ?", 480, 492, 32, "#ffffff", 700);
+      var autoTxtL = autoCountdownText();
+      if (autoTxtL) bigText(autoTxtL, 480, 464, 38, "#7dffb0");
+      else if (lives < 3) bigText("+1 cœur pour le niveau suivant !", 480, 464, 32, "#ff8fa3", 700);
+      else bigText("Prête pour la suite ?", 480, 464, 32, "#ffffff", 700);
     } else if (state === "victory") {
       bigText("TU AS GAGNÉ !", 480, 86, 74, "#ffd93b");
+      var autoTxtV = autoCountdownText();
+      // En mode caméra, le score remonte pour laisser la place au
+      // compte à rebours au-dessus des boutons Rejouer / Infini.
       bigText("Score final : " + score + " · Murs esquivés : " + totalCleared + "/" + totalAttempted,
-              480, 492, 33, "#ffffff", 700);
+              480, faceMode && !demo ? 418 : 464, 33, "#ffffff", 700);
+      if (autoTxtV) bigText(autoTxtV, 480, 464, 38, "#7dffb0");
     } else if (state === "idle") {
-      bigText("ESQUIVE", 480, 118, 82, "#ffd93b");
-      bigText("LES MURS !", 480, 198, 82, "#ffffff");
-      if (faceMsg && performance.now() < faceMsgUntil) {
-        bigText(faceMsg, 480, 428, 31, "#ffd93b");
-      }
-      bigText("Mets ta tête du côté libre du mur", 480, 492, 34, "#ffffff");
-      bigText("avant qu'il arrive !", 480, 536, 34, "#ffffff");
+      // Menu DOM par-dessus : Patate reste visible au centre.
     } else if (state === "gameover") {
       bigText("PARTIE TERMINÉE", 480, 170, 64, "#ff8fa3");
       bigText("Score : " + score, 480, 252, 48, "#ffd93b");
-      bigText("Touche Commencer pour rejouer !", 480, 500, 34, "#ffffff");
+      var autoTxtG = autoCountdownText();
+      if (autoTxtG) bigText(autoTxtG, 480, 464, 40, "#7dffb0");
+      else if (faceMode && !demo) bigText("On va réessayer !", 480, 464, 34, "#ffffff");
+      else bigText("Touche Rejouer !", 480, 464, 34, "#ffffff");
     }
     if (faceMode && faceLost && (state === "wall" || state === "banner")) {
       drawFaceLost();
@@ -4131,14 +4238,14 @@
       g.fillRect(0, 0, W, H);
       bigText("PAUSE", 480, 280, 72, "#ffffff");
       bigText(faceMode ? "Reprendre, Recalibrer ou Continuer au doigt" :
-        "Touche Reprendre pour continuer", 480, 360, 32, "#ffffff", 700);
+        "Touche ▶ pour continuer", 480, 360, 32, "#ffffff", 700);
     }
   }
 
   /* ---------------- Boucle + compteur FPS ---------------- */
   var lastT = performance.now();
   var fpsEma = 60, msEma = 16.7;
-  var worstMs = 0, worstResetAt = lastT + 1000, hudAt = 0, statsAt = 0;
+  var worstMs = 0, worstResetAt = lastT + 1000, hudAt = 0;
 
   function frame(now) {
     requestAnimationFrame(frame);
@@ -4161,29 +4268,21 @@
         " ms · pire " + fmt(Math.round(worstMs)) + " ms";
       elFps.classList.toggle("slow", fpsShown < 24);
       updateFaceDiag(now);
+      elMenuMsg.textContent =
+        faceMsg && now < faceMsgUntil ? faceMsg : "";
     }
     update(Math.min(dtMs, 50) / 1000 * vitesse);
     renderGL();
     drawHUD();
-    if (now >= statsAt) { statsAt = now + 2000; updateStats(); }
   }
 
-  /* ---------------- Résolution interne ---------------- */
+  /* ---------------- Résolution interne fixe 800×500 ----------------
+     (paramètre ?resolution= conservé pour les tests, aucune UI) */
   function setResolution(w, h) {
     resW = w; resH = h;
     glCanvas.width = w; glCanvas.height = h;
     hudCanvas.width = w; hudCanvas.height = h;
-    resBtns.forEach(function (b) {
-      b.classList.toggle("active", b.getAttribute("data-res") === w + "x" + h);
-    });
-    updateStats();
   }
-  resBtns.forEach(function (b) {
-    b.addEventListener("click", function () {
-      var parts = b.getAttribute("data-res").split("x");
-      setResolution(parseInt(parts[0], 10), parseInt(parts[1], 10));
-    });
-  });
 
   /* ---------------- Contrôles tactiles ---------------- */
   function canvasPos(ev) {
@@ -4216,37 +4315,58 @@
 
   function moveHead(zoneKey) {
     if (faceMode && !demo) return;
+    if (state === "idle" || state === "facewait" ||
+        state === "calibrating" || state === "facecheck") return;
     initAudio();
     var z = ZONES[zoneKey];
     head.tx = z.cx; head.ty = z.cy;
     tone(660, 0.08, "triangle", 0.06);
   }
-  document.getElementById("btnLeft").addEventListener("click", function () { moveHead("left"); });
-  document.getElementById("btnDown").addEventListener("click", function () { moveHead("down"); });
-  document.getElementById("btnRight").addEventListener("click", function () { moveHead("right"); });
+  btnLeft.addEventListener("click", function () { moveHead("left"); });
+  btnDown.addEventListener("click", function () { moveHead("down"); });
+  btnRight.addEventListener("click", function () { moveHead("right"); });
 
+  // Choix « Avec mon doigt » au menu : partie tactile depuis le niveau 1
+  // (progression 1→5 puis infini, aucun saut manuel).
+  function startTouch() {
+    initAudio();
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+    demo = false;
+    if (faceMode) exitFaceMode();
+    startGame(!params.niveau);
+  }
+  function returnToMenu() {
+    demo = false;
+    if (faceMode) exitFaceMode();
+    state = "idle";
+    paused = false;
+    level = params.niveau ?
+      Math.max(1, Math.min(5, parseInt(params.niveau, 10) || 1)) : 1;
+    score = 0; lives = 3; successes = 0; endless = false;
+    wall = null; verdict = null;
+    autoTimer = 0; faceWaitTimer = 0;
+    head.tx = 480; head.ty = 330; head.dizzy = 0;
+    updateHud();
+  }
   function toggleStart() {
     initAudio();
     if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
-    if (state === "calibrating" || state === "facecheck") return;
-    if (state === "idle" || state === "gameover") {
-      if (faceMode) exitFaceMode(); // Commencer = entrée tactile
-      startGame();
-    }
+    if (state === "facewait" || state === "calibrating" ||
+        state === "facecheck") return;
+    if (state === "idle") startTouch();
+    else if (state === "gameover") startGame(); // même niveau, mode conservé
     else if (state === "leveldone") nextLevel();
     else if (state === "victory") startGame(true);
     else paused = !paused;
     updateHud();
   }
-  btnStart.addEventListener("click", toggleStart);
-  btnFace.addEventListener("click", function () {
+  btnPause.addEventListener("click", toggleStart);
+  btnMenu.addEventListener("click", function () { initAudio(); returnToMenu(); });
+  document.getElementById("btnModeTouch").addEventListener("click", startTouch);
+  document.getElementById("btnModeFace").addEventListener("click", function () {
     initAudio();
-    if (state === "calibrating" || state === "facecheck") return;
-    if (faceMode && (state === "wall" || state === "banner" || state === "verdict")) {
-      beginCalibration("resume"); // recalibrer en pleine partie
-    } else {
-      beginFaceMode();
-    }
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+    if (!faceMode) beginFaceMode();
   });
   btnFaceSkip.addEventListener("click", function () {
     initAudio();
@@ -4254,7 +4374,8 @@
   });
   btnFaceCancel.addEventListener("click", function () {
     initAudio();
-    if (state === "calibrating" || state === "facecheck") cancelCalibration();
+    if (state === "facewait" || state === "calibrating" ||
+        state === "facecheck") cancelCalibration();
   });
   btnFaceRecalib.addEventListener("click", function () {
     initAudio();
@@ -4271,13 +4392,17 @@
     updateHud();
   });
   btnNext.addEventListener("click", function () { initAudio(); nextLevel(); });
-  btnReplay.addEventListener("click", function () { initAudio(); startGame(true); });
+  btnReplay.addEventListener("click", function () {
+    initAudio();
+    startGame(state === "victory"); // défaite : même niveau ; victoire : niveau 1
+  });
   btnEndless.addEventListener("click", function () { initAudio(); startEndless(); });
 
   function toggleDemo() {
     initAudio();
     if (!demo && faceMode) exitFaceMode(); // démo et caméra ne cohabitent pas
-    if (state === "calibrating" || state === "facecheck") state = "idle";
+    if (state === "facewait" || state === "calibrating" ||
+        state === "facecheck") state = "idle";
     demo = !demo;
     if (demo && (state === "idle" || state === "gameover")) startGame();
     else if (demo) {
@@ -4290,20 +4415,9 @@
   }
   btnDemo.addEventListener("click", toggleDemo);
 
-  var btnSound = document.getElementById("btnSound");
-  btnSound.addEventListener("click", function () {
-    soundOn = !soundOn;
-    btnSound.textContent = soundOn ? "🔊 Son" : "🔇 Muet";
-    if (soundOn) { initAudio(); tone(880, 0.12, "triangle", 0.1); }
-  });
 
-  levelBtns.forEach(function (b) {
-    b.addEventListener("click", function () {
-      initAudio();
-      setLevel(parseInt(b.getAttribute("data-level"), 10));
-    });
-  });
 
+  window.addEventListener("resize", updateHud);
   document.addEventListener("keydown", function (ev) {
     if (ev.key === "ArrowLeft") moveHead("left");
     else if (ev.key === "ArrowRight") moveHead("right");
@@ -4321,6 +4435,9 @@
       wallsTotal: wallsForLevel(), endless: endless,
       totalHits: totalHits, totalCleared: totalCleared, totalAttempted: totalAttempted,
       stars: state === "victory" ? victoryStars : null,
+      autoAdvanceIn: autoTimer > 0 ? Math.round(autoTimer * 10) / 10 : null,
+      faceWaitIn: state === "facewait" ?
+        Math.round(faceWaitTimer * 10) / 10 : null,
       zone: wall ? wall.zone : null,
       wallEvent: wall ? wall.event : null,
       wallEventT: wall ? wall.eventT : -1,
@@ -4364,7 +4481,8 @@
       if (typeof window.patate.registerActions === "function") {
         window.patate.registerActions({
           start: function () {
-            if (state === "idle" || state === "gameover") startGame();
+            if (state === "idle") startTouch();
+            else if (state === "gameover") startGame();
             else if (state === "leveldone") nextLevel();
             else if (state === "victory") startGame(true);
             else paused = false;
@@ -4378,7 +4496,8 @@
       }
       window.patate.onAction = function (action) {
         if (action === "start") {
-          if (state === "idle" || state === "gameover") startGame();
+          if (state === "idle") startTouch();
+          else if (state === "gameover") startGame();
           else if (state === "leveldone") nextLevel();
           else if (state === "victory") startGame(true);
           else paused = false;
@@ -4401,7 +4520,6 @@
   }
   initGL();
   updateHud();
-  updateStats();
   requestAnimationFrame(frame);
   if (params.demo) toggleDemo();
 })();
