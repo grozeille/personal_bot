@@ -890,6 +890,13 @@ internal sealed class MuseTabletForm : Form
             _renderer.SetEmotionFromMuse(emotion, _clock.Elapsed, holdSeconds: 8.0);
         });
 
+        // Pensée en attente : icône bulle synchronisée avec le store (set/expire/consommation)
+        link.DeviceTools.ThoughtChanged += () => Ui(() =>
+        {
+            _renderer.HasPendingThought = link.DeviceTools.Thoughts.HasActiveThought(DateTime.UtcNow);
+        });
+        _renderer.HasPendingThought = link.DeviceTools.Thoughts.HasActiveThought(DateTime.UtcNow);
+
         link.DeviceTools.SpeakerFaceCaptured += faceBytes =>
         {
             SetPendingSpeakerFace(faceBytes);
@@ -1437,6 +1444,23 @@ internal sealed class MuseTabletForm : Form
                     _renderer.StatusText = $"{_renderer.MuseName} parle… (appuie pour couper)";
                 });
 
+                // Réflexe de geste synchronisé avec la voix (spec §3) : classifieur local, geste joué
+                // en léger retard (~200 ms) sans jamais retarder ni bloquer la synthèse vocale.
+                if (_liveLink?.DeviceTools is { } reflexTools)
+                {
+                    string reflexText = reply.Text;
+                    string reflexId = reply.MessageId;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await Task.Delay(200, ct).ConfigureAwait(false);
+                            await reflexTools.TryPlaySpeechReflexAsync(reflexText, reflexId, ct).ConfigureAwait(false);
+                        }
+                        catch { }
+                    }, ct);
+                }
+
                 try
                 {
                     await _ttsPlayer.PlayMp3Async(mp3, _speaker, playCts.Token).ConfigureAwait(false);
@@ -1799,6 +1823,12 @@ internal sealed class MuseTabletForm : Form
         if (_renderer.IsPaired && !_renderer.HasOverlayImage && _renderer.UnoTable is null && _renderer.BathroomActive && MuseCanvasRenderer.BathroomNeedRect(ClientSize.Width).Contains(up.X, up.Y))
         {
             LaunchBathroomGame();
+            return;
+        }
+
+        if (_renderer.IsPaired && !_renderer.HasOverlayImage && _renderer.UnoTable is null && _renderer.HasPendingThought && MuseCanvasRenderer.ThoughtButtonRect().Contains(up.X, up.Y))
+        {
+            HandleThoughtTap();
             return;
         }
 
@@ -5186,6 +5216,57 @@ internal sealed class MuseTabletForm : Form
         }
     }
 
+    /// <summary>Bulle de pensée touchée : l'agent lit la pensée (`thought.get`), la dit dans sa voix, puis la consomme (`thought.clear`).</summary>
+    private void HandleThoughtTap()
+    {
+        _renderer.WakeUp(_clock.Elapsed);
+        MuseLiveLink? link = _liveLink;
+        if (link?.DeviceTools is not { } tools) return;
+        var thought = tools.Thoughts.GetActive(DateTime.UtcNow);
+        if (thought is null)
+        {
+            _renderer.HasPendingThought = false;
+            return;
+        }
+        AppendLog($"Thought bubble tapped -> type={thought.Type}");
+        if (link is not { IsConnected: true, IsRegistered: true })
+        {
+            // Agent injoignable : pas de voix native de repli — la pensée reste en attente et s'affiche en sous-titre.
+            _renderer.CaptionText = thought.Text;
+            AppendLog("Thought tap while Muse offline: pensée affichée en sous-titre, non consommée");
+            return;
+        }
+        if (_recording || _speaking || _agentBusy) return;
+
+        _agentBusy = true;
+        _lastAgentActivityUtc = DateTime.UtcNow;
+        _renderer.CallState = MuseCallState.Working;
+        _renderer.StatusText = "Je te dis ce que j'ai en tête…";
+        _canvas.Invalidate();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                string directive =
+                    "L'enfant vient de toucher ta bulle de pensée : appelle thought.get() pour lire ta pensée en attente, " +
+                    "dis-la à voix haute avec ton ton habituel en 1-2 phrases courtes en français, puis appelle thought.clear(reason=\"said\") pour éteindre la bulle. " +
+                    "Si thought.get() renvoie null, dis simplement que tu n'as rien de spécial à dire.";
+                await link.SendSystemDirectiveAsync("Pensée en attente", directive, voiceOutput: true, _appCts.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"Thought tap delivery error: {ex.Message}");
+                Ui(() =>
+                {
+                    _agentBusy = false;
+                    _renderer.CallState = MuseCallState.Idle;
+                    _renderer.CaptionText = thought.Text;
+                    ResumeWakeWordIfIdle();
+                });
+            }
+        });
+    }
+
     private void DeliverInboxMessagesOnTap()
     {
         MuseLiveLink? link = _liveLink;
@@ -5582,6 +5663,26 @@ internal sealed class MuseTabletForm : Form
                 {
                     bool isWatch = presenceAction == IdlePresenceAction.CheckWatch;
                     _ = Task.Run(() => _idlePresence.RunCycleAsync(presenceTools.Head, isWatch, _appCts.Token));
+                }
+            }
+
+            // Pensée en attente (expiration + icône), veille météo (~30 min, événement seulement), micro-hochements d'écoute
+            if (_liveLink?.DeviceTools is { } thoughtTools)
+            {
+                _ = thoughtTools.Thoughts.SweepExpired(DateTime.UtcNow);
+                _renderer.HasPendingThought = thoughtTools.Thoughts.HasActiveThought(DateTime.UtcNow);
+                bool weatherGuardsOk = _dockDetector.IsDocked
+                    && !_renderer.IsSleeping
+                    && !_webAppOverlay.IsOpen && !_renderer.SettingsOpen && _renderer.UnoTable is null
+                    && !_recording && !_speaking && !_agentBusy
+                    && !_sensors.IsAmbientDark && !_faceDown
+                    && !_idlePresence.IsCycleActive
+                    && !MuseFaceFramer.IsCameraFramingActive
+                    && Volatile.Read(ref _autoDockProbeInFlight) == 0;
+                _ = Task.Run(() => thoughtTools.PollWeatherOnceAsync(weatherGuardsOk, _appCts.Token));
+                if (_recording)
+                {
+                    _ = Task.Run(() => thoughtTools.TryPlayListeningReflexAsync(DateTime.UtcNow, _appCts.Token));
                 }
             }
 

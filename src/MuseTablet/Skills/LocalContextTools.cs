@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using MuseTablet.Muse;
 using Windows.Devices.Geolocation;
 
 namespace TabletApp.AI;
@@ -351,6 +352,10 @@ internal static class ClothingGuide
 internal interface IWeatherService
 {
     Task<string> GetWeatherSummaryAsync(string? city, CancellationToken ct, string? day = null);
+
+    /// <summary>Instantané structuré local pour la détection de changement (spec réflexes §4.1) ; null si non supporté.</summary>
+    Task<MuseWeatherSnapshot?> GetCurrentSnapshotAsync(CancellationToken ct)
+        => Task.FromResult<MuseWeatherSnapshot?>(null);
 }
 
 /// <summary>
@@ -467,6 +472,30 @@ internal sealed class WeatherService : IWeatherService
         catch
         {
             return $"Impossible de récupérer la météo pour {placeLabel} pour le moment.";
+        }
+    }
+
+    public async Task<MuseWeatherSnapshot?> GetCurrentSnapshotAsync(CancellationToken ct)
+    {
+        DeviceLocation? loc = await _location.GetLocationAsync(ct).ConfigureAwait(false);
+        if (loc is null) return null;
+        try
+        {
+            string latStr = loc.Latitude.ToString("F4", CultureInfo.InvariantCulture);
+            string lonStr = loc.Longitude.ToString("F4", CultureInfo.InvariantCulture);
+            string url = $"{ForecastUrl}?latitude={latStr}&longitude={lonStr}"
+                + "&current=temperature_2m,precipitation,rain,snowfall,weather_code,is_day"
+                + "&daily=sunset&timezone=auto&forecast_days=1";
+            string json = await _httpGet(url, ct).ConfigureAwait(false);
+            return MuseWeatherSnapshotParser.Parse(json, _localClock().DateTime);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
         }
     }
 

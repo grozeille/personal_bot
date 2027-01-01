@@ -163,7 +163,7 @@ internal sealed class MuseFaceFramingController
 
     /// <summary>
     /// Balayage serpentin sur 2 hauteurs : bas gauche → bas droite → haut droite → haut gauche,
-    /// puis retour propre au repos actif (0°, -45°). Évite de regarder la table ou le plafond.
+    /// puis retour propre au repos actif (yaw 0°, pitch +45°). Évite de regarder la table ou le plafond.
     /// </summary>
     internal static (double Yaw, double? Pitch)[] BuildTwoRowSweepWaypoints(double yawSpan = 40.0)
     {
@@ -339,6 +339,12 @@ internal static class MuseFaceFramer
     private static CancellationTokenSource? _activeLookCts;
 
     internal static bool IsCameraFramingActive => MuseDeviceTools.HighResCameraGate.CurrentCount == 0;
+
+    /// <summary>True pendant un `LookAtSpeakerAsync` en cours (garde-fou des réflexes de geste).</summary>
+    internal static bool IsSpeakerLookActive
+    {
+        get { lock (ActiveLookLock) return _activeLookCts is not null; }
+    }
 
     internal static byte[]? EncodeSpeakerFaceCropJpeg(
         byte[] bgraPixels,

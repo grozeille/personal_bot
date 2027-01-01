@@ -283,7 +283,7 @@ internal sealed class MuseHeadController
     }
 
     /// <summary>Signale au serveur Go le mode sommeil du visage : true = retour à
-    /// (Pan 0°, Tilt 0°), false = réveil depuis le sommeil (pitch -45°, yaw préservé).</summary>
+    /// (Pan 0°, Tilt 0°), false = réveil depuis le sommeil (pitch +45° = repos actif, yaw préservé).</summary>
     public async Task<MuseHeadCommandResult> SendSleepModeAsync(bool sleeping, CancellationToken ct = default)
     {
         if (sleeping) ResetGestureAnchor();

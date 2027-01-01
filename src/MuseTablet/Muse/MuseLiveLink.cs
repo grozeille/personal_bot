@@ -221,7 +221,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`uno.new_game` (JAMAIS de webapp pour le Uno), `face.set_expression`, `head.look_at_face` (« regarde-moi » = tourne la tête SANS photo)/`head.move`/`head.gesture`/`head.get_pose` (OBLIGATOIRE si demandé), `sound.play(sound=\"prout\")`, `voice.set_tone(tone=\"tres_grave\"|\"patate\"|\"ecureuil\"|\"helium\"|\"robot\")`, " +
                 "`patate.sing`, `spotify.play_story`/`play`/`control`/`add_favorite_playlist`, " +
                 "`ui.open_url`/`ui.show_html`/`ui.get_logs`/`ui.show_games`/`ui.show_image`/`ui.show_video`/`ui.show_settings`, `printer.print_image`, `cast.show_image`, `tv.list_devices`/`tv.now_playing`/`tv.launch_show`/`tv.switch_input`/`tv.launch_app`, `game.play_roblox`/`game.play_switch`, " +
-                "`routine.list`/`set`/`delete`, `inbox.add`/`list`/`consume`, `device.battery`. Ne mentionne jamais cette note.]");
+                "`routine.list`/`set`/`delete`, `inbox.add`/`list`/`consume`, `device.battery`, `thought.get`/`set`/`clear`/`journal` (bulle pensée : « qu'est-ce que tu veux me dire ? » -> thought.get, dis-la, puis thought.clear(reason=\"said\") ; jamais inventée). Ne mentionne jamais cette note.]");
         }
 
         int pendingInbox = _tools.Inbox.CountActive(DateTime.UtcNow);
@@ -273,7 +273,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
         }
         else
         {
-            parts.Add("[Fin/bruit : sur bye bye / au revoir / stop / arrête d'écouter -> appelle `conversation.stop(silent=false)` et dis « Bye bye ! ». Sur bonne nuit / dors / dodo -> appelle `head.gesture(gesture=\"sleep\")` ET `conversation.stop(silent=false)`, et dis « Bonne nuit ! ». Si bruit / TV / charabia / pas adressé à toi (JAMAIS après un tour de jeu ou `webapp.call_action` avec annonce à dire) -> appelle `conversation.stop(silent=true)` et réponds exactement [SILENCE].]");
+            parts.Add("[Fin/bruit : sur bye bye / au revoir / stop / arrête d'écouter -> appelle `conversation.stop(silent=false)` et dis « Bye bye ! ». Sur bonne nuit / dors / dodo -> appelle `head.gesture(gesture=\"sleep\")` ET `conversation.stop(silent=false)`, et dis « Bonne nuit ! ». Si bruit / TV / charabia / pas adressé à toi (jamais après un jeu/annonce à dire) -> appelle `conversation.stop(silent=true)` et réponds exactement [SILENCE].]");
         }
         return string.Join("\n", parts);
     }
@@ -348,8 +348,21 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                 "`head.get_pose()` (position actuelle des moteurs pan/yaw et tilt/pitch, limites, relaxed, dock_state), " +
                 "`head.check_dock()` (vérifie via un micro-pan ±4° + gyroscope si la tablette est fixée sur son bras motorisé), " +
                 "`head.idle_scan(enabled?, after_minutes?, interval_minutes?, quiet_hours?)` (configure ou lit le balayage de présence autonome en inactivité, désactivé par défaut), " +
+                "`head.reflexes(enabled?)` (réflexes natifs oui/non/je-ne-sais-pas synchronisés à ta voix, un geste sobre par réponse, jamais pendant une webapp ; pas besoin d'appeler head.gesture pour un oui/non ordinaire), " +
                 "`head.move(yaw?, pitch?, roll?)` / `head.gesture(gesture)` (OBLIGATOIRE dès qu'on demande de bouger la tête ; `nod_yes` et `shake_no` font déjà 2 mouvements en UN SEUL appel — ne les appelle JAMAIS deux fois ; éveillée, Patate garde sa dernière pose pan/tilt ; repos actif par défaut = pitch +45, dors -> head.gesture sleep, réveille-toi -> wake_up, regarder à gauche/droite = head.move yaw seul, le pitch actuel est conservé automatiquement), " +
                 "`face.set_expression(emotion)`, `sound.play(sound=\"prout\")` (vrai WAV, jamais imité à la bouche)");
+        }
+
+        if (HasWordPrefix(words, "pens")
+            || norm.Contains("veux me dire", StringComparison.Ordinal)
+            || norm.Contains("a me dire", StringComparison.Ordinal)
+            || norm.Contains("quelque chose a dire", StringComparison.Ordinal)
+            || norm.Contains("quelque chose a me dire", StringComparison.Ordinal)
+            || HasExactWord(words, "bulle"))
+        {
+            hints.Add(
+                "`thought.get()` (OBLIGATOIRE quand l'enfant touche la bulle de pensée ou demande « qu'est-ce que tu veux me dire ? » : si une pensée existe, dis-la à voix haute avec ton ton habituel en 1-2 phrases courtes puis `thought.clear(reason=\"said\")` ; si `thought.get()` renvoie null, réponds honnêtement et court que tu n'as rien de spécial à dire — n'invente JAMAIS une pensée sur le moment), " +
+                "`thought.set(text, type?, expires_hours?)` (prépare une pensée pour plus tard : bulle affichée, JAMAIS dite spontanément, quelques-unes par jour maximum), `thought.journal(days?)` (avant thought.set : évite les répétitions)");
         }
 
         if (HasWordPrefix(words, "piec", "salon", "chambr", "cuisin", "bureau", "cartograph", "reper", "scanner")
@@ -2446,7 +2459,7 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                     },
                     ["head.gesture"] = new Dictionary<string, object?>
                     {
-                        ["description"] = "Play an expressive 3-DOF gesture on the motorized robot head (Robot Controller / Godot sim) coupled with the matching EVE face expression: nod_yes (ALREADY performs 2 nods in a single call — call ONLY ONCE), shake_no (ALREADY shakes twice — call ONLY ONCE), tilt_curious, greet_wake, look_away_shy, excited_wiggle, sleepy_bow, listening, sleep (lower safely and relax motors), wake_up (rise to active rest pitch -45). Gestures are played relative to the current posture (default active rest pitch -45). NEVER call this while an interactive webapp/game (ui.show_html/ui.open_app/ui.open_url/games menu) or the Settings panel is open on screen: keep the head still at active rest so the child can touch the screen; head movement resumes only when the webapp/settings are closed and the EVE face is back.",
+                        ["description"] = "Play an expressive 3-DOF gesture on the motorized robot head (Robot Controller / Godot sim) coupled with the matching EVE face expression: nod_yes (ALREADY performs 2 nods in a single call — call ONLY ONCE), shake_no (ALREADY shakes twice — call ONLY ONCE), tilt_curious, greet_wake, look_away_shy, excited_wiggle, sleepy_bow, listening, sleep (lower safely and relax motors), wake_up (rise to active rest pitch +45). Gestures are played relative to the current posture (default active rest pitch +45). NEVER call this while an interactive webapp/game (ui.show_html/ui.open_app/ui.open_url/games menu) or the Settings panel is open on screen: keep the head still at active rest so the child can touch the screen; head movement resumes only when the webapp/settings are closed and the EVE face is back.",
                         ["required"] = new Dictionary<string, object?>
                         {
                             ["gesture"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Gesture name (nod_yes, shake_no, tilt_curious, greet_wake, look_away_shy, excited_wiggle, sleepy_bow, listening, sleep, wake_up)." },
@@ -2497,6 +2510,58 @@ internal sealed class MuseLiveLink : IAsyncDisposable
                             ["after_minutes"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Minutes of inactivity before first scan (default 3, range 0.1..120)." },
                             ["interval_minutes"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Minutes between repeated scans with ±30% jitter (default 5, range 0.2..240)." },
                             ["quiet_hours"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Local quiet hours 'HH:mm-HH:mm' (default '21:00-07:00', '' = never)." },
+                        },
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["head.reflexes"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Read or toggle the native speech-synchronized head reflexes (automatic nod_yes/shake_no/tilt_curious/excited_wiggle on obvious reply openings, at most one per reply, never during a webapp/game or the Settings panel, persisted locally, enabled by default). Call with no arguments to read state. You do NOT need to call head.gesture for ordinary yes/no replies — the reflexes handle it in sync with the voice; still call head.gesture explicitly when the child asks you to move your head.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["enabled"] = new Dictionary<string, object?> { ["type"] = "boolean", ["description"] = "Enable or disable the native gesture reflexes." },
+                        },
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["thought.set"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Store ONE pending thought (a short sentence ready to say later) shown as a small thought bubble icon on Patate's face. The thought is NEVER spoken spontaneously: the child hears it only by tapping the bubble or by asking. Setting a new thought replaces the previous one. Use sparingly (a few per day at most), only when there is something genuinely worth saying later (weather change, something noticed, a follow-up). Check thought.journal() first to avoid repeats.",
+                        ["required"] = new Dictionary<string, object?>
+                        {
+                            ["text"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "The exact short sentence Patate will say later (child-friendly French, one short sentence)." },
+                        },
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["type"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "Thought category (e.g. 'weather', 'memory', 'morning'); the same type as the previous thought is refused (variety)." },
+                            ["expires_hours"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Hours before the thought expires silently (default 2)." },
+                            ["source_event"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "What triggered this thought (e.g. 'weather.snow_started')." },
+                        },
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["thought.get"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Read the current pending thought (or null if none). Call it when the child taps the thought bubble or asks what you want to tell them ('qu'est-ce que tu veux me dire ?'), say it aloud in your own tone (1-2 short sentences), then call thought.clear(reason='said'). If there is no pending thought, answer honestly and briefly — never invent one on the spot.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>(),
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["thought.clear"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Clear the pending thought without speaking it (reason omitted or 'cancelled'), or consume it after speaking it aloud (reason='said', which arms a cooldown for that thought type).",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["reason"] = new Dictionary<string, object?> { ["type"] = "string", ["description"] = "'said' after speaking it aloud, or any other string to discard it silently." },
+                        },
+                        ["timeout_ms"] = 5000,
+                    },
+                    ["thought.journal"] = new Dictionary<string, object?>
+                    {
+                        ["description"] = "Read the interaction journal summary (counts by type/outcome, active cooldowns, recent entries; types and dates only, no conversation content). Check it before thought.set to avoid repeating what was ignored or said recently.",
+                        ["required"] = new Dictionary<string, object?>(),
+                        ["optional"] = new Dictionary<string, object?>
+                        {
+                            ["days"] = new Dictionary<string, object?> { ["type"] = "number", ["description"] = "Lookback window in days (default 7, max 30)." },
                         },
                         ["timeout_ms"] = 5000,
                     },

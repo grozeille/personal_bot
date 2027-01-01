@@ -1,6 +1,6 @@
 # Spec — Réflexes de tête, pensée en attente et journal d'interactions de Patate
 
-Statut : à implémenter côté natif (Orca) + politique agent, 2027-01-01.
+Statut : implémenté côté natif le 2027-01-01 (`MuseReflexClassifier`/`MuseReflexGate`, `MuseInteractionJournal`, `MuseThoughtStore`, icône EveFace + tap, `head.reflexes`, `thought.set/get/clear/journal`, veille météo → regard fenêtre + pensée, nettoyage pitch +45°) ; politique agent minimale intégrée (descriptions `commands_v2`, hints de contexte, lignes du guide) — l'instruction permanente détaillée du §9.6 reste à valider avec Mathias. Tests unitaires §8.1-6 couverts (`MuseReflexesTests`, temps injecté) ; validation terrain §8.7-10 en attente sur la tablette.
 Compagnon de `docs/spec-presence-inactivite-patate.md` (balayage de présence,
 implémenté depuis : commits `cb1ebf3`, `bc2437f`).
 

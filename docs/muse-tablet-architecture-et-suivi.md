@@ -98,6 +98,7 @@
 | **ADR-15** | **Pont vocal générique WebApp ↔ Patate** | `window.patate.registerActions(spec)`, `window.patate.listen(opts?)` et `window.patate.onAction(name, params)` supportant les iframes `srcdoc` et Promises ; outils génériques `webapp.call_action` / `webapp.get_state` + contexte injecté `[WebApp active : …]`. | Zéro code spécifique par jeu dans `MuseTablet` (Uno, bingo, recette…) ; fix thread WebView2 (`BeginInvoke` avant accès `CoreWebView2`) et fix cache HTML `musefs-cache` (`no-store` pour `.html`/`.htm`). |
 | **ADR-16** | **Vérification wake-word systématique + garde batterie servos** | `expectPcWakeVerify` toujours actif dès qu’un STT externe (`MetaAsr`) est disponible (suppression de `&& wakeScore < _wakeThreshold`) ; blocage automatique de toutes les commandes servos dans `MuseHeadController` lorsque la tablette est sur batterie (`PowerLineStatus.Offline`). | Élimine les faux positifs TV à score élevé (~0,96–0,99) en filtrant sur le préfixe *« Hey Patate »* en streaming (~700 ms), et évite de piloter les moteurs quand la tablette est déplacée hors socle. |
 | **ADR-17** | **Détection support & cartographie pièce 3 niveaux (`rooms.json`)** | Niveau 1 : `MuseDockDetector` (`head.check_dock`, micro-pan ±4° + intégration gyro projetée sur la gravité, retry si base instable). Niveau 2 : filtre local 0 token IA (`32×24` + bande panoramique 5 vignettes avec recherche étendue `±105°`, recouvrement partiel `≥ 55 %`, fenêtre `±50°`, `NCC` + gradient horizontal `gncc`). Niveau 3 : scan serpentine multi-pitch `26°/45°` en mosaïques HD `5×2` envoyées via `/chat/stream` + `room.look_at` (auto-recalage `Δyaw` local + repli photo spill-safe) + CLI `--test-room-look`. | Permet à Patate de reconnaître la pièce, compenser un pivotement du socle sur le bureau sans coût IA, et cibler naturellement un repère en évitant le piège du pitch relatif de `head.move` et le conflit avec `SpeakerLook`. |
+| **ADR-18** | **Réflexes de geste natifs, pensée en attente & journal (`docs/spec-reflexes-pensee-en-attente-patate.md`)** | Classifieur local conservateur (`MuseReflexClassifier`, début de réponse seulement, ambigu/double négation/question → aucun geste) + gate à temps injecté (`MuseReflexGate` : 1 geste/réponse, cooldown 20 s même geste, anti-double agent 8 s, `excited_wiggle` 3/jour, `listening` espacé 12 s), joué ~200 ms après le début de la TTS sans la bloquer ; garde webapp/Réglages/balayage/`SpeakerLook` réutilisée ; interrupteur persisté `head.reflexes` (défaut activé). Pensée unique persistée (`MuseThoughtStore`, `thought.set/get/clear`, expiration ~2 h, jamais dite spontanément : tap sur la bulle EveFace → directive agent `thought.get` → dit → `thought.clear(said)`). Journal JSON 30 jours (`MuseInteractionJournal` + `thought.journal`) : cooldowns par type, variété (pas 2 pensées du même type de suite sous 24 h), réflexes en agrégat quotidien. Météo : polling ~30 min (`MuseWeatherWatch`, instantané Open-Meteo structuré), événement seulement sur changement (neige/pluie/éclaircie/coucher de soleil), regard ~5 s vers le repère fenêtre de la pièce si présent + pensée, cooldown d'épisode 6 h. Pitch de repos actif uniformisé à **+45°** dans les textes de garde (guide, erreurs tête bloquée, descriptions). | Les hochements demandés après coup par l'agent arrivent désynchronisés ; seul le natif voit le texte avant la synthèse vocale. Classification conservatrice (mieux vaut rater un hochement que hocher à contresens), aucun LLM dans la boucle temps réel, et « remarquer → regarder → seulement ensuite éventuellement parler si on le demande ». |
 
 ---
 
@@ -144,7 +145,7 @@
 
 ## 6. Stratégie de tests et couverture actuelle
 
-### 6.1 Suite active : `tests/MuseTablet.Tests/` (**104 tests, 100 % verts** — relancés le 24 déc. 2026 après correctif guide/test)
+### 6.1 Suite active : `tests/MuseTablet.Tests/` (**230 tests, 100 % verts** — 181 existants + 49 `MuseReflexesTests` du 1er janv. 2027 (ADR-18) ; précédemment 104 le 24 déc. 2026) — relancés le 24 déc. 2026 après correctif guide/test)
 
 | Fichier de tests | Nb (`[Fact]`/`[Theory]`) | Domaines couverts |
 |---|---:|---|
@@ -186,7 +187,7 @@ Les tests unitaires ne simulent pas le matériel physique ; les éléments suiva
 ## 8. Commandes de référence
 
 ```powershell
-# 1. Exécuter les 104 tests MuseTablet (verts au 24 déc. 2026 — §6.1)
+# 1. Exécuter les 230 tests MuseTablet (verts au 1er janv. 2027 — §6.1)
 dotnet test tests\MuseTablet.Tests\MuseTablet.Tests.csproj -c Release
 
 # 2. Compiler le binaire autonome win-x86

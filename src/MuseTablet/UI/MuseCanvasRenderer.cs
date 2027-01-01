@@ -93,6 +93,8 @@ internal sealed class MuseCanvasRenderer : IDisposable
     public bool IsOnline { get; set; }
     public bool UseEveFace { get; set; } = true;
     public bool HasPendingAnnouncement { get; set; }
+    /// <summary>Pensée en attente (bulle « … » sur le visage, spec réflexe §5.2 ; tap dédié dans le Form).</summary>
+    public bool HasPendingThought { get; set; }
     public int InboxCount { get; set; }
     public string MuseName { get; set; } = "Patate";
     public string StatusText { get; set; } = "Connexion à Muse…";
@@ -350,6 +352,8 @@ internal sealed class MuseCanvasRenderer : IDisposable
     public static SKRect SpotifyButtonRect(int width) => new(width - 324f, 16f, width - 272f, 68f);
     public static SKRect HungerNeedRect(int width) => new(width - 68f, 84f, width - 16f, 136f);
     public static SKRect BathroomNeedRect(int width) => new(width - 68f, 148f, width - 16f, 200f);
+    /// <summary>Zone tactile généreuse de la bulle de pensée (coin haut-gauche, sous le bouton ×).</summary>
+    public static SKRect ThoughtButtonRect() => new(16f, 76f, 72f, 132f);
     public static SKRect CloseOverlayButtonRect(int width) => new(width - 244f, 16f, width - 144f, 68f);
     public static SKRect PrintOverlayButtonRect(int width) => new(width - 134f, 16f, width - 16f, 68f);
     public static SKRect ColoringOverlayButtonRect(int width) => new(width - 390f, 16f, width - 254f, 68f);
@@ -605,9 +609,41 @@ internal sealed class MuseCanvasRenderer : IDisposable
             DrawFastBorderGlow(canvas, width, height, VoiceGlow.Listening, timeSec, new SKColor(255, 148, 24));
         }
 
+        if (HasPendingThought)
+        {
+            DrawThoughtBubble(canvas, timeSec);
+        }
+
         if (_petPulse > 0.05)
         {
             DrawPetSparkles(canvas, width * 0.5f, height * 0.45f, Math.Min(width, height) * 0.30f, _petPulse, timeSec);
+        }
+    }
+
+    /// <summary>Bulle de pensée discrète (cyan du visage, pulsation très lente, aucun clignotement agressif).</summary>
+    private void DrawThoughtBubble(SKCanvas canvas, double timeSec)
+    {
+        SKRect zone = ThoughtButtonRect();
+        var rect = new SKRect(zone.Left + 5f, zone.Top + 6f, zone.Right - 5f, zone.Bottom - 14f);
+        double pulse = 0.78 + 0.22 * Math.Sin(timeSec * 1.6);
+        byte alpha = (byte)Math.Clamp(Math.Round(255.0 * pulse), 120, 255);
+        using var fill = new SKPaint { IsAntialias = true, Color = new SKColor(22, 32, 52, 205) };
+        using var stroke = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 3f, Color = new SKColor(142, 220, 233, alpha) };
+        using var dot = new SKPaint { IsAntialias = true, Color = new SKColor(142, 220, 233, alpha) };
+        canvas.DrawRoundRect(rect, 14f, 14f, fill);
+        canvas.DrawRoundRect(rect, 14f, 14f, stroke);
+        // Petite queue de bulle en bas à gauche.
+        using var tailPath = new SKPath();
+        tailPath.MoveTo(rect.Left + 10f, rect.Bottom - 2f);
+        tailPath.LineTo(rect.Left + 4f, rect.Bottom + 9f);
+        tailPath.LineTo(rect.Left + 24f, rect.Bottom - 2f);
+        tailPath.Close();
+        canvas.DrawPath(tailPath, fill);
+        float cy = (rect.Top + rect.Bottom) * 0.5f;
+        float cx = (rect.Left + rect.Right) * 0.5f;
+        foreach (float dx in new[] { -12f, 0f, 12f })
+        {
+            canvas.DrawCircle(cx + dx, cy, 4.2f, dot);
         }
     }
 

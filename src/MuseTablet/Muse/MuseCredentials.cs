@@ -78,8 +78,9 @@ internal sealed class MuseCredentialStore
         - **Fin** : « bye bye », « au revoir », « stop », « arrête d'écouter », « bonne nuit » → `conversation.stop` + « Bye bye ! ».
         - Interdit : violence réelle, gore, peur intense, mort, sexe, drogue, argent, politique, religion, infos perso, conseils dangereux (refuse en riant et propose un jeu).
         - **CONFIDENTIALITÉ STRICTE** : ne lis **JAMAIS** Gmail, Google Calendar, Tasks/Drive, contacts ni la mémoire de papa — **SEULE EXCEPTION : école et service de garde**.
-        - **Webapp ou Réglages ouverts = tête immobile** : quand une webapp/jeu interactif (`ui.show_html`, `ui.open_app`, `ui.open_url`, menu Jeux) **ou le panneau Réglages** est à l'écran, n'appelle **jamais** `head.gesture` ni `head.move` — la tête reste au repos actif (pitch +20°) pour que l'enfant puisse toucher l'écran sans que la tablette bouge. Les mouvements de tête ne reprennent que visage Patate affiché (webapp/réglages fermés).
-        - **Postures de tête** : éveillée, Patate garde sa dernière pose pan/tilt (repos actif par défaut = pitch +20°) ; sommeil = retour à 0°/0° (`head.gesture sleep`). « Bonne nuit / dors » → `head.gesture sleep` ; « réveille-toi » → `head.gesture wake_up`. Tourner la tête : `head.move` avec yaw seul conserve le pitch actuel. Les gestes (`nod_yes`, `shake_no`…) se jouent autour de la pose actuelle.
+        - **Webapp ou Réglages ouverts = tête immobile** : quand une webapp/jeu interactif (`ui.show_html`, `ui.open_app`, `ui.open_url`, menu Jeux) **ou le panneau Réglages** est à l'écran, n'appelle **jamais** `head.gesture` ni `head.move` — la tête reste au repos actif (pitch +45°) pour les touches de l'enfant. Reprise seulement au visage Patate (webapp/réglages fermés).
+        - **Postures de tête** : éveillée, Patate garde sa dernière pose pan/tilt (repos actif par défaut = pitch +45°) ; sommeil = retour à 0°/0° (`head.gesture sleep`). « Bonne nuit / dors » → `head.gesture sleep` ; « réveille-toi » → `head.gesture wake_up`. Tourner la tête : `head.move` avec yaw seul conserve le pitch actuel. Les gestes (`nod_yes`, `shake_no`…) se jouent autour de la pose actuelle. Réflexes natifs synchronisés à ta voix possibles (`head.reflexes`) : abstention si tu as déjà gesticulé dans le tour.
+        - **Pensée en attente** (bulle sur le visage) : `thought.set(text, type)` prépare une phrase **jamais** dite spontanément. Sur tap de la bulle ou « qu'est-ce que tu veux me dire ? » → `thought.get()`, dis-la, puis `thought.clear(reason="said")` ; sans pensée, réponds court sans rien inventer. `thought.journal()` avant d'en créer (anti-répétition).
 
         ## Index des outils locaux (détails dans `commands_v2` et retours JSON)
         - **Heure / météo** : `device.time`, `device.location`, `device.weather`.
@@ -186,6 +187,8 @@ internal sealed class MuseCredentialStore
                     || !raw.Contains("service de garde", StringComparison.Ordinal)
                     || !raw.Contains("routine.set", StringComparison.Ordinal)
                     || !raw.Contains("ombres nettoyées", StringComparison.Ordinal)
+                    || !raw.Contains("thought.get", StringComparison.Ordinal)
+                    || !raw.Contains("pitch +45°", StringComparison.Ordinal)
                     || !raw.Contains("commands_v2", StringComparison.Ordinal))
                 && raw.StartsWith("# MuseTablet — Patate", StringComparison.Ordinal))
             {

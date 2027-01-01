@@ -102,6 +102,18 @@ internal sealed class MuseDeviceTools
     private static readonly TimeSpan GestureDedupWindow = TimeSpan.FromMilliseconds(3500);
     private static readonly TimeSpan DoubleGestureDedupWindow = TimeSpan.FromMilliseconds(7000);
 
+    // Réflexes synchronisés + pensée en attente + journal (spec reflexes §3/§5/§6)
+    private readonly MuseInteractionJournal _journal;
+    private readonly MuseThoughtStore _thoughts;
+    private readonly MuseReflexSettingsStore _reflexSettings;
+    private readonly MuseReflexGate _reflexGate = new();
+    private DateTime _lastAgentGestureUtc = DateTime.MinValue;
+    private readonly object _weatherWatchLock = new();
+    private MuseWeatherSnapshot? _lastWeatherSnapshot;
+    private bool _weatherStateLoaded;
+    private DateTime _nextWeatherCheckUtc = DateTime.MinValue;
+    private readonly string _weatherStatePath;
+
     public MuseHeadController Head => _head;
     public MuseDockDetector DockDetector => _dockDetector;
     public MuseRoomMapStore RoomMaps => _roomMaps;
@@ -115,6 +127,12 @@ internal sealed class MuseDeviceTools
     public MuseImacClient Imac => _imac;
     public MuseInboxStore Inbox => _inbox;
     public MuseSpotifyClient Spotify => _spotify;
+    public MuseInteractionJournal Journal => _journal;
+    public MuseThoughtStore Thoughts => _thoughts;
+    public MuseReflexSettingsStore ReflexSettings => _reflexSettings;
+
+    /// <summary>État de la pensée en attente changé (icône visage à resynchroniser).</summary>
+    public event Action? ThoughtChanged;
 
     /// <summary>Fournisseurs optionnels branchés par MuseTabletForm sur MuseWebAppOverlay pour diagnostiquer les mini-apps.</summary>
     public Func<int, CancellationToken, Task<MuseWebDiagnostics?>>? WebInitialDiagnosticsWaiter { get; set; }
@@ -232,6 +250,11 @@ internal sealed class MuseDeviceTools
         _imac = imacClient ?? new MuseImacClient(stateDir);
         _inbox = inboxStore ?? new MuseInboxStore(stateDir);
         _spotify = spotifyClient ?? new MuseSpotifyClient(stateDir, rng: _rng);
+        _journal = new MuseInteractionJournal(stateDir);
+        _thoughts = new MuseThoughtStore(stateDir, _journal);
+        _thoughts.Changed += () => ThoughtChanged?.Invoke();
+        _reflexSettings = new MuseReflexSettingsStore(stateDir);
+        _weatherStatePath = Path.Combine(stateDir, "weather-watch.json");
     }
 
     public bool IsUnoTableVisible
@@ -472,6 +495,21 @@ internal sealed class MuseDeviceTools
 
             case "head.idle_scan":
                 return HandleHeadIdleScan(paramsEl);
+
+            case "head.reflexes":
+                return HandleHeadReflexes(paramsEl);
+
+            case "thought.set":
+                return HandleThoughtSet(paramsEl);
+
+            case "thought.get":
+                return HandleThoughtGet();
+
+            case "thought.clear":
+                return HandleThoughtClear(paramsEl);
+
+            case "thought.journal":
+                return HandleThoughtJournal(paramsEl);
 
             case "room.scan":
                 return await HandleRoomScanAsync(paramsEl, ct).ConfigureAwait(false);
@@ -2974,13 +3012,13 @@ internal sealed class MuseDeviceTools
     private Dictionary<string, object?> HeadBlockedByWebApp() => new()
     {
         ["ok"] = false,
-        ["error"] = "Webapp interactive ouverte à l'écran : ne bouge pas la tête tant qu'elle est affichée. Reste au repos actif (pitch +20°) pour que l'enfant puisse toucher l'écran sans que la tablette bouge. Les mouvements de tête reprendront quand la webapp sera fermée (ui.close).",
+        ["error"] = "Webapp interactive ouverte à l'écran : ne bouge pas la tête tant qu'elle est affichée. Reste au repos actif (pitch +45°) pour que l'enfant puisse toucher l'écran sans que la tablette bouge. Les mouvements de tête reprendront quand la webapp sera fermée (ui.close).",
     };
 
     private Dictionary<string, object?> HeadBlockedBySettings() => new()
     {
         ["ok"] = false,
-        ["error"] = "Réglages ouverts à l'écran : ne bouge pas la tête tant qu'ils sont affichés. Reste au repos actif (pitch +20°) pour que l'enfant puisse toucher les réglages sans que la tablette bouge. Les mouvements de tête reprendront quand les réglages seront fermés.",
+        ["error"] = "Réglages ouverts à l'écran : ne bouge pas la tête tant qu'ils sont affichés. Reste au repos actif (pitch +45°) pour que l'enfant puisse toucher les réglages sans que la tablette bouge. Les mouvements de tête reprendront quand les réglages seront fermés.",
     };
 
     /// <summary>Validation stricte pour ui.delete_app : minuscules/digits/tirets uniquement, aucun séparateur ni « .. ».</summary>
@@ -3730,7 +3768,7 @@ internal sealed class MuseDeviceTools
         return Ok(payload);
     }
 
-    private async Task<Dictionary<string, object?>> HandleHeadGestureAsync(JsonElement paramsEl, CancellationToken ct)
+    private async Task<Dictionary<string, object?>> HandleHeadGestureAsync(JsonElement paramsEl, CancellationToken ct, bool fromReflex = false)
     {
         if (IsSettingsOpenNow())
         {
@@ -3752,6 +3790,8 @@ internal sealed class MuseDeviceTools
                 ["error"] = $"Geste inconnu '{rawName}'. Gestes disponibles : {allowed}",
             };
         }
+        // Trace des gestes joués par l'agent : le réflexe natif s'abstient juste après (anti-double).
+        if (!fromReflex) _lastAgentGestureUtc = DateTime.UtcNow;
 
         // Anti-rebond : Muse émet parfois 2 appels head.gesture identiques.
         // Pour nod_yes et shake_no (qui jouent déjà 2 cycles en un seul appel),
@@ -3855,7 +3895,7 @@ internal sealed class MuseDeviceTools
             };
         }
 
-        // Pitch de head.move = décalage vertical DEPUIS le repos actif (-45°).
+        // Pitch de head.move = décalage vertical DEPUIS le repos actif (+45°).
         // Si pitch est omis, on envoie null pour conserver le Tilt courant sur le Pi.
         // (Le retour sommeil 0°/0° se commande via le geste sleep.)
         double? sentPitch = pitch.HasValue ? MuseHeadController.ActiveRestPitchDeg + pitch.Value : null;
@@ -4327,6 +4367,270 @@ internal sealed class MuseDeviceTools
                 ? $"Carte de la pièce « {saved.Name} » mise à jour ({saved.Landmarks.Count} repère(s))."
                 : $"Nouvelle pièce « {saved.Name} » enregistrée ({saved.Landmarks.Count} repère(s)).",
         });
+    }
+
+    private Dictionary<string, object?> HandleHeadReflexes(JsonElement paramsEl)
+    {
+        if (paramsEl.ValueKind == JsonValueKind.Object
+            && paramsEl.TryGetProperty("enabled", out JsonElement enEl))
+        {
+            if (enEl.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                return new Dictionary<string, object?> { ["ok"] = false, ["error"] = "enabled doit être un booléen (true/false)." };
+            }
+            _reflexSettings.SetEnabled(enEl.GetBoolean());
+        }
+        return Ok(new Dictionary<string, object?>
+        {
+            ["enabled"] = _reflexSettings.Enabled,
+            ["cooldown_same_gesture_seconds"] = MuseReflexGate.SameGestureCooldown.TotalSeconds,
+            ["agent_gesture_block_seconds"] = MuseReflexGate.AgentGestureBlock.TotalSeconds,
+            ["excited_max_per_day"] = MuseReflexGate.MaxExcitedPerDay,
+            ["message"] = _reflexSettings.Enabled
+                ? "Réflexes de geste synchronisés à la voix activés (un geste sobre par réponse évidente, jamais pendant une webapp/les réglages)."
+                : "Réflexes de geste désactivés : seuls tes appels explicites head.gesture bougeront la tête.",
+        });
+    }
+
+    private Dictionary<string, object?> HandleThoughtSet(JsonElement paramsEl)
+    {
+        string? text = ReadString(paramsEl, "text") ?? ReadString(paramsEl, "message");
+        string? type = ReadString(paramsEl, "type");
+        double? expiresHours = ReadDouble(paramsEl, "expires_hours") ?? ReadDouble(paramsEl, "expires_after_hours");
+        string? sourceEvent = ReadString(paramsEl, "source_event");
+        var (ok, reason, thought) = _thoughts.Set(text, type, expiresHours, sourceEvent, DateTime.UtcNow);
+        if (!ok || thought is null)
+        {
+            return new Dictionary<string, object?>
+            {
+                ["ok"] = false,
+                ["error"] = reason == "same_type_as_last_thought"
+                    ? "Pensée refusée : la dernière pensée en date avait déjà ce type (variété, anti-répétition). Choisis un autre angle ou attends."
+                    : "Texte de pensée vide.",
+                ["reason"] = reason,
+            };
+        }
+        return Ok(new Dictionary<string, object?>
+        {
+            ["thought"] = ThoughtToDict(thought),
+            ["message"] = "Pensée en attente enregistrée (icône affichée) : elle ne sera dite que si l'enfant touche la bulle ou te le demande.",
+        });
+    }
+
+    private Dictionary<string, object?> HandleThoughtGet()
+    {
+        var thought = _thoughts.GetActive(DateTime.UtcNow);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["thought"] = thought is null ? null : ThoughtToDict(thought),
+            ["message"] = thought is null
+                ? "Aucune pensée en attente."
+                : "Voici ta pensée en attente : dis-la à voix haute (1-2 phrases courtes), puis thought.clear(reason=\"said\").",
+        });
+    }
+
+    private Dictionary<string, object?> HandleThoughtClear(JsonElement paramsEl)
+    {
+        string? reason = ReadString(paramsEl, "reason");
+        bool said = string.Equals(reason, "said", StringComparison.OrdinalIgnoreCase);
+        bool cleared = said
+            ? _thoughts.Consume(DateTime.UtcNow, "said")
+            : _thoughts.Clear(DateTime.UtcNow, reason);
+        return Ok(new Dictionary<string, object?>
+        {
+            ["cleared"] = cleared,
+            ["message"] = cleared ? "Pensée éteinte." : "Aucune pensée en attente à éteindre.",
+        });
+    }
+
+    private Dictionary<string, object?> HandleThoughtJournal(JsonElement paramsEl)
+    {
+        double? daysRaw = ReadDouble(paramsEl, "days");
+        int days = daysRaw is { } d && double.IsFinite(d) ? Math.Clamp((int)Math.Round(d), 1, 30) : 7;
+        DateTime now = DateTime.UtcNow;
+        var summary = _journal.Summary(days, now);
+        var recent = _journal.Recent(days, now, 20).Select(e => new Dictionary<string, object?>
+        {
+            ["type"] = e.Type,
+            ["at"] = e.AtUtc.ToString("o", CultureInfo.InvariantCulture),
+            ["outcome"] = e.Outcome,
+            ["count"] = Math.Max(1, e.Count),
+        }).ToList();
+        return Ok(new Dictionary<string, object?>
+        {
+            ["days"] = days,
+            ["counts"] = summary["counts"],
+            ["active_cooldowns"] = summary["active_cooldowns"],
+            ["last_thought_type"] = _journal.LastThoughtType(now),
+            ["recent"] = recent,
+        });
+    }
+
+    private static Dictionary<string, object?> ThoughtToDict(MusePendingThought t) => new()
+    {
+        ["id"] = t.Id,
+        ["type"] = t.Type,
+        ["text"] = t.Text,
+        ["created_at"] = t.CreatedUtc.ToString("o", CultureInfo.InvariantCulture),
+        ["expires_at"] = t.ExpiresUtc.ToString("o", CultureInfo.InvariantCulture),
+        ["source_event"] = t.SourceEvent,
+    };
+
+    /// <summary>
+    /// Réflexe de geste natif synchronisé avec la réponse vocale (spec §3) : classifieur local
+    /// conservateur, au plus un geste par réponse, garde webapp/réglages/balayage respectée,
+    /// anti-double si l'agent a joué un geste juste avant. Appelé par le Form juste avant la TTS.
+    /// </summary>
+    internal async Task<bool> TryPlaySpeechReflexAsync(string? replyText, string? responseId, CancellationToken ct)
+    {
+        string? gestureName = MuseReflexClassifier.Classify(replyText);
+        if (gestureName is null) return false;
+        return await TryPlayReflexGestureAsync(gestureName, responseId, DateTime.UtcNow, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Micro-hochement `listening` espacé pendant que l'enfant parle (spec §3.2).</summary>
+    internal async Task<bool> TryPlayListeningReflexAsync(DateTime utcNow, CancellationToken ct)
+    {
+        return await TryPlayReflexGestureAsync(MuseReflexClassifier.Listening, null, utcNow, ct).ConfigureAwait(false);
+    }
+
+    private async Task<bool> TryPlayReflexGestureAsync(string gestureName, string? responseId, DateTime utcNow, CancellationToken ct)
+    {
+        if (!_reflexSettings.Enabled)
+        {
+            DiagnosticLog?.Invoke($"Reflex skipped '{gestureName}': reflexes disabled");
+            return false;
+        }
+        if (IsSettingsOpenNow()) return false;
+        if (await IsInteractiveWebAppOpenAsync(ct).ConfigureAwait(false)) return false;
+        if (_idlePresence?.IsCycleActive == true) return false;
+        if (MuseFaceFramer.IsSpeakerLookActive || MuseFaceFramer.IsCameraFramingActive) return false;
+
+        if (!_reflexGate.TryDecide(gestureName, responseId, _lastAgentGestureUtc, utcNow, out string reason))
+        {
+            DiagnosticLog?.Invoke($"Reflex denied '{gestureName}': {reason}");
+            return false;
+        }
+
+        using var doc = JsonDocument.Parse($"{{\"gesture\":\"{gestureName}\"}}");
+        var result = await HandleHeadGestureAsync(doc.RootElement, ct, fromReflex: true).ConfigureAwait(false);
+        bool ok = result.TryGetValue("ok", out object? okObj) && okObj is true;
+        if (ok)
+        {
+            _journal.RecordGestureAggregate("reflex." + gestureName, utcNow);
+            DiagnosticLog?.Invoke($"Reflex played '{gestureName}'");
+        }
+        return ok;
+    }
+
+    /// <summary>
+    /// Veille météo (spec §4.1) : contrôle léger au plus toutes les ~30 min, événement seulement
+    /// sur changement, cooldown par épisode dans le journal. Sur événement et garde-fous OK :
+    /// regard ~5 s vers le repère fenêtre de la pièce courante (sans parler) + pensée en attente.
+    /// </summary>
+    internal async Task<string?> PollWeatherOnceAsync(bool externalGuardsOk, CancellationToken ct)
+    {
+        DateTime now = DateTime.UtcNow;
+        lock (_weatherWatchLock)
+        {
+            if (now < _nextWeatherCheckUtc) return null;
+            _nextWeatherCheckUtc = now.AddMinutes(30);
+        }
+        MuseWeatherSnapshot? snapshot = await _weather.GetCurrentSnapshotAsync(ct).ConfigureAwait(false);
+        if (snapshot is null) return null;
+        return await ProcessWeatherSnapshotAsync(snapshot, externalGuardsOk, now, ct).ConfigureAwait(false);
+    }
+
+    internal async Task<string?> ProcessWeatherSnapshotAsync(MuseWeatherSnapshot current, bool externalGuardsOk, DateTime utcNow, CancellationToken ct)
+    {
+        MuseWeatherSnapshot? previous;
+        lock (_weatherWatchLock)
+        {
+            EnsureWeatherStateLoadedLocked();
+            previous = _lastWeatherSnapshot;
+            _lastWeatherSnapshot = current;
+            SaveWeatherStateLocked();
+        }
+
+        string? eventType = MuseWeatherChangeDetector.DetectChange(previous, current);
+        if (eventType is null) return null;
+        if (_journal.IsCoolingDown(eventType, utcNow))
+        {
+            DiagnosticLog?.Invoke($"Weather event '{eventType}' skipped: episode cooldown");
+            return null;
+        }
+
+        bool gazeDone = false;
+        if (externalGuardsOk
+            && !IsSettingsOpenNow()
+            && !await IsInteractiveWebAppOpenAsync(ct).ConfigureAwait(false)
+            && _idlePresence?.IsCycleActive != true
+            && !MuseFaceFramer.IsSpeakerLookActive)
+        {
+            gazeDone = await GazeAtWindowAsync(ct).ConfigureAwait(false);
+        }
+
+        var (thoughtOk, _, _) = _thoughts.Set(
+            MuseWeatherChangeDetector.ThoughtTextFor(eventType), eventType, 2.0, eventType, utcNow);
+        _journal.Record(eventType, gazeDone ? "look" : "shown", utcNow,
+            utcNow + MuseWeatherChangeDetector.EpisodeCooldown);
+        DiagnosticLog?.Invoke($"Weather event '{eventType}': gaze={gazeDone} thought={thoughtOk}");
+        return (gazeDone || thoughtOk) ? eventType : null;
+    }
+
+    /// <summary>Regard discret (~5 s) vers le repère fenêtre de la pièce courante, puis retour à la pose précédente. Sans photo.</summary>
+    private async Task<bool> GazeAtWindowAsync(CancellationToken ct)
+    {
+        var match = _roomMaps.FindLandmark("Fenêtre");
+        if (match is null) return false;
+        var (_, lm) = match.Value;
+        if (string.Equals(lm.Camera, "back", StringComparison.OrdinalIgnoreCase)) return false;
+        double rawTargetYaw = lm.Yaw + _roomMaps.CurrentYawOffsetDeg;
+        if (rawTargetYaw < -105.0 || rawTargetYaw > 105.0) return false;
+        double targetYaw = Math.Round(Math.Clamp(rawTargetYaw, -85.0, 85.0), 1);
+        double targetPitch = Math.Round(Math.Clamp(lm.Pitch, MuseHeadController.MinPitchDeg, 80.0), 1);
+
+        double prevYaw = _head.GestureAnchorYawDeg;
+        double prevPitch = _head.GestureAnchorPitchDeg;
+        var res = await _head.SendPoseAsync(targetYaw, targetPitch, null, ct).ConfigureAwait(false);
+        if (!res.Connected) return false;
+        _head.GestureAnchorYawDeg = targetYaw;
+        _head.GestureAnchorPitchDeg = targetPitch;
+        try { await _roomScanDelay(5000, ct).ConfigureAwait(false); } catch (OperationCanceledException) { }
+        var back = await _head.SendPoseAsync(prevYaw, prevPitch, null, ct).ConfigureAwait(false);
+        if (back.Connected)
+        {
+            _head.GestureAnchorYawDeg = prevYaw;
+            _head.GestureAnchorPitchDeg = prevPitch;
+        }
+        return true;
+    }
+
+    private void EnsureWeatherStateLoadedLocked()
+    {
+        if (_weatherStateLoaded) return;
+        _weatherStateLoaded = true;
+        try
+        {
+            if (!File.Exists(_weatherStatePath)) return;
+            var opts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+            _lastWeatherSnapshot = JsonSerializer.Deserialize<MuseWeatherSnapshot>(File.ReadAllText(_weatherStatePath), opts);
+        }
+        catch { }
+    }
+
+    private void SaveWeatherStateLocked()
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(_weatherStatePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string tmp = _weatherStatePath + ".tmp";
+            string payload = _lastWeatherSnapshot is null ? "{}" : JsonSerializer.Serialize(_lastWeatherSnapshot);
+            File.WriteAllText(tmp, payload, new UTF8Encoding(false));
+            File.Move(tmp, _weatherStatePath, overwrite: true);
+        }
+        catch { }
     }
 
     private Dictionary<string, object?> HandleHeadIdleScan(JsonElement paramsEl)

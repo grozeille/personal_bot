@@ -1488,7 +1488,7 @@ public sealed class MuseProtocolAndClientTests
         Assert.Contains("\"yaw\":-25", sentLines[^1]);
         Assert.DoesNotContain("\"pitch\"", sentLines[^1]);
 
-        // sleep envoie {"sleep":true} (descente douce -66° puis FULL_OFF), wake_up envoie {"sleep":false} (repos actif -45°).
+        // sleep envoie {"sleep":true} (descente douce -66° puis FULL_OFF), wake_up envoie {"sleep":false} (repos actif +45°).
         using JsonDocument sParams = JsonDocument.Parse("""{"gesture":"sleep"}""");
         var sRes = await tools.TryExecuteAsync("head.gesture", sParams.RootElement, CancellationToken.None);
         Assert.Equal(true, sRes!["ok"]);
