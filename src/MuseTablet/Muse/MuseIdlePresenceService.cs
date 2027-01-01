@@ -100,7 +100,8 @@ internal sealed class IdlePresenceMachine
 {
     public const double JitterFraction = 0.30;
     public static readonly TimeSpan WatchRecheckInterval = TimeSpan.FromSeconds(20);
-    public static readonly TimeSpan SoundTriggerCooldown = TimeSpan.FromSeconds(45);
+    public static readonly TimeSpan SoundTriggerCooldown = TimeSpan.FromMinutes(3);
+    public static readonly TimeSpan SoundTriggerQuietAfterActivity = TimeSpan.FromSeconds(30);
     public const int MaxWatchMisses = 2;
     public const double MinFaceWidthNorm = 0.08;
     public const double MaxFaceWidthNorm = 0.45;
@@ -427,6 +428,11 @@ internal sealed class IdlePresenceMachine
         if (guardReason is not null)
         {
             return (IdlePresenceAction.Blocked, guardReason);
+        }
+
+        if ((utcNow - _lastActivityUtc) < SoundTriggerQuietAfterActivity)
+        {
+            return (IdlePresenceAction.None, "recent_activity");
         }
 
         if (_lastSoundTriggerUtc != DateTime.MinValue && (utcNow - _lastSoundTriggerUtc) < SoundTriggerCooldown)

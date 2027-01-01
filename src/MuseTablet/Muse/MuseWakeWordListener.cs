@@ -475,8 +475,11 @@ internal sealed class MuseWakeWordListener : IDisposable
         return Math.Max(65.0, Math.Max(floor * 2.1, floor + 32.0));
     }
 
-    internal static double ComputeAmbientSpikeThreshold(double noiseFloorRms) =>
-        Math.Max(140.0, ComputePresenceThreshold(noiseFloorRms) * 1.4);
+    internal static double ComputeAmbientSpikeThreshold(double noiseFloorRms)
+    {
+        double floor = Math.Clamp(noiseFloorRms, 12.0, 250.0);
+        return Math.Max(650.0, Math.Max(floor * 4.5, floor + 400.0));
+    }
 
     private void UpdateAmbientPresence(byte[] rawChunk)
     {
@@ -514,7 +517,7 @@ internal sealed class MuseWakeWordListener : IDisposable
             if (rms >= spikeThr)
             {
                 _spikeHits++;
-                if (_spikeHits >= 3) // ~240 ms de son net au-dessus du bruit ambiant
+                if (_spikeHits >= 5) // ~400 ms de son fort au-dessus du bruit ambiant
                 {
                     _spikeHits = 0;
                     long nowTicks = DateTime.UtcNow.Ticks;

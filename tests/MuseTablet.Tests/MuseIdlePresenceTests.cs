@@ -332,22 +332,27 @@ public class MuseIdlePresenceTests
         Assert.Equal((IdlePresenceAction.Blocked, "overlay_open"),
             machine.TryTriggerFromSound(t0, AllOkGuards() with { OverlayOpen = true }));
 
-        // En journée, éveillée et idle -> déclenche un balayage curieux !
-        Assert.Equal((IdlePresenceAction.StartScan, null),
-            machine.TryTriggerFromSound(t0, AllOkGuards()));
+        // Bloqué juste après une activité utilisateur (< 30 s)
+        Assert.Equal((IdlePresenceAction.None, "recent_activity"),
+            machine.TryTriggerFromSound(t0.AddSeconds(10), AllOkGuards()));
 
-        // Anti-spam cooldown 45 s
-        Assert.Equal((IdlePresenceAction.None, "cooldown"),
-            machine.TryTriggerFromSound(t0.AddSeconds(20), AllOkGuards()));
+        // En journée, éveillée et idle (>= 30 s après activité) -> déclenche un balayage curieux !
+        DateTime t1 = t0.AddSeconds(35);
         Assert.Equal((IdlePresenceAction.StartScan, null),
-            machine.TryTriggerFromSound(t0.AddSeconds(45), AllOkGuards()));
+            machine.TryTriggerFromSound(t1, AllOkGuards()));
+
+        // Anti-spam cooldown 3 min
+        Assert.Equal((IdlePresenceAction.None, "cooldown"),
+            machine.TryTriggerFromSound(t1.AddSeconds(60), AllOkGuards()));
+        Assert.Equal((IdlePresenceAction.StartScan, null),
+            machine.TryTriggerFromSound(t1.AddMinutes(3), AllOkGuards()));
 
         // Ne relance pas si déjà en scanning ou watching
         machine.BeginScan();
         Assert.Equal((IdlePresenceAction.None, "active"),
-            machine.TryTriggerFromSound(t0.AddSeconds(120), AllOkGuards()));
-        machine.RecordScanResult(t0.AddSeconds(122), t0.AddSeconds(122), found: true, yaw: 0, pitch: 45);
+            machine.TryTriggerFromSound(t1.AddMinutes(6), AllOkGuards()));
+        machine.RecordScanResult(t1.AddMinutes(6).AddSeconds(2), t1.AddMinutes(6).AddSeconds(2), found: true, yaw: 0, pitch: 45);
         Assert.Equal((IdlePresenceAction.None, "active"),
-            machine.TryTriggerFromSound(t0.AddSeconds(180), AllOkGuards()));
+            machine.TryTriggerFromSound(t1.AddMinutes(10), AllOkGuards()));
     }
 }
