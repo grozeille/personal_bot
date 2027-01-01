@@ -79,6 +79,8 @@ internal sealed class MuseWakeWordListener : IDisposable
     private readonly object _probeLock = new();
     private bool _probeActive;
     private int _probeHits;
+    private int _spikeHits;
+    private long _lastSpikeUtcTicks;
     private double _probeThreshold;
     private double _probePeakRms;
     private TaskCompletionSource<bool>? _probeTcs;
@@ -94,6 +96,7 @@ internal sealed class MuseWakeWordListener : IDisposable
     public bool HasLiveSignal => HasRecentFrames(2.0) && Volatile.Read(ref _consecutiveZeroFrames) < 18;
 
     public event Action<float, byte[]>? WakeDetected;
+    public event Action<double, double>? AmbientSpikeDetected; // (rms, threshold) sur pic sonore net (~240 ms)
     public event Action<string>? MicDeadDetected;
     public event Action<string>? LogMessage;
 
@@ -472,6 +475,9 @@ internal sealed class MuseWakeWordListener : IDisposable
         return Math.Max(65.0, Math.Max(floor * 2.1, floor + 32.0));
     }
 
+    internal static double ComputeAmbientSpikeThreshold(double noiseFloorRms) =>
+        Math.Max(140.0, ComputePresenceThreshold(noiseFloorRms) * 1.4);
+
     private void UpdateAmbientPresence(byte[] rawChunk)
     {
         var (rms, _) = ComputePcm16Stats(rawChunk);
@@ -500,21 +506,51 @@ internal sealed class MuseWakeWordListener : IDisposable
         }
 
         TaskCompletionSource<bool>? toComplete = null;
+        double spikeToFireRms = 0.0;
+        double spikeToFireThr = 0.0;
         lock (_probeLock)
         {
-            if (!_probeActive) return;
-            if (rms > _probePeakRms) _probePeakRms = rms;
-            double threshold = _probeThreshold > 0 ? _probeThreshold : ComputePresenceThreshold(floor);
-            if (rms >= threshold)
+            double spikeThr = ComputeAmbientSpikeThreshold(floor);
+            if (rms >= spikeThr)
             {
-                _probeHits++;
-                if (_probeHits >= 3) // ~240 ms de son au-dessus du bruit ambiant
+                _spikeHits++;
+                if (_spikeHits >= 3) // ~240 ms de son net au-dessus du bruit ambiant
                 {
-                    _probeActive = false;
-                    toComplete = _probeTcs;
-                    _probeTcs = null;
+                    _spikeHits = 0;
+                    long nowTicks = DateTime.UtcNow.Ticks;
+                    long prevTicks = Interlocked.Read(ref _lastSpikeUtcTicks);
+                    if (nowTicks - prevTicks >= TimeSpan.TicksPerSecond * 15)
+                    {
+                        Interlocked.Exchange(ref _lastSpikeUtcTicks, nowTicks);
+                        spikeToFireRms = rms;
+                        spikeToFireThr = spikeThr;
+                    }
                 }
             }
+            else if (_spikeHits > 0)
+            {
+                _spikeHits--;
+            }
+
+            if (_probeActive)
+            {
+                if (rms > _probePeakRms) _probePeakRms = rms;
+                double threshold = _probeThreshold > 0 ? _probeThreshold : ComputePresenceThreshold(floor);
+                if (rms >= threshold)
+                {
+                    _probeHits++;
+                    if (_probeHits >= 3) // ~240 ms de son au-dessus du bruit ambiant
+                    {
+                        _probeActive = false;
+                        toComplete = _probeTcs;
+                        _probeTcs = null;
+                    }
+                }
+            }
+        }
+        if (spikeToFireRms > 0.0)
+        {
+            AmbientSpikeDetected?.Invoke(spikeToFireRms, spikeToFireThr);
         }
         toComplete?.TrySetResult(true);
     }

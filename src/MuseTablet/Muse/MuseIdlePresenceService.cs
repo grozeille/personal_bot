@@ -100,6 +100,7 @@ internal sealed class IdlePresenceMachine
 {
     public const double JitterFraction = 0.30;
     public static readonly TimeSpan WatchRecheckInterval = TimeSpan.FromSeconds(20);
+    public static readonly TimeSpan SoundTriggerCooldown = TimeSpan.FromSeconds(45);
     public const int MaxWatchMisses = 2;
     public const double MinFaceWidthNorm = 0.08;
     public const double MaxFaceWidthNorm = 0.45;
@@ -122,6 +123,7 @@ internal sealed class IdlePresenceMachine
     private DateTime _lastSeenUtc;
     private DateTime? _nextScanUtc;
     private DateTime? _nextWatchCheckUtc;
+    private DateTime _lastSoundTriggerUtc = DateTime.MinValue;
     private int _consecutiveWatchMisses;
 
     public IdlePresenceMachine(IdlePresenceConfig? initialConfig = null, DateTime? utcNow = null)
@@ -410,6 +412,33 @@ internal sealed class IdlePresenceMachine
         return (IdlePresenceAction.StartScan, null);
     }
 
+    /// <summary>
+    /// Déclenchement curieux sur pic sonore net (hors heures calmes, hors sommeil profond, cooldown anti-spam).
+    /// Ne réveille jamais le LLM ; lance uniquement un cycle silencieux de recherche de visage.
+    /// </summary>
+    public (IdlePresenceAction Action, string? Reason) TryTriggerFromSound(DateTime utcNow, IdlePresenceGuardInput guards)
+    {
+        if (!_config.Enabled) return (IdlePresenceAction.None, "disabled");
+        if (guards.QuietHoursActive) return (IdlePresenceAction.Blocked, "quiet_hours");
+        if (guards.IsSleeping) return (IdlePresenceAction.Blocked, "sleeping");
+        if (_state is IdlePresenceState.Scanning or IdlePresenceState.Watching) return (IdlePresenceAction.None, "active");
+
+        string? guardReason = EvaluateGuard(_config, guards);
+        if (guardReason is not null)
+        {
+            return (IdlePresenceAction.Blocked, guardReason);
+        }
+
+        if (_lastSoundTriggerUtc != DateTime.MinValue && (utcNow - _lastSoundTriggerUtc) < SoundTriggerCooldown)
+        {
+            return (IdlePresenceAction.None, "cooldown");
+        }
+
+        _lastSoundTriggerUtc = utcNow;
+        _blockReason = null;
+        return (IdlePresenceAction.StartScan, null);
+    }
+
     public void BeginScan()
     {
         if (!_config.Enabled) return;
@@ -635,6 +664,15 @@ internal sealed class MuseIdlePresenceService : IDisposable
         {
             if (IsCycleActive) return (IdlePresenceAction.None, null);
             return _machine.PollDue(utcNow ?? DateTime.UtcNow, guards);
+        }
+    }
+
+    public (IdlePresenceAction Action, string? Reason) TryTriggerFromSound(IdlePresenceGuardInput guards, DateTime? utcNow = null)
+    {
+        lock (_lock)
+        {
+            if (IsCycleActive) return (IdlePresenceAction.None, "active");
+            return _machine.TryTriggerFromSound(utcNow ?? DateTime.UtcNow, guards);
         }
     }
 

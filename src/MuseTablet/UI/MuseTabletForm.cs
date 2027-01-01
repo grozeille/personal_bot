@@ -749,6 +749,17 @@ internal sealed class MuseTabletForm : Form
                 // Plus de bip au réveil : on ouvre directement le flux d'écoute (avec vérif wake word côté PC STT ou fallback Muse)
                 _ = RecordAndSendVoiceNoteAsync(wakePrefixPcm16k: wakePcm, wakeScore: score);
             });
+            listener.AmbientSpikeDetected += (rms, threshold) => Ui(() =>
+            {
+                if (_liveLink?.DeviceTools is not { } presenceTools) return;
+                IdlePresenceGuardInput guards = BuildIdlePresenceGuards();
+                var (action, _) = _idlePresence.TryTriggerFromSound(guards, DateTime.UtcNow);
+                if (action == IdlePresenceAction.StartScan)
+                {
+                    AppendLog($"IdlePresence sound trigger: rms={rms:F1} thr={threshold:F1} -> curious scan");
+                    _ = Task.Run(() => _idlePresence.RunCycleAsync(presenceTools.Head, isWatchCheck: false, _appCts.Token));
+                }
+            });
             _wakeListener = listener;
             listener.Start();
             AppendLog($"WakeWord ready: model={engine.ModelName} threshold={engineThreshold:F2} (fallback={_wakeThreshold:F2}) patience={wakePatience} instant={listener.InstantTriggerThreshold:F2} listening={listener.IsListening} audioPitch={_ttsPlayer.PitchFactor:F2} robotMix={_ttsPlayer.RobotMix:F2}");
@@ -5644,20 +5655,7 @@ internal sealed class MuseTabletForm : Form
             _renderer.PresenceHeld = _idlePresence.IsPresenceHeld;
             if (_liveLink?.DeviceTools is { } presenceTools)
             {
-                bool onLowBattery = line != PowerLineStatus.Online && hasBattery && pct < 0.30f;
-                var guards = new IdlePresenceGuardInput(
-                    IsDocked: _dockDetector.IsDocked,
-                    IsSleeping: _renderer.IsSleeping,
-                    HeadReachable: true,
-                    OverlayOpen: _webAppOverlay.IsOpen || _renderer.SettingsOpen || _renderer.UnoTable is not null,
-                    MediaPlaying: _singController.IsActive || _spotifyDucking.IsPlaying || _webAppOverlay.IsVideoPlaying,
-                    IsBusy: _recording || _speaking || _agentBusy,
-                    IsAmbientDark: _sensors.IsAmbientDark,
-                    FaceDown: _faceDown,
-                    CameraBusy: MuseFaceFramer.IsCameraFramingActive,
-                    OnLowBattery: onLowBattery,
-                    QuietHoursActive: IdlePresenceMachine.IsWithinQuietHours(DateTime.Now, _idlePresence.GetSnapshot().QuietHours),
-                    ProbeActive: Volatile.Read(ref _autoDockProbeInFlight) != 0);
+                IdlePresenceGuardInput guards = BuildIdlePresenceGuards(line, hasBattery, pct);
                 var (presenceAction, _) = _idlePresence.PollDue(guards, DateTime.UtcNow);
                 if (presenceAction is IdlePresenceAction.StartScan or IdlePresenceAction.CheckWatch)
                 {
@@ -5734,6 +5732,33 @@ internal sealed class MuseTabletForm : Form
         catch
         {
         }
+    }
+
+    private IdlePresenceGuardInput BuildIdlePresenceGuards(
+        PowerLineStatus? lineOverride = null,
+        bool? hasBatteryOverride = null,
+        float? pctOverride = null)
+    {
+        PowerStatus ps = SystemInformation.PowerStatus;
+        PowerLineStatus line = lineOverride ?? ps.PowerLineStatus;
+        bool hasBattery = hasBatteryOverride ?? (ps.BatteryChargeStatus != BatteryChargeStatus.NoSystemBattery
+            && ps.BatteryChargeStatus != BatteryChargeStatus.Unknown
+            && ps.BatteryLifePercent is >= 0f and <= 1f);
+        float pct = pctOverride ?? ps.BatteryLifePercent;
+        bool onLowBattery = line != PowerLineStatus.Online && hasBattery && pct < 0.30f;
+        return new IdlePresenceGuardInput(
+            IsDocked: _dockDetector.IsDocked,
+            IsSleeping: _renderer.IsSleeping,
+            HeadReachable: true,
+            OverlayOpen: _webAppOverlay.IsOpen || _renderer.SettingsOpen || _renderer.UnoTable is not null,
+            MediaPlaying: _singController.IsActive || _spotifyDucking.IsPlaying || _webAppOverlay.IsVideoPlaying,
+            IsBusy: _recording || _speaking || _agentBusy,
+            IsAmbientDark: _sensors.IsAmbientDark,
+            FaceDown: _faceDown,
+            CameraBusy: MuseFaceFramer.IsCameraFramingActive,
+            OnLowBattery: onLowBattery,
+            QuietHoursActive: IdlePresenceMachine.IsWithinQuietHours(DateTime.Now, _idlePresence.GetSnapshot().QuietHours),
+            ProbeActive: Volatile.Read(ref _autoDockProbeInFlight) != 0);
     }
 
     private async Task RunAutoRoomCheckAfterDockAsync(MuseDeviceTools dockTools)

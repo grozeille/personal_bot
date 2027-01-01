@@ -311,4 +311,43 @@ public class MuseIdlePresenceTests
             try { Directory.Delete(tmpDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void Machine_SoundTrigger_RespectsQuietHoursSleepWatchingAndCooldown()
+    {
+        DateTime t0 = new(2027, 1, 1, 14, 0, 0, DateTimeKind.Utc);
+        var machine = new IdlePresenceMachine(new IdlePresenceConfig(Enabled: true), t0);
+
+        // Bloqué pendant les heures calmes (soir)
+        Assert.Equal((IdlePresenceAction.Blocked, "quiet_hours"),
+            machine.TryTriggerFromSound(t0, AllOkGuards() with { QuietHoursActive = true }));
+
+        // Bloqué pendant le sommeil profond
+        Assert.Equal((IdlePresenceAction.Blocked, "sleeping"),
+            machine.TryTriggerFromSound(t0, AllOkGuards() with { IsSleeping = true }));
+
+        // Bloqué si détachée / webapp ouverte
+        Assert.Equal((IdlePresenceAction.Blocked, "detached"),
+            machine.TryTriggerFromSound(t0, AllOkGuards() with { IsDocked = false }));
+        Assert.Equal((IdlePresenceAction.Blocked, "overlay_open"),
+            machine.TryTriggerFromSound(t0, AllOkGuards() with { OverlayOpen = true }));
+
+        // En journée, éveillée et idle -> déclenche un balayage curieux !
+        Assert.Equal((IdlePresenceAction.StartScan, null),
+            machine.TryTriggerFromSound(t0, AllOkGuards()));
+
+        // Anti-spam cooldown 45 s
+        Assert.Equal((IdlePresenceAction.None, "cooldown"),
+            machine.TryTriggerFromSound(t0.AddSeconds(20), AllOkGuards()));
+        Assert.Equal((IdlePresenceAction.StartScan, null),
+            machine.TryTriggerFromSound(t0.AddSeconds(45), AllOkGuards()));
+
+        // Ne relance pas si déjà en scanning ou watching
+        machine.BeginScan();
+        Assert.Equal((IdlePresenceAction.None, "active"),
+            machine.TryTriggerFromSound(t0.AddSeconds(120), AllOkGuards()));
+        machine.RecordScanResult(t0.AddSeconds(122), t0.AddSeconds(122), found: true, yaw: 0, pitch: 45);
+        Assert.Equal((IdlePresenceAction.None, "active"),
+            machine.TryTriggerFromSound(t0.AddSeconds(180), AllOkGuards()));
+    }
 }
