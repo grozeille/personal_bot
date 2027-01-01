@@ -4869,6 +4869,8 @@ internal sealed class MuseTabletForm : Form
         {
             int? targetHz = null;
             int? intraOpNumThreads = null;
+            int? inputWidth = null;
+            int? inputHeight = null;
             try
             {
                 using JsonDocument doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(dataJson) ? "{}" : dataJson);
@@ -4886,6 +4888,18 @@ internal sealed class MuseTabletForm : Form
                     {
                         intraOpNumThreads = thInt;
                     }
+                    if (root.TryGetProperty("inputWidth", out JsonElement wEl)
+                        && wEl.ValueKind == JsonValueKind.Number
+                        && wEl.TryGetInt32(out int wInt))
+                    {
+                        inputWidth = wInt;
+                    }
+                    if (root.TryGetProperty("inputHeight", out JsonElement hEl)
+                        && hEl.ValueKind == JsonValueKind.Number
+                        && hEl.TryGetInt32(out int hInt))
+                    {
+                        inputHeight = hInt;
+                    }
                 }
             }
             catch (Exception ex)
@@ -4896,7 +4910,7 @@ internal sealed class MuseTabletForm : Form
             AppendLog($"FaceTracker action: face_tracking_start (targetHz={targetHz?.ToString() ?? "default"}, threads={intraOpNumThreads?.ToString() ?? "default"})");
             _webAppOverlay.TouchActivity();
             Volatile.Write(ref _activeFacePushGen, _webAppOverlay.CurrentFaceStreamGeneration);
-            _ = _faceTracker.StartAsync(targetHz, intraOpNumThreads, _appCts.Token);
+            _ = _faceTracker.StartAsync(targetHz, intraOpNumThreads, inputWidth, inputHeight, _appCts.Token);
             return true;
         }
 
@@ -5509,6 +5523,11 @@ internal sealed class MuseTabletForm : Form
                 {
                     try
                     {
+                        if (MuseFaceFramer.IsSpeakerLookActive)
+                        {
+                            MuseFaceFramer.CancelActiveSpeakerLook();
+                            await Task.Delay(450, _appCts.Token).ConfigureAwait(false);
+                        }
                         MuseDockProbeResult res = await _dockDetector.ProbeAsync(
                             dockTools.Head,
                             isPluggedIn: () => SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online,

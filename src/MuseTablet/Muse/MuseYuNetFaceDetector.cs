@@ -42,20 +42,26 @@ internal sealed record DetectedFace(
 internal sealed class MuseYuNetFaceDetector : IDisposable
 {
     public const string DefaultResourceName = "MuseTablet.Models.Vision.face_detection_yunet_2023mar.onnx";
+    public const string DynamicResourceName = "MuseTablet.Models.Vision.face_detection_yunet_2026may.onnx";
     private static readonly int[] Strides = { 8, 16, 32 };
 
     private readonly InferenceSession _session;
     private readonly string _inputName;
     private readonly int _inputWidth;
     private readonly int _inputHeight;
+    private readonly bool _isDynamicInput;
     private readonly float _scoreThreshold;
     private readonly float _nmsThreshold;
     private readonly float[] _inputBuffer;
+    private readonly DenseTensor<float> _inputTensor;
+    private readonly List<NamedOnnxValue> _inputs;
+    private readonly Dictionary<string, DenseTensor<float>> _outputTensors = new(12, StringComparer.Ordinal);
     private readonly object _inferLock = new();
     private bool _disposed;
 
     public int InputWidth => _inputWidth;
     public int InputHeight => _inputHeight;
+    public bool IsDynamicInput => _isDynamicInput;
     public string InputName => _inputName;
     public float LastMaxScore { get; private set; }
 
@@ -88,16 +94,23 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
         int[] dims = _session.InputMetadata[_inputName].Dimensions;
         if (dims.Length >= 4 && dims[2] > 0 && dims[3] > 0)
         {
+            _isDynamicInput = false;
             _inputHeight = dims[2];
             _inputWidth = dims[3];
         }
         else
         {
+            _isDynamicInput = true;
             _inputWidth = RoundUpToMultiple(Math.Max(64, inputWidth), 32);
             _inputHeight = RoundUpToMultiple(Math.Max(64, inputHeight), 32);
         }
 
         _inputBuffer = new float[3 * _inputHeight * _inputWidth];
+        _inputTensor = new DenseTensor<float>(_inputBuffer, new[] { 1, 3, _inputHeight, _inputWidth });
+        _inputs = new List<NamedOnnxValue>(1)
+        {
+            NamedOnnxValue.CreateFromTensor(_inputName, _inputTensor),
+        };
     }
 
     public static MuseYuNetFaceDetector CreateDefault(
@@ -105,16 +118,22 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
         int inputHeight = 256,
         float scoreThreshold = 0.60f,
         float nmsThreshold = 0.30f,
-        int intraOpNumThreads = 2)
+        int intraOpNumThreads = 2,
+        bool preferDynamicModel = true)
     {
-        using Stream? stream = typeof(MuseYuNetFaceDetector).Assembly.GetManifestResourceStream(DefaultResourceName);
+        var asm = typeof(MuseYuNetFaceDetector).Assembly;
+        Stream? stream = preferDynamicModel ? asm.GetManifestResourceStream(DynamicResourceName) : null;
+        stream ??= asm.GetManifestResourceStream(DefaultResourceName);
         if (stream is null)
         {
-            throw new FileNotFoundException($"Ressource ONNX YuNet introuvable : {DefaultResourceName}");
+            throw new FileNotFoundException($"Ressource ONNX YuNet introuvable : {DynamicResourceName} / {DefaultResourceName}");
         }
-        using var ms = new MemoryStream();
-        stream.CopyTo(ms);
-        return new MuseYuNetFaceDetector(ms.ToArray(), inputWidth, inputHeight, scoreThreshold, nmsThreshold, intraOpNumThreads);
+        using (stream)
+        using (var ms = new MemoryStream())
+        {
+            stream.CopyTo(ms);
+            return new MuseYuNetFaceDetector(ms.ToArray(), inputWidth, inputHeight, scoreThreshold, nmsThreshold, intraOpNumThreads);
+        }
     }
 
     public IReadOnlyList<DetectedFace> DetectFromJpeg(byte[] jpegBytes)
@@ -124,8 +143,26 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
         return bmp is null ? Array.Empty<DetectedFace>() : DetectFromBitmap(bmp);
     }
 
-    public IReadOnlyList<DetectedFace> DetectFromBgra(byte[] bgraPixels, int width, int height)
+    /// <summary>
+    /// Détection directe depuis un tampon BGRA8888 sans allocation SkiaSharp ni copie intermédiaire.
+    /// </summary>
+    public IReadOnlyList<DetectedFace> DetectFromBgra(byte[] bgraPixels, int width, int height) =>
+        DetectFromBgraRoi(bgraPixels, width, height, 0, 0, width, height);
+
+    /// <summary>
+    /// Détection directe sur une sous-région (ROI) d'un tampon BGRA8888 sans copie ni allocation bitmap.
+    /// Les coordonnées retournées sont toujours ramenées dans le repère de l'image source complète.
+    /// </summary>
+    public IReadOnlyList<DetectedFace> DetectFromBgraRoi(
+        byte[] bgraPixels,
+        int width,
+        int height,
+        int roiX,
+        int roiY,
+        int roiW,
+        int roiH)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         if (bgraPixels is not { Length: > 0 } || width <= 0 || height <= 0)
         {
             return Array.Empty<DetectedFace>();
@@ -136,10 +173,28 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
             return Array.Empty<DetectedFace>();
         }
 
-        var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul);
-        using var bmp = new SKBitmap(info);
-        Marshal.Copy(bgraPixels, 0, bmp.GetPixels(), expected);
-        return DetectFromBitmap(bmp);
+        int rx = Math.Clamp(roiX, 0, width - 1);
+        int ry = Math.Clamp(roiY, 0, height - 1);
+        int rw = Math.Clamp(roiW, 1, width - rx);
+        int rh = Math.Clamp(roiH, 1, height - ry);
+
+        float scale = Math.Min((float)_inputWidth / rw, (float)_inputHeight / rh);
+        int scaledW = Math.Clamp((int)Math.Round(rw * scale), 1, _inputWidth);
+        int scaledH = Math.Clamp((int)Math.Round(rh * scale), 1, _inputHeight);
+
+        lock (_inferLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (scaledW != _inputWidth || scaledH != _inputHeight)
+            {
+                Array.Clear(_inputBuffer, 0, _inputBuffer.Length);
+            }
+
+            FillBgrNchwFromBgraRoi(
+                bgraPixels, width, rx, ry, rw, rh, scaledW, scaledH, _inputWidth, _inputHeight, _inputBuffer);
+
+            return RunSessionAndDecode(scale, width, height, rx, ry);
+        }
     }
 
     public IReadOnlyList<DetectedFace> DetectFromBitmap(SKBitmap bitmap)
@@ -159,7 +214,10 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
         lock (_inferLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            Array.Clear(_inputBuffer, 0, _inputBuffer.Length);
+            if (scaledW != _inputWidth || scaledH != _inputHeight)
+            {
+                Array.Clear(_inputBuffer, 0, _inputBuffer.Length);
+            }
 
             SKBitmap? converted = null;
             SKBitmap? resized = null;
@@ -189,23 +247,27 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
                 converted?.Dispose();
             }
 
-            var inputTensor = new DenseTensor<float>(_inputBuffer, new[] { 1, 3, _inputHeight, _inputWidth });
-            var inputs = new List<NamedOnnxValue>(1)
-            {
-                NamedOnnxValue.CreateFromTensor(_inputName, inputTensor),
-            };
-
-            using IDisposableReadOnlyCollection<DisposableNamedOnnxValue> results = _session.Run(inputs);
-            var outputs = new Dictionary<string, float[]>(results.Count, StringComparer.Ordinal);
-            foreach (DisposableNamedOnnxValue item in results)
-            {
-                outputs[item.Name] = item.AsEnumerable<float>().ToArray();
-            }
-
-            IReadOnlyList<DetectedFace> faces = DecodeAndNmsCore(_inputWidth, _inputHeight, scale, srcW, srcH, outputs, _scoreThreshold, _nmsThreshold, out float maxScore);
-            LastMaxScore = maxScore;
-            return faces;
+            return RunSessionAndDecode(scale, srcW, srcH, 0f, 0f);
         }
+    }
+
+    private IReadOnlyList<DetectedFace> RunSessionAndDecode(float scale, int srcW, int srcH, float offsetX, float offsetY)
+    {
+        using IDisposableReadOnlyCollection<DisposableNamedOnnxValue> results = _session.Run(_inputs);
+        _outputTensors.Clear();
+        foreach (DisposableNamedOnnxValue item in results)
+        {
+            if (item.Value is DenseTensor<float> dt)
+            {
+                _outputTensors[item.Name] = dt;
+            }
+        }
+
+        IReadOnlyList<DetectedFace> faces = DecodeAndNmsFromTensors(
+            _inputWidth, _inputHeight, scale, srcW, srcH, offsetX, offsetY,
+            _outputTensors, _scoreThreshold, _nmsThreshold, out float maxScore);
+        LastMaxScore = maxScore;
+        return faces;
     }
 
     /// <summary>
@@ -222,7 +284,51 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
         IReadOnlyDictionary<string, float[]> outputs,
         float scoreThreshold = 0.60f,
         float nmsThreshold = 0.30f) =>
-        DecodeAndNmsCore(inputWidth, inputHeight, scale, srcWidth, srcHeight, outputs, scoreThreshold, nmsThreshold, out _);
+        DecodeAndNmsCore(inputWidth, inputHeight, scale, srcWidth, srcHeight, 0f, 0f, outputs, scoreThreshold, nmsThreshold, out _);
+
+    private static IReadOnlyList<DetectedFace> DecodeAndNmsFromTensors(
+        int inputWidth,
+        int inputHeight,
+        float scale,
+        int srcWidth,
+        int srcHeight,
+        float offsetX,
+        float offsetY,
+        IReadOnlyDictionary<string, DenseTensor<float>> outputs,
+        float scoreThreshold,
+        float nmsThreshold,
+        out float maxScore)
+    {
+        maxScore = 0f;
+        if (scale <= 0f || srcWidth <= 0 || srcHeight <= 0)
+        {
+            return Array.Empty<DetectedFace>();
+        }
+
+        List<DetectedFace>? candidates = null;
+
+        foreach (int stride in Strides)
+        {
+            if (!outputs.TryGetValue($"cls_{stride}", out DenseTensor<float>? clsT)
+                || !outputs.TryGetValue($"obj_{stride}", out DenseTensor<float>? objT)
+                || !outputs.TryGetValue($"bbox_{stride}", out DenseTensor<float>? bboxT)
+                || !outputs.TryGetValue($"kps_{stride}", out DenseTensor<float>? kpsT))
+            {
+                continue;
+            }
+
+            ReadOnlySpan<float> cls = clsT.Buffer.Span;
+            ReadOnlySpan<float> obj = objT.Buffer.Span;
+            ReadOnlySpan<float> bbox = bboxT.Buffer.Span;
+            ReadOnlySpan<float> kps = kpsT.Buffer.Span;
+
+            DecodeStride(
+                stride, inputWidth, inputHeight, scale, srcWidth, srcHeight, offsetX, offsetY,
+                cls, obj, bbox, kps, scoreThreshold, ref maxScore, ref candidates);
+        }
+
+        return FinalizeNms(candidates, nmsThreshold);
+    }
 
     private static IReadOnlyList<DetectedFace> DecodeAndNmsCore(
         int inputWidth,
@@ -230,6 +336,8 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
         float scale,
         int srcWidth,
         int srcHeight,
+        float offsetX,
+        float offsetY,
         IReadOnlyDictionary<string, float[]> outputs,
         float scoreThreshold,
         float nmsThreshold,
@@ -241,7 +349,7 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
             return Array.Empty<DetectedFace>();
         }
 
-        var candidates = new List<DetectedFace>(16);
+        List<DetectedFace>? candidates = null;
 
         foreach (int stride in Strides)
         {
@@ -253,58 +361,92 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
                 continue;
             }
 
-            int cols = inputWidth / stride;
-            int rows = inputHeight / stride;
-            if (cols <= 0 || rows <= 0) continue;
-
-            for (int r = 0; r < rows; r++)
-            {
-                for (int c = 0; c < cols; c++)
-                {
-                    int idx = r * cols + c;
-                    if (idx >= cls.Length || idx >= obj.Length
-                        || idx * 4 + 3 >= bbox.Length
-                        || idx * 10 + 9 >= kps.Length)
-                    {
-                        break;
-                    }
-
-                    float clsScore = Math.Clamp(cls[idx], 0f, 1f);
-                    float objScore = Math.Clamp(obj[idx], 0f, 1f);
-                    float score = MathF.Sqrt(clsScore * objScore);
-                    if (score > maxScore) maxScore = score;
-                    if (score < scoreThreshold) continue;
-
-                    float cx = (c + bbox[idx * 4 + 0]) * stride;
-                    float cy = (r + bbox[idx * 4 + 1]) * stride;
-                    float w = MathF.Exp(bbox[idx * 4 + 2]) * stride;
-                    float h = MathF.Exp(bbox[idx * 4 + 3]) * stride;
-
-                    float x1 = Math.Clamp((cx - w * 0.5f) / scale, 0f, srcWidth);
-                    float y1 = Math.Clamp((cy - h * 0.5f) / scale, 0f, srcHeight);
-                    float x2 = Math.Clamp((cx + w * 0.5f) / scale, 0f, srcWidth);
-                    float y2 = Math.Clamp((cy + h * 0.5f) / scale, 0f, srcHeight);
-                    float bw = x2 - x1;
-                    float bh = y2 - y1;
-                    if (bw <= 1f || bh <= 1f) continue;
-
-                    float rightEyeX = Math.Clamp(((c + kps[idx * 10 + 0]) * stride) / scale, 0f, srcWidth);
-                    float rightEyeY = Math.Clamp(((r + kps[idx * 10 + 1]) * stride) / scale, 0f, srcHeight);
-                    float leftEyeX = Math.Clamp(((c + kps[idx * 10 + 2]) * stride) / scale, 0f, srcWidth);
-                    float leftEyeY = Math.Clamp(((r + kps[idx * 10 + 3]) * stride) / scale, 0f, srcHeight);
-                    float noseX = Math.Clamp(((c + kps[idx * 10 + 4]) * stride) / scale, 0f, srcWidth);
-                    float noseY = Math.Clamp(((r + kps[idx * 10 + 5]) * stride) / scale, 0f, srcHeight);
-
-                    candidates.Add(new DetectedFace(
-                        x1, y1, bw, bh, score,
-                        rightEyeX, rightEyeY, leftEyeX, leftEyeY, noseX, noseY));
-                }
-            }
+            DecodeStride(
+                stride, inputWidth, inputHeight, scale, srcWidth, srcHeight, offsetX, offsetY,
+                cls, obj, bbox, kps, scoreThreshold, ref maxScore, ref candidates);
         }
 
-        if (candidates.Count == 0)
+        return FinalizeNms(candidates, nmsThreshold);
+    }
+
+    private static void DecodeStride(
+        int stride,
+        int inputWidth,
+        int inputHeight,
+        float scale,
+        int srcWidth,
+        int srcHeight,
+        float offsetX,
+        float offsetY,
+        ReadOnlySpan<float> cls,
+        ReadOnlySpan<float> obj,
+        ReadOnlySpan<float> bbox,
+        ReadOnlySpan<float> kps,
+        float scoreThreshold,
+        ref float maxScore,
+        ref List<DetectedFace>? candidates)
+    {
+        int cols = inputWidth / stride;
+        int rows = inputHeight / stride;
+        if (cols <= 0 || rows <= 0) return;
+        float invScale = 1f / scale;
+
+        for (int r = 0; r < rows; r++)
+        {
+            for (int c = 0; c < cols; c++)
+            {
+                int idx = r * cols + c;
+                if (idx >= cls.Length || idx >= obj.Length
+                    || idx * 4 + 3 >= bbox.Length
+                    || idx * 10 + 9 >= kps.Length)
+                {
+                    return;
+                }
+
+                float clsScore = Math.Clamp(cls[idx], 0f, 1f);
+                float objScore = Math.Clamp(obj[idx], 0f, 1f);
+                float score = MathF.Sqrt(clsScore * objScore);
+                if (score > maxScore) maxScore = score;
+                if (score < scoreThreshold) continue;
+
+                float cx = (c + bbox[idx * 4 + 0]) * stride;
+                float cy = (r + bbox[idx * 4 + 1]) * stride;
+                float w = MathF.Exp(bbox[idx * 4 + 2]) * stride;
+                float h = MathF.Exp(bbox[idx * 4 + 3]) * stride;
+
+                float x1 = Math.Clamp(offsetX + (cx - w * 0.5f) * invScale, 0f, srcWidth);
+                float y1 = Math.Clamp(offsetY + (cy - h * 0.5f) * invScale, 0f, srcHeight);
+                float x2 = Math.Clamp(offsetX + (cx + w * 0.5f) * invScale, 0f, srcWidth);
+                float y2 = Math.Clamp(offsetY + (cy + h * 0.5f) * invScale, 0f, srcHeight);
+                float bw = x2 - x1;
+                float bh = y2 - y1;
+                if (bw <= 1f || bh <= 1f) continue;
+
+                float rightEyeX = Math.Clamp(offsetX + ((c + kps[idx * 10 + 0]) * stride) * invScale, 0f, srcWidth);
+                float rightEyeY = Math.Clamp(offsetY + ((r + kps[idx * 10 + 1]) * stride) * invScale, 0f, srcHeight);
+                float leftEyeX = Math.Clamp(offsetX + ((c + kps[idx * 10 + 2]) * stride) * invScale, 0f, srcWidth);
+                float leftEyeY = Math.Clamp(offsetY + ((r + kps[idx * 10 + 3]) * stride) * invScale, 0f, srcHeight);
+                float noseX = Math.Clamp(offsetX + ((c + kps[idx * 10 + 4]) * stride) * invScale, 0f, srcWidth);
+                float noseY = Math.Clamp(offsetY + ((r + kps[idx * 10 + 5]) * stride) * invScale, 0f, srcHeight);
+
+                candidates ??= new List<DetectedFace>(8);
+                candidates.Add(new DetectedFace(
+                    x1, y1, bw, bh, score,
+                    rightEyeX, rightEyeY, leftEyeX, leftEyeY, noseX, noseY));
+            }
+        }
+    }
+
+    private static IReadOnlyList<DetectedFace> FinalizeNms(List<DetectedFace>? candidates, float nmsThreshold)
+    {
+        if (candidates is null || candidates.Count == 0)
         {
             return Array.Empty<DetectedFace>();
+        }
+
+        if (candidates.Count == 1)
+        {
+            return candidates;
         }
 
         candidates.Sort((a, b) => b.Score.CompareTo(a.Score));
@@ -326,6 +468,98 @@ internal sealed class MuseYuNetFaceDetector : IDisposable
 
         kept.Sort((a, b) => b.Area.CompareTo(a.Area));
         return kept;
+    }
+
+    /// <summary>
+    /// Redimensionne directement une ROI BGRA8888 en BGR NCHW float[0..255] via interpolation bilinéaire
+    /// virgule fixe (0 allocation, 0 copie intermédiaire SkiaSharp).
+    /// </summary>
+    internal static void FillBgrNchwFromBgraRoi(
+        byte[] srcBgra,
+        int srcWidth,
+        int roiX,
+        int roiY,
+        int roiW,
+        int roiH,
+        int scaledW,
+        int scaledH,
+        int dstW,
+        int dstH,
+        float[] dstBuffer)
+    {
+        int planeSize = dstW * dstH;
+        int maxX = roiX + roiW - 1;
+        int maxY = roiY + roiH - 1;
+
+        if (roiW == scaledW && roiH == scaledH)
+        {
+            for (int y = 0; y < scaledH; y++)
+            {
+                int srcRowOffset = ((roiY + y) * srcWidth + roiX) * 4;
+                int dstRowOffset = y * dstW;
+                for (int x = 0; x < scaledW; x++)
+                {
+                    int p = srcRowOffset + (x << 2);
+                    int dstIdx = dstRowOffset + x;
+                    dstBuffer[dstIdx] = srcBgra[p];
+                    dstBuffer[planeSize + dstIdx] = srcBgra[p + 1];
+                    dstBuffer[(planeSize << 1) + dstIdx] = srcBgra[p + 2];
+                }
+            }
+            return;
+        }
+
+        // Facteurs en virgule fixe 16.16 centrés sur les pixels.
+        int stepX = (roiW << 16) / scaledW;
+        int stepY = (roiH << 16) / scaledH;
+        int startX = (roiX << 16) + Math.Max(0, (stepX - 65536) >> 1);
+        int startY = (roiY << 16) + Math.Max(0, (stepY - 65536) >> 1);
+        int plane2 = planeSize << 1;
+
+        for (int y = 0; y < scaledH; y++)
+        {
+            int fy = startY + y * stepY;
+            int y0 = fy >> 16;
+            int wy = (fy & 0xFFFF) >> 8; // 0..255
+            if (y0 < roiY) { y0 = roiY; wy = 0; }
+            else if (y0 >= maxY) { y0 = maxY; wy = 0; }
+            int y1 = y0 < maxY ? y0 + 1 : maxY;
+            int iwy = 256 - wy;
+
+            int row0 = y0 * srcWidth;
+            int row1 = y1 * srcWidth;
+            int dstRowOffset = y * dstW;
+
+            int fx = startX;
+            for (int x = 0; x < scaledW; x++, fx += stepX)
+            {
+                int x0 = fx >> 16;
+                int wx = (fx & 0xFFFF) >> 8; // 0..255
+                if (x0 < roiX) { x0 = roiX; wx = 0; }
+                else if (x0 >= maxX) { x0 = maxX; wx = 0; }
+                int x1 = x0 < maxX ? x0 + 1 : maxX;
+                int iwx = 256 - wx;
+
+                int p00 = (row0 + x0) << 2;
+                int p01 = (row0 + x1) << 2;
+                int p10 = (row1 + x0) << 2;
+                int p11 = (row1 + x1) << 2;
+
+                int w00 = iwx * iwy;
+                int w01 = wx * iwy;
+                int w10 = iwx * wy;
+                int w11 = wx * wy;
+
+                int b = (srcBgra[p00] * w00 + srcBgra[p01] * w01 + srcBgra[p10] * w10 + srcBgra[p11] * w11) >> 16;
+                int g = (srcBgra[p00 + 1] * w00 + srcBgra[p01 + 1] * w01 + srcBgra[p10 + 1] * w10 + srcBgra[p11 + 1] * w11) >> 16;
+                int r = (srcBgra[p00 + 2] * w00 + srcBgra[p01 + 2] * w01 + srcBgra[p10 + 2] * w10 + srcBgra[p11 + 2] * w11) >> 16;
+
+                int dstIdx = dstRowOffset + x;
+                dstBuffer[dstIdx] = b;
+                dstBuffer[planeSize + dstIdx] = g;
+                dstBuffer[plane2 + dstIdx] = r;
+            }
+        }
     }
 
     private static float ComputeIoU(DetectedFace a, DetectedFace b)

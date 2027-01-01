@@ -43,6 +43,9 @@
     <EmbeddedResource Include="Models\vision\face_detection_yunet_2023mar.onnx">
       <LogicalName>MuseTablet.Models.Vision.face_detection_yunet_2023mar.onnx</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Include="Models\vision\face_detection_yunet_2026may.onnx">
+      <LogicalName>MuseTablet.Models.Vision.face_detection_yunet_2026may.onnx</LogicalName>
+    </EmbeddedResource>
     <EmbeddedResource Include="Assets\games\*.jpg">
       <LogicalName>MuseTablet.Games.%(Filename)%(Extension)</LogicalName>
     </EmbeddedResource>
