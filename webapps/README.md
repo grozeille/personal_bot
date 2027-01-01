@@ -12,6 +12,7 @@ Specs : [`docs/webapps/`](../docs/webapps/).
 | Patate Runner | `patate-runner/patate-runner.html` | Jeu complet (audio intégré en base64). `patate-runner/patate-runner-v8.html` est la copie versionnée identique que le chargeur tablette fetch pour contourner le cache sandbox — garder les deux synchronisés tant que ce contournement existe. Spec : [`docs/webapps/spec-poop-run.md`](../docs/webapps/spec-poop-run.md). |
 | Recette Magique | `patate-magic-recipe.html` | Merge game. Fichier unique autonome : 14 sprites en atlas WebP unique intégré en base64, décodé une fois au démarrage. |
 | Oiseaux en colère | `patate-oiseaux-en-colere.html` | Fichier unique autonome. |
+| Esquive les murs (WebGL) | `patate-esquive-webgl.html` | Jeu 3D WebGL1 brut, fichier unique autonome hors-ligne, 5 mondes low-poly, modes tactile / démo / caméra « Avec ma tête » (suivi visage natif YuNet, contrat `face_tracking_start/stop` + `window.__patateFace`). Spec caméra : [`docs/webapps/spec-esquive-murs-camera.md`](../docs/webapps/spec-esquive-murs-camera.md). |
 
 ## Convention — construire une webapp Patate (contrat)
 

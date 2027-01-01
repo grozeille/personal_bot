@@ -1,0 +1,4040 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<link rel="icon" href="data:," />
+<title>Patate Esquive WebGL</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: #14101f;
+    color: #fff7e8;
+    font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    padding-bottom: max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px));
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: manipulation;
+  }
+  main {
+    height: calc(100dvh - max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px)));
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 8px 8px;
+    max-width: 1400px;
+    margin: 0 auto;
+  }
+  #hud { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 44px; }
+  .pill {
+    background: #251d3d; border: 2px solid #3d2f63; border-radius: 999px;
+    padding: 5px 14px; font-size: 19px; font-weight: 700; line-height: 1.25; white-space: nowrap;
+  }
+  #lives { letter-spacing: 2px; color: #ff5d73; }
+  #lives .lost { color: #4a4066; }
+  #dots { color: #ffd93b; letter-spacing: 2px; font-size: 12.5px; }
+  #dots .off { color: #4a4066; }
+  #fps {
+    margin-left: auto; background: #0d2b1a; border-color: #1f6b41; color: #7dffb0;
+    font-size: 17px; font-weight: 700;
+  }
+  #fps.slow { background: #3a1408; border-color: #8a4a12; color: #ffb35c; }
+  #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; position: relative; }
+  #stageInner {
+    position: relative;
+    width: min(100%, calc((100dvh - 225px) * 1.6));
+    max-width: 100%; max-height: 100%;
+    aspect-ratio: 8 / 5;
+  }
+  #stageInner canvas {
+    position: absolute; inset: 0; display: block; width: 100%; height: 100%;
+    border-radius: 14px;
+  }
+  #gl { border: 3px solid #3d2f63; background: #000; }
+  #hud2d { touch-action: none; cursor: pointer; background: transparent; }
+  #overlay {
+    position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 10px;
+    width: max-content; max-width: 98%; z-index: 3;
+  }
+  #overlay[hidden] { display: none; }
+  #overlay button {
+    min-height: 58px; padding: 10px 22px; font-size: clamp(17px, 3vw, 22px);
+    font-weight: 800; border-radius: 18px; box-shadow: 0 6px 18px rgba(0,0,0,.45);
+  }
+  #btnNext { background: #1d7a3d; border-color: #35b35e; }
+  #btnReplay { background: #b8860b; border-color: #ffd93b; color: #fffbe8; }
+  #btnEndless { background: #4a2d8a; border-color: #8a5cff; }
+  #resSel {
+    position: absolute; top: 6px; right: 6px; z-index: 3;
+    display: flex; flex-direction: column; gap: 3px; align-items: stretch;
+    background: rgba(13,10,26,.55); border: 1px solid rgba(255,255,255,.16);
+    border-radius: 14px; padding: 3px;
+  }
+  #resSel span { display: none; }
+  #resSel button {
+    min-height: 36px; min-width: 60px; padding: 2px 6px; font-size: 11.5px; font-weight: 700;
+    border-radius: 999px; border: 2px solid transparent; background: transparent; color: #cfc4ee;
+  }
+  #resSel button.active { background: #ffd93b; color: #4a2f00; border-color: #fff3b0; }
+  #fallback {
+    position: absolute; inset: 0; z-index: 4; display: none;
+    align-items: center; justify-content: center; text-align: center;
+    background: #1d1733; border: 3px solid #3d2f63; border-radius: 14px; padding: 24px;
+  }
+  #fallback.show { display: flex; }
+  #fallback .box { max-width: 520px; }
+  #fallback h2 { margin: 0 0 10px; font-size: 26px; color: #ffd93b; }
+  #fallback p { margin: 0 0 18px; font-size: 17px; line-height: 1.45; color: #e8e0ff; }
+  #fallback button { min-height: 52px; padding: 10px 26px; font-size: 18px; font-weight: 800; border-radius: 16px; background: #1d7a3d; border-color: #35b35e; }
+  #levels { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+  button {
+    font: inherit; font-weight: 600; color: #fff7e8;
+    background: #2c2150; border: 3px solid #4a3785; border-radius: 16px;
+    min-height: 44px; padding: 6px 8px; cursor: pointer;
+  }
+  button:active { transform: translateY(2px); }
+  #levels button { font-size: 16px; min-height: 42px; }
+  #levels button.active { font-weight: 800; background: #ffd93b; border-color: #fff3b0; color: #4a2f00; }
+  #moves { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  #moves button { min-height: 64px; font-weight: 700; font-size: clamp(19px, 3.4vw, 27px); border-radius: 18px; }
+  #btnLeft { background: #17557a; border-color: #2f8fc4; }
+  #btnDown { background: #6b2d7a; border-color: #a44fc0; }
+  #btnRight { background: #7a3a17; border-color: #c46a2f; }
+  #actions { display: grid; grid-template-columns: 1.25fr 1fr 0.95fr 0.6fr; gap: 8px; }
+  #actions button { min-height: 54px; font-size: clamp(16px, 2.8vw, 23px); }
+  #btnStart { background: #1d7a3d; border-color: #35b35e; }
+  #btnStart.pause { background: #8a6d12; border-color: #c9a227; }
+  #btnFace { background: #0f5e63; border-color: #2fb3ba; }
+  #btnFace.on { background: #ffd93b; border-color: #fff3b0; color: #4a2f00; }
+  #btnDemo.on { background: #ffd93b; border-color: #fff3b0; color: #4a2f00; }
+  #faceOverlay {
+    position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 10px;
+    width: max-content; max-width: 98%; z-index: 3;
+  }
+  #faceOverlay[hidden] { display: none; }
+  #faceOverlay button {
+    min-height: 58px; padding: 10px 22px; font-size: clamp(17px, 3vw, 22px);
+    font-weight: 800; border-radius: 18px; box-shadow: 0 6px 18px rgba(0,0,0,.45);
+  }
+  #btnFaceSkip { background: #1d7a3d; border-color: #35b35e; }
+  #btnFaceRecalib { background: #0f5e63; border-color: #2fb3ba; }
+  #btnFaceTouch { background: #6b2d7a; border-color: #a44fc0; }
+  #btnFaceCancel { background: #4a2d8a; border-color: #8a5cff; }
+  #hint { text-align: center; font-size: 13px; color: #a99cc9; line-height: 1.3; }
+  @media (max-width: 560px) {
+    .pill { font-size: 15px; padding: 4px 10px; }
+    #fps { font-size: 14px; }
+    #levels button { font-size: 12.5px; padding: 4px 2px; }
+    #moves button { min-height: 58px; }
+    #hint { display: none; }
+    #stageInner { width: 100%; }
+    #resSel { flex-direction: column; top: 4px; right: 4px; padding: 3px; border-radius: 14px; }
+    #resSel span { display: none; }
+    #resSel button { min-width: 58px; min-height: 36px; font-size: 11px; padding: 2px 4px; }
+    #overlay { bottom: 6px; gap: 6px; }
+    #overlay button { min-height: 46px; padding: 6px 14px; font-size: 16px; }
+    #faceOverlay { bottom: 6px; gap: 6px; }
+    #faceOverlay button { min-height: 46px; padding: 6px 14px; font-size: 16px; }
+    #actions button { font-size: 14.5px; padding: 6px 4px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <div id="hud" aria-label="Score et performance">
+    <span class="pill" id="score">⭐ 0</span>
+    <span class="pill" id="lives" aria-label="Vies">❤❤❤</span>
+    <span class="pill" id="levelLabel">Niveau 1 · Bonbons</span>
+    <span class="pill" id="dots" aria-label="Murs réussis dans le niveau"></span>
+    <span class="pill" id="fps" title="Images par seconde · temps d'image moyen · pire image de la dernière seconde">-- FPS · -- ms · pire -- ms</span>
+  </div>
+
+  <div id="stage">
+    <div id="stageInner">
+      <canvas id="gl" width="800" height="500"></canvas>
+      <canvas id="hud2d" width="800" height="500" aria-label="Zone de jeu : glisse ton doigt pour déplacer la tête"></canvas>
+      <div id="resSel" aria-label="Résolution interne du rendu WebGL">
+        <span>Résolution</span>
+        <button type="button" data-res="640x400">640×400</button>
+        <button type="button" data-res="800x500" class="active">800×500</button>
+        <button type="button" data-res="960x600">960×600</button>
+      </div>
+      <div id="overlay" hidden>
+        <button type="button" id="btnNext">Niveau suivant ➡</button>
+        <button type="button" id="btnReplay">↻ Rejouer</button>
+        <button type="button" id="btnEndless">Continuer en mode infini ∞</button>
+      </div>
+      <div id="faceOverlay" hidden>
+        <button type="button" id="btnFaceSkip">Jouer directement ▶</button>
+        <button type="button" id="btnFaceRecalib">📷 Recalibrer</button>
+        <button type="button" id="btnFaceTouch">Continuer au doigt 👆</button>
+        <button type="button" id="btnFaceCancel">Annuler</button>
+      </div>
+      <div id="fallback">
+        <div class="box">
+          <h2 id="fallbackTitle">WebGL n'est pas disponible</h2>
+          <p id="fallbackText">Ce prototype a besoin de WebGL pour dessiner le couloir en 3D. Essaie de rouvrir le jeu, ou joue à la version Canvas « Esquive les murs ».</p>
+          <button type="button" id="btnReload">Recharger le jeu</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <nav id="levels" aria-label="Choisir un niveau">
+    <button type="button" data-level="1" class="active">1 · Bonbons</button>
+    <button type="button" data-level="2">2 · Océan</button>
+    <button type="button" data-level="3">3 · Désert</button>
+    <button type="button" data-level="4">4 · Espace</button>
+    <button type="button" data-level="5">5 · Château</button>
+  </nav>
+
+  <div id="moves">
+    <button type="button" id="btnLeft">⬅ Gauche</button>
+    <button type="button" id="btnDown">⬇ Baisse-toi</button>
+    <button type="button" id="btnRight">Droite ➡</button>
+  </div>
+
+  <div id="actions">
+    <button type="button" id="btnStart">▶ Commencer</button>
+    <button type="button" id="btnFace">📷 Avec ma tête</button>
+    <button type="button" id="btnDemo">Démo auto</button>
+    <button type="button" id="btnSound" aria-label="Activer ou couper le son">🔊 Son</button>
+  </div>
+
+  <div id="hint">Glisse ton doigt sur l'écran pour bouger la tête du côté libre du mur, touche Gauche / Baisse-toi / Droite, ou joue « Avec ma tête » : penche-toi vraiment à gauche, à droite ou baisse-toi devant la caméra de Patate. Dès le niveau 2, un mur gauche/droite peut basculer de côté en route… ou faire semblant ! Termine les 5 niveaux (6, 7, 8, 9 puis 10 murs) pour gagner le trophée. <span id="stats">Prototype WebGL : couloir 3D texturé par le GPU, aucune couture.</span></div>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ================================================================
+     Patate — Esquive les murs, prototype WebGL1 brut (aucune lib).
+     Même gameplay que la version Canvas ; le couloir et les murs de
+     blocs sont de la vraie 3D texturée par le GPU (textures
+     procédurales 256×256 générées au démarrage), donc aucune
+     cassure de mapping et presque aucun coût CPU. Le décor de
+     chaque monde est de la vraie géométrie 3D low-poly (sucettes et
+     Smarties aux Bonbons, océan ouvert sans murs : sable, algues,
+     coraux, poissons et bulles qui flottent, cactus dans un désert
+     ouvert sous ciel bleu, tunnel hologramme dans l'Espace,
+     lanternes et champignons lumineux au Château). Le fragment
+     shader ne garde qu'un détail de sol bon marché (biseau du
+     chocolat) : grain du sable, caustiques de l'océan et variation
+     de la pierre sont cuits dans les textures — les nappes ouvertes
+     et le sol du château couvrent trop d'écran pour un bruit par
+     pixel sur la Dell (Désert 30 FPS, Château 40-50 FPS mesurés).
+     Le robot Patate est une tête 3D low-poly dans le couloir ;
+     seuls les textes et les confettis restent en HUD 2D par-dessus.
+     Résolution interne par défaut 800×500 (fill-rate de la Dell),
+     sélecteur 640×400 / 800×500 / 960×600, DPR forcé à 1.
+     ================================================================ */
+
+  var W = 960, H = 600; // coordonnées logiques du HUD / verdict
+  var glCanvas = document.getElementById("gl");
+  var hudCanvas = document.getElementById("hud2d");
+  var hctx = hudCanvas.getContext("2d");
+  var resW = 800, resH = 500;
+
+  var params = {};
+  try {
+    var qs = window.location.search.replace(/^\?/, "").split("&");
+    for (var qi = 0; qi < qs.length; qi++) {
+      var kv = qs[qi].split("=");
+      if (kv[0]) params[decodeURIComponent(kv[0])] = decodeURIComponent(kv[1] || "1");
+    }
+  } catch (e) { params = {}; }
+  var vitesse = Math.max(1, Math.min(12, parseFloat(params.vitesse) || 1)); // test seulement
+
+  /* ---------------- Thèmes ---------------- */
+  var LEVELS = [
+    { name: "Bonbons", duration: 3600, fog: "#ffd9e8", blocks: ["#ff6fa5", "#ffa4c0", "#d18cff"] },
+    { name: "Océan",   duration: 3200, fog: "#0e6396", blocks: ["#ff7b54", "#ffa26b", "#ffd56b"] },
+    { name: "Désert",  duration: 2900, fog: "#f2d5a0", blocks: ["#c8552e", "#e07a3f", "#a83e22"] },
+    { name: "Espace",  duration: 2500, fog: "#05060f", blocks: ["#6a55e0", "#7b5cff", "#9d4edd"] },
+    { name: "Château", duration: 2150, fog: "#121826", blocks: ["#7d8ea8", "#5f718c", "#93a5bd"] }
+  ];
+  var LEVEL_WALLS = [6, 7, 8, 9, 10];
+
+  var DOWN_EDGE = 0.60;
+  var ZONES = {
+    left:  { label: "À GAUCHE !",   arrow: "left",  cx: 215, cy: 340, labelX: 265 },
+    right: { label: "À DROITE !",   arrow: "right", cx: 745, cy: 340, labelX: 680 },
+    down:  { label: "BAISSE-TOI !", arrow: "down",  cx: 480, cy: 488, labelX: 480 }
+  };
+  var ZONE_KEYS = ["left", "right", "down"];
+  function isSafe(zoneKey) {
+    if (zoneKey === "left")  return head.x + 66 <= W / 2 - 8;
+    if (zoneKey === "right") return head.x - 66 >= W / 2 + 8;
+    return head.y - 52 >= H * DOWN_EDGE + 8;
+  }
+
+  /* ---------------- Petits utilitaires canvas ---------------- */
+  function makeCanvas(w, h) { var c = document.createElement("canvas"); c.width = w; c.height = h; return c; }
+  function rr(g, x, y, w, h, r) {
+    g.beginPath();
+    g.moveTo(x + r, y);
+    g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+    g.arcTo(x, y + h, x, y, r);         g.arcTo(x, y, x + w, y, r);
+    g.closePath();
+  }
+  function hexRgb(hex) {
+    return [parseInt(hex.slice(1, 3), 16) / 255, parseInt(hex.slice(3, 5), 16) / 255, parseInt(hex.slice(5, 7), 16) / 255];
+  }
+  // Motif dessiné avec copies décalées de ±256 en x : la texture boucle
+  // sans couture dans le sens de la profondeur du couloir.
+  function wrapX(g, fn) {
+    for (var i = -1; i <= 1; i++) { g.save(); g.translate(i * 256, 0); fn(); g.restore(); }
+  }
+  function rng(seed) {
+    var s = seed >>> 0;
+    return function () { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+  }
+  function starPath(g, cx, cy, r, rot) {
+    g.beginPath();
+    for (var i = 0; i < 10; i++) {
+      var ang = (rot || -Math.PI / 2) + i * Math.PI / 5;
+      var rad = i % 2 ? r * 0.48 : r;
+      var px = cx + Math.cos(ang) * rad, py = cy + Math.sin(ang) * rad;
+      if (i === 0) g.moveTo(px, py); else g.lineTo(px, py);
+    }
+    g.closePath();
+  }
+  function sparkle(g, cx, cy, r, color) {
+    g.fillStyle = color;
+    g.beginPath();
+    g.moveTo(cx, cy - r); g.quadraticCurveTo(cx, cy, cx + r, cy);
+    g.quadraticCurveTo(cx, cy, cx, cy + r); g.quadraticCurveTo(cx, cy, cx - r, cy);
+    g.quadraticCurveTo(cx, cy, cx, cy - r);
+    g.fill();
+  }
+  function face(g, cx, cy, s, color) {
+    g.fillStyle = color;
+    g.beginPath(); g.arc(cx - s * 0.32, cy - s * 0.1, s * 0.11, 0, 7); g.fill();
+    g.beginPath(); g.arc(cx + s * 0.32, cy - s * 0.1, s * 0.11, 0, 7); g.fill();
+    g.strokeStyle = color; g.lineWidth = s * 0.09; g.lineCap = "round";
+    g.beginPath(); g.arc(cx, cy + s * 0.12, s * 0.3, 0.25, Math.PI - 0.25); g.stroke();
+  }
+
+  /* ================================================================
+     Textures procédurales 256×256 (une par surface et par thème).
+     u = profondeur du couloir (boucle), v = hauteur / largeur.
+     Tous les motifs sont périodiques en x : aucune couture, et le
+     GPU applique la perspective — fini les cassures du Canvas.
+     ================================================================ */
+  function checker(g, c1, c2, n) {
+    var s = 256 / n;
+    for (var y = 0; y < n; y++) for (var x = 0; x < n; x++) {
+      g.fillStyle = (x + y) % 2 ? c1 : c2;
+      g.fillRect(x * s, y * s, s + 1, s + 1);
+    }
+  }
+  function speckles(g, seed, count, color, rMax) {
+    var r = rng(seed);
+    g.fillStyle = color;
+    for (var i = 0; i < count; i++) {
+      var x = r() * 256, y = r() * 256, rad = 1 + r() * rMax;
+      wrapX(g, function () { g.beginPath(); g.arc(x, y, rad, 0, 7); g.fill(); });
+    }
+  }
+  function bubble(g, cx, cy, r) {
+    g.strokeStyle = "rgba(255,255,255,0.85)"; g.lineWidth = 3;
+    g.beginPath(); g.arc(cx, cy, r, 0, 7); g.stroke();
+    g.fillStyle = "rgba(255,255,255,0.75)";
+    g.beginPath(); g.arc(cx - r * 0.35, cy - r * 0.35, r * 0.22, 0, 7); g.fill();
+  }
+  function starfishPaint(g, cx, cy, r, withFace) {
+    starPath(g, cx, cy, r, -Math.PI / 2 + 0.3);
+    g.fillStyle = "#ff8c42"; g.fill();
+    g.strokeStyle = "#d96a24"; g.lineWidth = 3; g.lineJoin = "round"; g.stroke();
+    g.fillStyle = "rgba(255,255,255,0.55)";
+    [[0, -0.55], [-0.5, 0.15], [0.5, 0.15], [-0.25, 0.55], [0.25, 0.55]].forEach(function (p) {
+      g.beginPath(); g.arc(cx + p[0] * r, cy + p[1] * r, r * 0.09, 0, 7); g.fill();
+    });
+    if (withFace) face(g, cx, cy, r * 0.55, "#7a3a10");
+  }
+  // Peintres [paroi, sol, plafond] par thème. Bonbons : paroi bonbon
+  // pastel (rayures douces + bonbons emballés peints, peu chargé pour
+  // garder l'ouverture lisible), sol tablette de chocolat à carrés
+  // biseautés, plafond doux assorti. Château : pierre gris-bleu.
+  function wrappedCandyPaint(g, cx, cy, s, c1, c2, rot) {
+    g.save();
+    g.translate(cx, cy);
+    g.rotate(rot);
+    // Papillotes triangulaires de chaque côté
+    g.fillStyle = c2;
+    [-1, 1].forEach(function (side) {
+      g.beginPath();
+      g.moveTo(side * s * 0.42, 0);
+      g.lineTo(side * s * 1.05, -s * 0.52);
+      g.lineTo(side * s * 0.88, 0);
+      g.lineTo(side * s * 1.05, s * 0.52);
+      g.closePath(); g.fill();
+    });
+    // Corps ovale brillant + rayures
+    var grad = g.createRadialGradient(-s * 0.2, -s * 0.25, 2, 0, 0, s * 0.62);
+    grad.addColorStop(0, "#ffffff"); grad.addColorStop(0.35, c1); grad.addColorStop(1, c2);
+    g.fillStyle = grad;
+    g.beginPath(); g.ellipse(0, 0, s * 0.58, s * 0.46, 0, 0, 7); g.fill();
+    g.save();
+    g.beginPath(); g.ellipse(0, 0, s * 0.58, s * 0.46, 0, 0, 7); g.clip();
+    g.strokeStyle = "rgba(255,255,255,0.75)"; g.lineWidth = s * 0.16; g.lineCap = "round";
+    [-0.3, 0.05, 0.4].forEach(function (off) {
+      g.beginPath();
+      g.moveTo(off * s - s * 0.2, s * 0.5);
+      g.lineTo(off * s + s * 0.2, -s * 0.5);
+      g.stroke();
+    });
+    g.restore();
+    g.restore();
+  }
+  // Pierre de château : assises de blocs gris-bleu, joints sombres,
+  // période 128 px en x (raccord sans couture dans la profondeur).
+  function stonePaint(palette, seed) {
+    return function (g) {
+      g.fillStyle = palette.mortar; g.fillRect(0, 0, 256, 256);
+      var r = rng(seed);
+      var rows = 6, rh = 256 / rows;
+      for (var row = 0; row < rows; row++) {
+        var off = (row % 2) * 64;
+        for (var bx = -1; bx < 3; bx++) {
+          var x = bx * 128 + off, y = row * rh;
+          var tone = palette.tones[Math.floor(r() * palette.tones.length)];
+          g.fillStyle = tone;
+          rr(g, x + 4, y + 4, 120, rh - 8, 7); g.fill();
+          g.fillStyle = "rgba(255,255,255,0.13)";
+          g.fillRect(x + 8, y + 6, 112, 4);
+          g.fillStyle = "rgba(0,0,0,0.30)";
+          g.fillRect(x + 8, y + rh - 10, 112, 4);
+        }
+      }
+      speckles(g, seed + 1, 130, "rgba(0,0,0,0.28)", 2.6);
+      speckles(g, seed + 2, 70, "rgba(210,225,245,0.20)", 2.2);
+    };
+  }
+  // Sable ondulé raccordable dans les deux sens (le sol du désert est
+  // large et la texture se répète aussi en travers) : bandes de dunes
+  // perpendiculaires à la profondeur, crête claire, creux ombré, et
+  // grain fin cuit ici — le fragment shader du désert est minimal
+  // (texture + brume), sans bruit par pixel : la nappe couvre près
+  // de la moitié de l'écran et le bruit coûtait la moitié des FPS
+  // sur la Dell (30 FPS mesurés, autres mondes fluides).
+  function sandPaint(g) {
+    g.fillStyle = "#f4c87e"; g.fillRect(0, 0, 256, 256);
+    for (var band = 0; band < 8; band++) {
+      var x0 = band * 32;
+      // Creux ombré puis crête claire, sinusoïde de période 256 en y
+      [[0, "rgba(196,124,44,0.62)", 9], [11, "rgba(255,236,190,0.82)", 6]].forEach(function (ln) {
+        g.strokeStyle = ln[1]; g.lineWidth = ln[2]; g.lineCap = "round";
+        for (var cx = -1; cx <= 1; cx++) {
+          g.beginPath();
+          for (var y = 0; y <= 256; y += 16) {
+            var x = x0 + ln[0] + cx * 256 + Math.sin((y / 256) * Math.PI * 4 + band * 1.3) * 5;
+            if (y === 0) g.moveTo(x, y); else g.lineTo(x, y);
+          }
+          g.stroke();
+        }
+      });
+    }
+    // Grains, copiés aux 9 positions pour boucler en x et en y.
+    // Densité relevée : c'est ce grain cuit qui remplace le bruit
+    // du shader, plus un semis fin d'un pixel pour le proche plan.
+    var r = rng(77);
+    for (var i = 0; i < 520; i++) {
+      var gx = r() * 256, gy = r() * 256, gr = 0.7 + r() * 1.7;
+      g.fillStyle = r() < 0.5 ? "rgba(170,105,40,0.45)" : "rgba(255,244,210,0.6)";
+      for (var ox = -1; ox <= 1; ox++) for (var oy = -1; oy <= 1; oy++) {
+        g.beginPath(); g.arc(gx + ox * 256, gy + oy * 256, gr, 0, 7); g.fill();
+      }
+    }
+    for (i = 0; i < 1100; i++) {
+      var sx = r() * 256, sy = r() * 256;
+      g.fillStyle = r() < 0.5 ? "rgba(160,98,36,0.35)" : "rgba(255,248,222,0.45)";
+      for (ox = -1; ox <= 1; ox++) for (oy = -1; oy <= 1; oy++) {
+        g.fillRect(sx + ox * 256, sy + oy * 256, 1.4, 1.4);
+      }
+    }
+  }
+  // Sable sous-marin de l'océan ouvert, même principe que sandPaint :
+  // raccordable dans les deux sens, grain et caustiques cuits dans la
+  // texture (anneaux clairs entrelacés), aucun bruit par pixel dans
+  // le shader — la nappe couvre près de la moitié de l'écran.
+  function oceanSandPaint(g) {
+    g.fillStyle = "#eed9a6"; g.fillRect(0, 0, 256, 256);
+    for (var band = 0; band < 8; band++) {
+      var x0 = band * 32;
+      [[0, "rgba(186,150,84,0.50)", 9], [11, "rgba(255,248,222,0.75)", 6]].forEach(function (ln) {
+        g.strokeStyle = ln[1]; g.lineWidth = ln[2]; g.lineCap = "round";
+        for (var cx = -1; cx <= 1; cx++) {
+          g.beginPath();
+          for (var y = 0; y <= 256; y += 16) {
+            var x = x0 + ln[0] + cx * 256 + Math.sin((y / 256) * Math.PI * 4 + band * 1.3) * 5;
+            if (y === 0) g.moveTo(x, y); else g.lineTo(x, y);
+          }
+          g.stroke();
+        }
+      });
+    }
+    // Caustiques : anneaux clairs qui se croisent, copiés aux 9
+    // positions pour boucler en x et en y.
+    var r = rng(88);
+    for (var i = 0; i < 46; i++) {
+      var cxp = r() * 256, cyp = r() * 256, rad = 13 + r() * 22;
+      g.strokeStyle = "rgba(255,255,238," + (0.20 + r() * 0.22).toFixed(2) + ")";
+      g.lineWidth = 2.5 + r() * 2.5;
+      for (var ox = -1; ox <= 1; ox++) for (var oy = -1; oy <= 1; oy++) {
+        g.beginPath(); g.arc(cxp + ox * 256, cyp + oy * 256, rad, 0, 7); g.stroke();
+      }
+    }
+    for (i = 0; i < 520; i++) {
+      var gx = r() * 256, gy = r() * 256, gr = 0.7 + r() * 1.7;
+      g.fillStyle = r() < 0.5 ? "rgba(168,132,70,0.42)" : "rgba(255,250,228,0.55)";
+      for (ox = -1; ox <= 1; ox++) for (oy = -1; oy <= 1; oy++) {
+        g.beginPath(); g.arc(gx + ox * 256, gy + oy * 256, gr, 0, 7); g.fill();
+      }
+    }
+    for (i = 0; i < 900; i++) {
+      var sx = r() * 256, sy = r() * 256;
+      g.fillStyle = r() < 0.5 ? "rgba(160,124,64,0.32)" : "rgba(255,252,236,0.42)";
+      for (ox = -1; ox <= 1; ox++) for (oy = -1; oy <= 1; oy++) {
+        g.fillRect(sx + ox * 256, sy + oy * 256, 1.4, 1.4);
+      }
+    }
+  }
+  var SURFACE_PAINT = [
+    [ // Bonbons : murs bonbon pastel, sol chocolat, plafond doux
+      function (g) {
+        g.fillStyle = "#ffffff"; g.fillRect(0, 0, 256, 256);
+        // Rayures diagonales douces, période 96 px en x : raccord parfait
+        wrapX(g, function () {
+          g.save();
+          g.translate(128, 128); g.rotate(-0.42);
+          for (var i = -4; i < 5; i++) {
+            g.fillStyle = "rgba(255,170,210,0.42)";
+            g.fillRect(i * 96 - 17, -220, 34, 440);
+            g.fillStyle = "rgba(160,235,205,0.35)";
+            g.fillRect(i * 96 + 24, -220, 11, 440);
+          }
+          g.restore();
+        });
+        // Bonbons emballés peints + pois, discrets (pas d'objet collé :
+        // juste le motif de la texture, le décor 3D est au sol)
+        wrapX(g, function () {
+          wrappedCandyPaint(g, 62, 66, 34, "#ff8fab", "#e75480", -0.25);
+          wrappedCandyPaint(g, 188, 172, 30, "#6be3ff", "#1e9be0", 0.3);
+          wrappedCandyPaint(g, 196, 52, 24, "#c9a6ff", "#8b4fd8", 0.15);
+          wrappedCandyPaint(g, 48, 196, 26, "#ffd93b", "#e8a812", -0.35);
+        });
+        speckles(g, 13, 26, "rgba(255,255,255,0.8)", 3.5);
+        speckles(g, 14, 18, "rgba(231,84,128,0.35)", 3);
+        // Plinthe au pied du mur (bas de la texture = sol)
+        g.fillStyle = "rgba(210,90,140,0.22)"; g.fillRect(0, 242, 256, 14);
+        g.fillStyle = "rgba(255,255,255,0.55)"; g.fillRect(0, 238, 256, 4);
+      },
+      function (g) {
+        // Tablette de chocolat : 4×4 carrés biseautés par tuile.
+        // Rainure sombre entre carrés, relief clair en haut-gauche,
+        // ombre en bas-droite, reflet cacao sur le dessus.
+        g.fillStyle = "#5a3016"; g.fillRect(0, 0, 256, 256);
+        var cell = 64, inset = 5, bev = 11;
+        for (var y = 0; y < 4; y++) for (var x = 0; x < 4; x++) {
+          var x0 = x * cell + inset, y0 = y * cell + inset;
+          var w = cell - inset * 2, h = cell - inset * 2;
+          // Flanc du carré (dégradé diagonal)
+          var grad = g.createLinearGradient(x0, y0, x0 + w, y0 + h);
+          grad.addColorStop(0, "#a9713f");
+          grad.addColorStop(0.45, "#8a5230");
+          grad.addColorStop(1, "#653a1e");
+          g.fillStyle = grad;
+          rr(g, x0, y0, w, h, 9); g.fill();
+          // Dessus du carré, plus clair
+          var top = g.createLinearGradient(x0 + bev, y0 + bev, x0 + w - bev, y0 + h - bev);
+          top.addColorStop(0, "#bd854e");
+          top.addColorStop(0.55, "#9c6238");
+          top.addColorStop(1, "#7a4826");
+          g.fillStyle = top;
+          rr(g, x0 + bev, y0 + bev, w - bev * 2, h - bev * 2, 6); g.fill();
+          // Arêtes du biseau : lumière haut/gauche, ombre bas/droite
+          g.lineCap = "round";
+          g.strokeStyle = "rgba(255,214,170,0.75)"; g.lineWidth = 3.5;
+          g.beginPath();
+          g.moveTo(x0 + 4, y0 + h - 6); g.lineTo(x0 + 4, y0 + 5); g.lineTo(x0 + w - 6, y0 + 4);
+          g.stroke();
+          g.strokeStyle = "rgba(30,12,4,0.8)"; g.lineWidth = 4;
+          g.beginPath();
+          g.moveTo(x0 + 6, y0 + h - 4); g.lineTo(x0 + w - 4, y0 + h - 4); g.lineTo(x0 + w - 4, y0 + 6);
+          g.stroke();
+          g.strokeStyle = "rgba(255,224,190,0.4)"; g.lineWidth = 2.5;
+          g.beginPath();
+          g.moveTo(x0 + bev + 2, y0 + h - bev - 3);
+          g.lineTo(x0 + bev + 2, y0 + bev + 3);
+          g.lineTo(x0 + w - bev - 3, y0 + bev + 2);
+          g.stroke();
+          // Reflet brillant sur le dessus
+          g.fillStyle = "rgba(255,236,210,0.24)";
+          g.beginPath();
+          g.ellipse(x0 + w * 0.36, y0 + h * 0.3, w * 0.2, h * 0.1, -0.5, 0, 7);
+          g.fill();
+        }
+        speckles(g, 15, 30, "rgba(40,18,6,0.35)", 2);
+      },
+      function (g) {
+        // Plafond crème rosé, pois pastel très doux
+        var grad = g.createLinearGradient(0, 0, 0, 256);
+        grad.addColorStop(0, "#fff0f7");
+        grad.addColorStop(0.5, "#ffffff");
+        grad.addColorStop(1, "#fff0f7");
+        g.fillStyle = grad; g.fillRect(0, 0, 256, 256);
+        wrapX(g, function () {
+          [[42, 60, "#ffb3d1"], [128, 150, "#a8e8cc"], [214, 70, "#c9a6ff"],
+           [84, 212, "#ffe29a"], [196, 196, "#ffb3d1"], [20, 140, "#a8e8cc"]].forEach(function (p) {
+            g.fillStyle = p[2];
+            g.globalAlpha = 0.55;
+            g.beginPath(); g.arc(p[0], p[1], 13, 0, 7); g.fill();
+            g.globalAlpha = 1;
+          });
+        });
+      }
+    ],
+    [ // Océan ouvert : seul le sol sable est dessiné (eau en fond)
+      function (g) { g.fillStyle = "#0e6396"; g.fillRect(0, 0, 256, 256); },
+      oceanSandPaint,
+      function (g) { g.fillStyle = "#63c8e8"; g.fillRect(0, 0, 256, 256); }
+    ],
+    [ // Désert ouvert : seul le sol sable est dessiné (ciel en fond)
+      function (g) { g.fillStyle = "#f4c87e"; g.fillRect(0, 0, 256, 256); },
+      sandPaint,
+      function (g) { g.fillStyle = "#8fd8ff"; g.fillRect(0, 0, 256, 256); }
+    ],
+    [ // Espace : tunnel hologramme, aucune paroi pleine
+      function (g) { g.fillStyle = "#05060f"; g.fillRect(0, 0, 256, 256); },
+      function (g) { g.fillStyle = "#05060f"; g.fillRect(0, 0, 256, 256); },
+      function (g) { g.fillStyle = "#05060f"; g.fillRect(0, 0, 256, 256); }
+    ],
+    [ // Château : murs et plafond en pierre, sol en dalles
+      stonePaint({ mortar: "#1d2434",
+                   tones: ["#54637c", "#4a5870", "#5e6e88", "#42506a"] }, 51),
+      function (g) {
+        // Dalles 2×2 par tuile, joints sombres, biseau léger
+        g.fillStyle = "#161c29"; g.fillRect(0, 0, 256, 256);
+        var tones = ["#4c5a72", "#43526a", "#55667f", "#3e4c62"];
+        for (var y = 0; y < 2; y++) for (var x = 0; x < 2; x++) {
+          var x0 = x * 128 + 5, y0 = y * 128 + 5;
+          g.fillStyle = tones[y * 2 + x];
+          rr(g, x0, y0, 118, 118, 8); g.fill();
+          g.strokeStyle = "rgba(215,230,250,0.20)"; g.lineWidth = 3.5;
+          g.beginPath();
+          g.moveTo(x0 + 4, y0 + 112); g.lineTo(x0 + 4, y0 + 5); g.lineTo(x0 + 112, y0 + 4);
+          g.stroke();
+          g.strokeStyle = "rgba(0,0,0,0.45)"; g.lineWidth = 4;
+          g.beginPath();
+          g.moveTo(x0 + 6, y0 + 114); g.lineTo(x0 + 114, y0 + 114); g.lineTo(x0 + 114, y0 + 6);
+          g.stroke();
+        }
+        // Variation, grain et mousse cuits ici : le shader de sol du
+        // château (bruit par pixel) a été retiré, 40-50 FPS mesurés
+        // sur la Dell alors que les autres mondes sont fluides.
+        speckles(g, 53, 260, "rgba(0,0,0,0.34)", 2.8);
+        speckles(g, 54, 130, "rgba(210,225,245,0.20)", 2.4);
+        speckles(g, 55, 60, "rgba(64,140,110,0.30)", 3.2);
+      },
+      stonePaint({ mortar: "#141a28",
+                   tones: ["#39465c", "#333f54", "#404e66", "#2e3a4e"] }, 57)
+    ]
+  ];
+
+  // Face de bloc : dessin clair teinté par la couleur du bloc (vertex color).
+  var BLOCK_PAINT = [
+    function (g) { // spirale de sucette
+      g.strokeStyle = "rgba(255,255,255,0.85)"; g.lineWidth = 17; g.lineCap = "round";
+      g.beginPath();
+      for (var a = 0; a < Math.PI * 5.2; a += 0.18) {
+        var rad = 6 + a * 10.5;
+        var x = 128 + Math.cos(a) * rad, y = 128 + Math.sin(a) * rad;
+        if (a === 0) g.moveTo(x, y); else g.lineTo(x, y);
+      }
+      g.stroke();
+    },
+    function (g) { // étoile de mer + bulles
+      starfishPaint(g, 128, 132, 72, true);
+      bubble(g, 52, 52, 17); bubble(g, 208, 66, 13); bubble(g, 196, 206, 10);
+    },
+    function (g) { // strates de brique
+      g.fillStyle = "rgba(0,0,0,0.16)";
+      [74, 128, 182].forEach(function (y) { g.fillRect(14, y, 228, 9); });
+      g.fillStyle = "rgba(255,255,255,0.22)";
+      [83, 137, 191].forEach(function (y) { g.fillRect(14, y, 228, 5); });
+      speckles(g, 33, 46, "rgba(0,0,0,0.20)", 3);
+    },
+    function (g) { // plaque de vaisseau
+      g.strokeStyle = "rgba(160,230,255,0.9)"; g.lineWidth = 7;
+      rr(g, 40, 40, 176, 176, 20); g.stroke();
+      g.fillStyle = "rgba(160,230,255,0.95)";
+      [[40, 40], [216, 40], [40, 216], [216, 216]].forEach(function (p) {
+        g.beginPath(); g.arc(p[0], p[1], 9, 0, 7); g.fill();
+      });
+      sparkle(g, 128, 128, 34, "rgba(255,255,255,0.92)");
+    },
+    function (g) { // bloc de pierre du château
+      g.fillStyle = "rgba(20,26,40,0.55)";
+      [86, 170].forEach(function (y) { g.fillRect(12, y, 232, 8); });
+      g.fillRect(124, 12, 8, 74); g.fillRect(60, 94, 8, 76); g.fillRect(188, 94, 8, 76);
+      g.fillRect(124, 178, 8, 66);
+      g.fillStyle = "rgba(255,255,255,0.20)";
+      [94, 178].forEach(function (y) { g.fillRect(12, y, 232, 4); });
+      speckles(g, 61, 60, "rgba(10,14,24,0.35)", 3);
+      speckles(g, 62, 30, "rgba(220,235,255,0.30)", 2.2);
+    }
+  ];
+  function paintBlockFace(themeIdx) {
+    var c = makeCanvas(256, 256), g = c.getContext("2d");
+    g.fillStyle = "#e8e8e8"; g.fillRect(0, 0, 256, 256);
+    var grad = g.createLinearGradient(0, 0, 0, 256);
+    grad.addColorStop(0, "rgba(255,255,255,0.55)");
+    grad.addColorStop(0.5, "rgba(255,255,255,0)");
+    grad.addColorStop(1, "rgba(0,0,0,0.28)");
+    g.fillStyle = grad; g.fillRect(0, 0, 256, 256);
+    BLOCK_PAINT[themeIdx](g);
+    g.strokeStyle = "rgba(0,0,0,0.55)"; g.lineWidth = 14;
+    rr(g, 7, 7, 242, 242, 26); g.stroke();
+    g.strokeStyle = "rgba(255,255,255,0.5)"; g.lineWidth = 4;
+    rr(g, 18, 18, 220, 220, 20); g.stroke();
+    return c;
+  }
+
+  /* ================================================================
+     Décor des mondes : vraie géométrie 3D low-poly partout, aucun
+     billboard (seuls les halos lumineux sont des quads additifs).
+     ================================================================ */
+  // Variantes de sucettes 3D : [couleur, teinte sombre, inclinaison]
+  var LOLLIPOPS = [
+    ["#ff6fa5", "#c2336e", -0.06],
+    ["#d18cff", "#8b4fd8", 0.05],
+    ["#ffc21f", "#d9a406", -0.03]
+  ];
+  // Texture spirale de la face avant d'une sucette (256×256, le disque
+  // échantillonne le cercle inscrit). Fond coloré, spirale blanche
+  // épaisse, liseré sombre, reflet.
+  function paintSpiral(color, dark) {
+    var c = makeCanvas(256, 256), g = c.getContext("2d");
+    g.fillStyle = color; g.fillRect(0, 0, 256, 256);
+    var grad = g.createRadialGradient(96, 84, 16, 128, 128, 150);
+    grad.addColorStop(0, "rgba(255,255,255,0.38)");
+    grad.addColorStop(0.55, "rgba(255,255,255,0)");
+    grad.addColorStop(1, "rgba(0,0,0,0.22)");
+    g.fillStyle = grad; g.fillRect(0, 0, 256, 256);
+    g.strokeStyle = "rgba(255,255,255,0.95)";
+    g.lineWidth = 33; g.lineCap = "round";
+    g.beginPath();
+    for (var a = 0; a < Math.PI * 4.9; a += 0.16) {
+      var rad = 5 + a * 7.1;
+      var x = 128 + Math.cos(a) * rad, y = 128 + Math.sin(a) * rad;
+      if (a === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    }
+    g.stroke();
+    g.strokeStyle = dark; g.lineWidth = 9;
+    g.beginPath(); g.arc(128, 128, 121, 0, 7); g.stroke();
+    g.fillStyle = "rgba(255,255,255,0.5)";
+    g.beginPath(); g.ellipse(84, 66, 30, 15, -0.6, 0, 7); g.fill();
+    return c;
+  }
+  // Smarties 3D : [base, sombre, reflet] par couleur, convertis en RGB
+  // une fois pour l'éclairage Lambert des lentilles.
+  var SMARTIES = {
+    red:    ["#e63329", "#a31d16", "#ff8a7a"],
+    orange: ["#ff8a1e", "#c25e08", "#ffc07a"],
+    yellow: ["#ffd21f", "#d9a406", "#fff09a"],
+    green:  ["#2fbf4f", "#1c7f34", "#8fe8a8"],
+    blue:   ["#1e9be0", "#126a9e", "#8fd8ff"],
+    pink:   ["#ff5da2", "#c2336e", "#ffb3d1"],
+    purple: ["#8b4fd8", "#5c2fa0", "#c9a6ff"],
+    brown:  ["#8a5a33", "#5e3b1f", "#c99a68"]
+  };
+  var SMARTIE_RGB = {};
+  Object.keys(SMARTIES).forEach(function (k) {
+    SMARTIE_RGB[k] = SMARTIES[k].map(hexRgb);
+  });
+  // Deux variantes de pile : 6 Smarties empilés + 1 tombé au pied.
+  var SMARTIE_STACKS = [
+    { colors: ["brown", "red", "orange", "yellow", "green", "blue"], loose: "pink" },
+    { colors: ["pink", "brown", "blue", "green", "purple", "yellow"], loose: "orange" }
+  ];
+  // Disposition du décor : motif répété le long du couloir.
+  // Entrée : [décalage, x, type, échelle, hauteur] (hauteur = base au
+  // sol, ou altitude du centre pour les astéroïdes). Types par monde :
+  // Bonbons 0-2 sucettes, 3-4 piles de Smarties (densité doublée) ;
+  // Océan 0 algues, 1 étoile de mer, 2 coquillage, 3 corail,
+  // 4 poisson, 5 bulles (x au-delà de l'ancien couloir, comme le désert) ;
+  // Désert 0 cactus, 1 rocher, 2 touffe (x au-delà de l'ancien couloir) ;
+  // Espace 0 astéroïde, 1 petit astéroïde ; Château 0 lanterne, 1 champignons.
+  var DECOR_SPAN = 42;
+  function repeatLayout(step, pattern) {
+    var out = [];
+    for (var i = 0; i * step < DECOR_SPAN; i++) {
+      var q = pattern[i % pattern.length];
+      out.push([i * step, q[0], q[1], q[2] || 1, q[3] || 0]);
+    }
+    return out;
+  }
+  var DECOR_LAYOUTS = [
+    // Bonbons : sucettes et piles de Smarties en alternance serrée
+    repeatLayout(1.75, [
+      [-1.8, 0], [1.72, 3], [-1.72, 4], [1.8, 1],
+      [-1.72, 3], [1.72, 4], [-1.8, 2], [1.72, 3],
+      [-1.72, 4], [1.8, 0], [-1.72, 3], [1.72, 4]
+    ]),
+    // Océan ouvert : algues, coraux, étoiles de mer et coquillages
+    // au sol des deux côtés, poissons et bulles qui flottent
+    repeatLayout(2.1, [
+      [-3.0, 0, 1.2], [2.7, 3, 1.1], [-3.1, 4, 1, 0.55], [3.3, 0, 1.05],
+      [-2.6, 1, 1.1], [2.8, 5, 1], [-3.6, 3, 1.25], [3.0, 4, 0.9, 1.15],
+      [-2.7, 2, 1.05], [2.6, 1, 0.95], [-3.2, 5, 0.9], [4.3, 0, 1.3]
+    ]),
+    // Désert ouvert : cactus des deux côtés, rochers et touffes
+    repeatLayout(2.1, [
+      [-3.1, 0, 1.15], [2.7, 1, 1], [-2.6, 2, 1], [3.4, 0, 1.3],
+      [-4.6, 0, 1.5], [2.6, 2, 0.9], [-2.8, 1, 0.85], [4.4, 0, 1.45],
+      [-3.5, 0, 1.25], [2.9, 1, 1.1]
+    ]),
+    // Espace : astéroïdes flottants sur les côtés, rien au sol
+    repeatLayout(3.0, [
+      [-3.4, 0, 1, 1.6], [3.8, 1, 1, -0.7], [-4.4, 1, 1, -1.1],
+      [3.2, 0, 0.85, 2.1], [-3.2, 1, 1, 2.4], [4.6, 0, 1.1, 0.6],
+      [-4.8, 0, 0.9, 0.2], [3.5, 1, 1, 1.2]
+    ]),
+    // Château : lanternes et champignons lumineux en alternance
+    repeatLayout(2.1, [
+      [-1.86, 0, 1], [1.8, 1, 1], [-1.8, 1, 0.9], [1.86, 0, 1],
+      [-1.86, 0, 0.92], [1.8, 1, 1.1], [-1.8, 1, 1], [1.86, 0, 0.92],
+      [-1.86, 0, 1], [1.8, 1, 0.9]
+    ])
+  ];
+
+
+  /* ================================================================
+     Moteur WebGL1 : un seul shader (texture × teinte + brume),
+     géométrie fusionnée, buffers dynamiques préalloués réutilisés,
+     aucune allocation par image. ~16 draw calls, quelques milliers
+     de triangles au plus (tête Patate et décor low-poly inclus).
+     Couloir : demi-largeur 2,2 ; sol y=-1,6 ; plafond y=+1,6.
+     Caméra fixe à l'origine, regard vers -z, FOV vertical 60°.
+     ================================================================ */
+  var HALF_W = 2.2, FLOOR_Y = -1.6, CEIL_Y = 1.6, CORRIDOR_END = 58;
+  // Profondeurs d'apparition et d'impact du mur. D_FAR = 12 (et non 42) :
+  // à durée de mur égale, le couloir défile ~4x plus lentement et le mur
+  // apparaît à ~20 % de la largeur d'écran, comme dans la version Canvas
+  // (27 %) — une seule vitesse de profondeur pour parois, sol, plafond,
+  // décor et mur, le mur fait partie du couloir.
+  var D_FAR = 12, D_NEAR = 2.35;
+
+  var gl = null, glOK = false, rendererName = "", glVersion = "";
+  var prog = null, uni = {}, att = {};
+  var corridorBuf = null, blockBuf = null, decorBuf = null, robotBuf = null;
+  var bgBuf = null, trophyBuf = null;
+  var faceTex = {};    // expressions du robot : neutral / happy / dizzy
+  var robotRanges = null; // {solid:[start,count], face:..., shadow:...}
+  var themeTex = [];   // par thème : {wall, floor, ceil, block, spirals}
+  var whiteTex = null, shadowTex = null, glowTex = null;
+  var drawCalls = 0, triCount = 0;
+
+  var VERT_SRC =
+    "attribute vec3 aPos;\n" +
+    "attribute vec2 aUv;\n" +
+    "attribute vec4 aCol;\n" +
+    "uniform mat4 uMVP;\n" +
+    "uniform mat4 uModel;\n" +
+    "uniform vec2 uUvOff;\n" +
+    "varying vec2 vUv;\n" +
+    "varying vec4 vCol;\n" +
+    "varying float vDepth;\n" +
+    "void main() {\n" +
+    "  vUv = aUv + uUvOff;\n" +
+    "  vCol = aCol;\n" +
+    "  vec4 wp = uModel * vec4(aPos, 1.0);\n" +
+    "  vDepth = -wp.z;\n" +
+    "  gl_Position = uMVP * wp;\n" +
+    "}\n";
+  // Détail de sol en fragment shader (uFloorMode) : il ne reste que
+  // le biseau du chocolat (mode 1, quelques ALU, sol de couloir
+  // borné). Les modes sable/caustiques/pierre ont été retirés : les
+  // nappes ouvertes (Désert 30 FPS, Océan) et le sol du Château
+  // (40-50 FPS) couvrent trop d'écran pour un bruit par pixel sur
+  // le GPU Bay Trail ; grain, caustiques et variation de pierre
+  // sont cuits dans les textures, ces sols sont texture + brume.
+  var FRAG_SRC =
+    "precision mediump float;\n" +
+    "uniform sampler2D uTex;\n" +
+    "uniform vec3 uFogColor;\n" +
+    "uniform float uAlphaTest;\n" +
+    "uniform float uFloorMode;\n" +
+    "uniform float uFogScale;\n" +
+    "varying vec2 vUv;\n" +
+    "varying vec4 vCol;\n" +
+    "varying float vDepth;\n" +
+    "void main() {\n" +
+    "  vec4 col = texture2D(uTex, vUv) * vCol;\n" +
+    "  if (col.a < uAlphaTest) discard;\n" +
+    "  if (uFloorMode > 0.5) {\n" +                // chocolat : rainures + biseau
+    "    vec2 cell = fract(vUv * 4.0);\n" +
+    "    float edge = min(min(cell.x, 1.0 - cell.x), min(cell.y, 1.0 - cell.y));\n" +
+    "    col.rgb *= 0.78 + 0.22 * smoothstep(0.0, 0.10, edge);\n" +
+    "    col.rgb *= 0.97 + 0.10 * smoothstep(0.10, 0.30, edge);\n" +
+    "  }\n" +
+    "  float fogF = smoothstep(9.0, 46.0, vDepth) * uFogScale;\n" +
+    "  col.rgb = mix(col.rgb, uFogColor, fogF);\n" +
+    "  gl_FragColor = col;\n" +
+    "}\n";
+
+  function compileShader(type, src) {
+    var sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(sh) || "shader");
+    }
+    return sh;
+  }
+  function makeTexture(canvas, repeat) {
+    var tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    var wrap = repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    return tex;
+  }
+
+  // Écriture de quads dans un Float32Array préalloué (pos3 uv2 col4).
+  function QuadWriter(arr) { this.a = arr; this.n = 0; }
+  QuadWriter.prototype.reset = function () { this.n = 0; };
+  QuadWriter.prototype.vert = function (x, y, z, u, v, r, g, b, a) {
+    var o = this.n * 9, arr = this.a;
+    arr[o] = x; arr[o + 1] = y; arr[o + 2] = z;
+    arr[o + 3] = u; arr[o + 4] = v;
+    arr[o + 5] = r; arr[o + 6] = g; arr[o + 7] = b; arr[o + 8] = a;
+    this.n++;
+  };
+  // Quad par 4 coins (bas-gauche, bas-droit, haut-droit, haut-gauche),
+  // teinte uniforme ou dégradé bas→haut (cBot, cTop : [r,g,b,a]).
+  QuadWriter.prototype.quad = function (p0, p1, p2, p3, uv, cBot, cTop) {
+    var ct = cTop || cBot;
+    this.vert(p0[0], p0[1], p0[2], uv[0], uv[1], cBot[0], cBot[1], cBot[2], cBot[3]);
+    this.vert(p1[0], p1[1], p1[2], uv[2], uv[1], cBot[0], cBot[1], cBot[2], cBot[3]);
+    this.vert(p2[0], p2[1], p2[2], uv[2], uv[3], ct[0], ct[1], ct[2], ct[3]);
+    this.vert(p0[0], p0[1], p0[2], uv[0], uv[1], cBot[0], cBot[1], cBot[2], cBot[3]);
+    this.vert(p2[0], p2[1], p2[2], uv[2], uv[3], ct[0], ct[1], ct[2], ct[3]);
+    this.vert(p3[0], p3[1], p3[2], uv[0], uv[3], ct[0], ct[1], ct[2], ct[3]);
+  };
+
+  // Quad/triangle à couleurs par sommet (éclairage Lambert du robot,
+  // calculé une fois à la génération de la géométrie).
+  QuadWriter.prototype.quadC = function (p0, p1, p2, p3, uv, c0, c1, c2, c3) {
+    this.vert(p0[0], p0[1], p0[2], uv[0], uv[1], c0[0], c0[1], c0[2], c0[3]);
+    this.vert(p1[0], p1[1], p1[2], uv[2], uv[1], c1[0], c1[1], c1[2], c1[3]);
+    this.vert(p2[0], p2[1], p2[2], uv[2], uv[3], c2[0], c2[1], c2[2], c2[3]);
+    this.vert(p0[0], p0[1], p0[2], uv[0], uv[1], c0[0], c0[1], c0[2], c0[3]);
+    this.vert(p2[0], p2[1], p2[2], uv[2], uv[3], c2[0], c2[1], c2[2], c2[3]);
+    this.vert(p3[0], p3[1], p3[2], uv[0], uv[3], c3[0], c3[1], c3[2], c3[3]);
+  };
+  QuadWriter.prototype.triC = function (p0, p1, p2, c0, c1, c2) {
+    this.vert(p0[0], p0[1], p0[2], 0, 0, c0[0], c0[1], c0[2], c0[3]);
+    this.vert(p1[0], p1[1], p1[2], 0, 0, c1[0], c1[1], c1[2], c1[3]);
+    this.vert(p2[0], p2[1], p2[2], 0, 0, c2[0], c2[1], c2[2], c2[3]);
+  };
+
+  var corridorVerts = new Float32Array(5 * 6 * 9);       // parois + sol + plafond + nappe large (désert, océan)
+  var blockVerts = new Float32Array(560 * 9);            // blocs + arête jaune
+  var decorVerts = new Float32Array(16384 * 9);          // décor 3D low-poly de tous les mondes
+  var bgVerts = new Float32Array(8192 * 9);              // ciel désert, étoiles et planètes espace
+  var trophyVerts = new Float32Array(4096 * 9);          // trophée + étoiles de récompense 3D
+  var bgRanges = null, trophyRanges = null;
+  var corridorRanges = null; // {walls:[start,count], floor:..., ceil:...}
+
+  function buildCorridor() {
+    var w = new QuadWriter(corridorVerts);
+    var zNear = 0.6, zFar = -CORRIDOR_END;
+    var uNearW = -zNear / 3.2, uFarW = -zFar / 3.2;   // tuile paroi : 3,2 unités
+    var uNearF = -zNear / 4.4, uFarF = -zFar / 4.4;   // tuile sol/plafond : 4,4
+    var wallBot = [0.78, 0.78, 0.82, 1], wallTop = [1, 1, 1, 1];
+    // Paroi gauche puis droite (même texture, un seul draw call)
+    w.quad([-HALF_W, FLOOR_Y, zNear], [-HALF_W, FLOOR_Y, zFar],
+           [-HALF_W, CEIL_Y, zFar], [-HALF_W, CEIL_Y, zNear],
+           [uNearW, 0, uFarW, 1], wallBot, wallTop);
+    w.quad([HALF_W, FLOOR_Y, zFar], [HALF_W, FLOOR_Y, zNear],
+           [HALF_W, CEIL_Y, zNear], [HALF_W, CEIL_Y, zFar],
+           [uFarW, 0, uNearW, 1], wallBot, wallTop);
+    var wallsCount = w.n;
+    // Sol : u = profondeur (défile), v = largeur du couloir
+    w.quad([-HALF_W, FLOOR_Y, zNear], [-HALF_W, FLOOR_Y, zFar],
+           [HALF_W, FLOOR_Y, zFar], [HALF_W, FLOOR_Y, zNear],
+           [uNearF, 0, uFarF, 1], [0.96, 0.96, 0.96, 1]);
+    // Plafond (plus sombre), même convention
+    w.quad([-HALF_W, CEIL_Y, zNear], [-HALF_W, CEIL_Y, zFar],
+           [HALF_W, CEIL_Y, zFar], [HALF_W, CEIL_Y, zNear],
+           [uNearF, 0, uFarF, 1], [0.82, 0.82, 0.86, 1]);
+    // Nappe large des mondes ouverts (désert, océan) : sable,
+    // texture répétée en travers
+    w.quad([-30, FLOOR_Y, zNear], [-30, FLOOR_Y, zFar],
+           [30, FLOOR_Y, zFar], [30, FLOOR_Y, zNear],
+           [uNearF, -6, uFarF, 6], [1, 1, 1, 1]);
+    corridorRanges = {
+      walls: [0, wallsCount],
+      floor: [wallsCount, 6],
+      ceil: [wallsCount + 6, 6],
+      wideFloor: [wallsCount + 12, 6]
+    };
+    gl.bindBuffer(gl.ARRAY_BUFFER, corridorBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, corridorVerts, gl.STATIC_DRAW);
+  }
+
+
+  /* ================================================================
+     Tête Patate en vraie 3D low-poly (~400 triangles, 3 draw calls :
+     ombre au sol, coque, visage). Coque blanche arrondie, écran-visage
+     bleu nuit courbe à texture d'expression, écouteurs bleus, antenne
+     à boule, pas de corps. Éclairage Lambert simple cuit dans les
+     couleurs de sommets à la génération (aucun calcul par image).
+     Le robot est projeté exactement où était le sprite HUD (même
+     centre logique head.x/head.y, même taille à l'écran) à profondeur
+     fixe ROBOT_D : la boîte de collision logique ne change pas.
+     ================================================================ */
+  var ROBOT_D = 2.9;
+  var robotVerts = new Float32Array(2400 * 9);
+  var modelMat = new Float32Array(16);
+  var IDENTITY_MAT = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  var LIGHT_DIR = [-0.35, 0.75, 0.56]; // haut-gauche-devant, normalisé
+
+  function lambert(base, nx, ny, nz, ambient, alpha) {
+    var d = nx * LIGHT_DIR[0] + ny * LIGHT_DIR[1] + nz * LIGHT_DIR[2];
+    var sh = ambient + (1 - ambient) * Math.max(0, d);
+    return [base[0] * sh, base[1] * sh, base[2] * sh, alpha == null ? 1 : alpha];
+  }
+  function hash2(a, b) {
+    var x = Math.sin(a * 127.1 + b * 311.7) * 43758.5453;
+    return x - Math.floor(x);
+  }
+  // Ellipsoïde low-poly. Options : alpha (fondu du décor), bandBase
+  // (bandes de couleur selon la latitude, planètes), jitter (rayon
+  // irrégulier déterministe, astéroïdes et rochers ; nul aux pôles).
+  function ellipsoid(w, cx, cy, cz, rx, ry, rz, lon, lat, base, ambient, alpha, bandBase, jitter, seed) {
+    function pt(phi, theta, i, j) {
+      var cp = Math.cos(phi), sp = Math.sin(phi);
+      var ct = Math.cos(theta), st = Math.sin(theta);
+      var f = 1;
+      if (jitter) f += jitter * (hash2(i * 3.7 + (seed || 0), (j % lon) * 9.1) - 0.5) * cp;
+      var nx = cp * ct / rx, ny = sp / ry, nz = cp * st / rz;
+      var nl = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
+      var col = base;
+      if (bandBase) {
+        var t = 0.5 + 0.5 * Math.sin(phi * 5.0 + 0.8);
+        col = [base[0] + (bandBase[0] - base[0]) * t,
+               base[1] + (bandBase[1] - base[1]) * t,
+               base[2] + (bandBase[2] - base[2]) * t];
+      }
+      return {
+        p: [cx + rx * f * cp * ct, cy + ry * f * sp, cz + rz * f * cp * st],
+        c: lambert(col, nx / nl, ny / nl, nz / nl, ambient, alpha)
+      };
+    }
+    for (var i = 0; i < lat; i++) {
+      var phi0 = -Math.PI / 2 + Math.PI * i / lat;
+      var phi1 = -Math.PI / 2 + Math.PI * (i + 1) / lat;
+      for (var j = 0; j < lon; j++) {
+        var th0 = Math.PI * 2 * j / lon, th1 = Math.PI * 2 * (j + 1) / lon;
+        var a = pt(phi0, th0, i, j), b = pt(phi0, th1, i, j + 1);
+        var c = pt(phi1, th1, i + 1, j + 1), d = pt(phi1, th0, i + 1, j);
+        w.quadC(a.p, b.p, c.p, d.p, [0, 0, 0, 0], a.c, b.c, c.c, d.c);
+      }
+    }
+  }
+  // Écouteur : cylindre d'axe X, capuchon extérieur seulement
+  // (la face interne est noyée dans la coque).
+  function earCylinder(w, cx, cy, cz, r, half, seg, base, ambient) {
+    var side = cx > 0 ? 1 : -1;
+    function rim(x, a) {
+      var ca = Math.cos(a), sa = Math.sin(a);
+      return { p: [x, cy + r * ca, cz + r * sa], c: lambert(base, 0, ca, sa, ambient) };
+    }
+    var capC = lambert(base, side, 0, 0, ambient);
+    var capCenter = [cx + side * half, cy, cz];
+    for (var i = 0; i < seg; i++) {
+      var a0 = Math.PI * 2 * i / seg, a1 = Math.PI * 2 * (i + 1) / seg;
+      var i0 = rim(cx - side * half, a0), i1 = rim(cx - side * half, a1);
+      var o0 = rim(cx + side * half, a0), o1 = rim(cx + side * half, a1);
+      if (side > 0) w.quadC(i0.p, i1.p, o1.p, o0.p, [0,0,0,0], i0.c, i1.c, o1.c, o0.c);
+      else w.quadC(i1.p, i0.p, o0.p, o1.p, [0,0,0,0], i1.c, i0.c, o0.c, o1.c);
+      w.triC(capCenter, o0.p, o1.p, capC, capC, capC);
+    }
+    // Pastille centrale plus claire sur le capuchon
+    var dotC = lambert([0.55, 0.9, 1], side, 0, 0, 0.75);
+    var dotCenter = [cx + side * (half + 0.012), cy, cz];
+    for (var k = 0; k < seg; k++) {
+      var b0 = Math.PI * 2 * k / seg, b1 = Math.PI * 2 * (k + 1) / seg;
+      w.triC(dotCenter,
+        [dotCenter[0], cy + r * 0.45 * Math.cos(b0), cz + r * 0.45 * Math.sin(b0)],
+        [dotCenter[0], cy + r * 0.45 * Math.cos(b1), cz + r * 0.45 * Math.sin(b1)],
+        dotC, dotC, dotC);
+    }
+  }
+  // Tige d'antenne : cylindre d'axe Y (boule par-dessus, pas de capuchon)
+  function stemCylinder(w, cx, cy0, cy1, cz, r, seg, base, ambient) {
+    for (var i = 0; i < seg; i++) {
+      var a0 = Math.PI * 2 * i / seg, a1 = Math.PI * 2 * (i + 1) / seg;
+      function pt(y, a) {
+        var ca = Math.cos(a), sa = Math.sin(a);
+        return { p: [cx + r * ca, y, cz + r * sa], c: lambert(base, ca, 0, sa, ambient) };
+      }
+      var a = pt(cy0, a0), b = pt(cy0, a1), c = pt(cy1, a1), d = pt(cy1, a0);
+      w.quadC(a.p, b.p, c.p, d.p, [0,0,0,0], a.c, b.c, c.c, d.c);
+    }
+  }
+
+  // Écran-visage : texture procédurale par expression, OPAQUE jusqu'aux
+  // bords (bleu nuit #16233c plein cadre, aucune transparence : un bord
+  // alpha en mipmapping laissait passer la coque blanche en taches le
+  // long du contour). Le contour arrondi est porté par la géométrie de
+  // l'écran (superellipse), pas par l'alpha de la texture.
+  function paintFace(mood) {
+    var c = makeCanvas(256, 256), g = c.getContext("2d");
+    g.fillStyle = "#16233c"; g.fillRect(0, 0, 256, 256);
+    var grad = g.createRadialGradient(96, 70, 20, 128, 140, 210);
+    grad.addColorStop(0, "rgba(120,200,255,0.20)");
+    grad.addColorStop(0.55, "rgba(120,200,255,0)");
+    grad.addColorStop(1, "rgba(0,0,10,0.35)");
+    g.fillStyle = grad; g.fillRect(0, 0, 256, 256);
+    // Liseré propre à l'intérieur de l'écran, loin du bord échantillonné
+    rr(g, 12, 12, 232, 232, 56);
+    g.strokeStyle = "rgba(41,199,232,0.50)"; g.lineWidth = 6; g.stroke();
+    // Assombrissement du tout bord : même filtré, il reste bleu nuit
+    rr(g, 3, 3, 250, 250, 62);
+    g.strokeStyle = "rgba(4,8,20,0.85)"; g.lineWidth = 7; g.stroke();
+    var cyan = "#29c7e8";
+    g.strokeStyle = cyan; g.fillStyle = cyan;
+    g.lineCap = "round"; g.lineJoin = "round";
+    g.shadowColor = cyan; g.shadowBlur = 16;
+    if (mood === "dizzy") {
+      g.lineWidth = 13;
+      [88, 168].forEach(function (ex) {
+        g.beginPath(); g.moveTo(ex - 15, 92); g.lineTo(ex + 15, 124); g.stroke();
+        g.beginPath(); g.moveTo(ex + 15, 92); g.lineTo(ex - 15, 124); g.stroke();
+      });
+      g.lineWidth = 10;
+      g.beginPath(); g.moveTo(96, 176);
+      for (var i = 1; i <= 4; i++) g.lineTo(96 + i * 16, 176 + (i % 2 ? -13 : 0));
+      g.stroke();
+    } else if (mood === "happy") {
+      g.lineWidth = 13;
+      [88, 168].forEach(function (ex) {
+        g.beginPath(); g.arc(ex, 116, 18, Math.PI * 1.08, Math.PI * 1.92); g.stroke();
+      });
+      g.lineWidth = 12;
+      g.beginPath(); g.arc(128, 142, 32, Math.PI * 0.15, Math.PI * 0.85); g.stroke();
+      g.shadowBlur = 0;
+      g.fillStyle = "rgba(255,120,160,0.45)";
+      [62, 194].forEach(function (ex) {
+        g.beginPath(); g.ellipse(ex, 152, 17, 10, 0, 0, 7); g.fill();
+      });
+    } else {
+      [88, 168].forEach(function (ex) {
+        g.fillStyle = "rgba(41,199,232,0.30)";
+        g.beginPath(); g.ellipse(ex, 108, 21, 30, 0, 0, 7); g.fill();
+        g.fillStyle = cyan;
+        g.beginPath(); g.ellipse(ex, 108, 14, 22, 0, 0, 7); g.fill();
+        g.shadowBlur = 0;
+        g.fillStyle = "rgba(255,255,255,0.92)";
+        g.beginPath(); g.arc(ex - 4, 99, 4.5, 0, 7); g.fill();
+        g.shadowBlur = 16;
+      });
+      g.strokeStyle = cyan; g.lineWidth = 11;
+      g.beginPath(); g.arc(128, 148, 25, Math.PI * 0.22, Math.PI * 0.78); g.stroke();
+    }
+    return c;
+  }
+
+  function buildRobotGeometry() {
+    var w = new QuadWriter(robotVerts);
+    var shell = [0.94, 0.97, 1.0];       // coque blanc bleuté
+    var blue = [0.10, 0.62, 0.85];       // écouteurs / antenne
+    var deepBlue = [0.05, 0.38, 0.62];
+    // Juste la tête : coque ellipsoïde aplatie, pas de corps
+    ellipsoid(w, 0, 0, 0, 0.34, 0.31, 0.27, 12, 8, shell, 0.58);
+    // Écouteurs latéraux bleus
+    earCylinder(w, -0.36, -0.02, 0, 0.105, 0.055, 10, blue, 0.5);
+    earCylinder(w, 0.36, -0.02, 0, 0.105, 0.055, 10, blue, 0.5);
+    // Antenne bleue à boule
+    stemCylinder(w, 0, 0.27, 0.47, 0, 0.026, 8, deepBlue, 0.5);
+    ellipsoid(w, 0, 0.52, 0, 0.075, 0.075, 0.075, 8, 6, blue, 0.55);
+    // Écran-visage : calotte courbe en superellipse (rectangle arrondi)
+    // plaquée devant la coque, texture opaque, UV rentrés d'un demi-texel.
+    // Le contour est géométrique et régulier : plus de bord alpha qui
+    // bave en mipmapping ni d'intersection avec les facettes de la coque
+    // (décalage avant 0,022 > flèche des facettes ~0,012).
+    var white = [1, 1, 1, 1];
+    var fx = 0.265, fy = 0.235, fcy = -0.01, fseg = 28;
+    function facePt(scale, i, zOff) {
+      var a = Math.PI * 2 * i / fseg;
+      var ca = Math.cos(a), sa = Math.sin(a);
+      var x = fx * scale * Math.sign(ca) * Math.pow(Math.abs(ca), 0.625);
+      var y = fcy + fy * scale * Math.sign(sa) * Math.pow(Math.abs(sa), 0.625);
+      var q = 1 - (x / 0.34) * (x / 0.34) - (y / 0.31) * (y / 0.31);
+      var z = 0.27 * Math.sqrt(Math.max(0.02, q)) + zOff;
+      return [x, y, z];
+    }
+    function faceUv(p) {
+      var inset = 0.5 / 256; // demi-texel
+      return [0.5 + (p[0] / fx) * (0.5 - inset),
+              0.5 + ((p[1] - fcy) / fy) * (0.5 - inset)];
+    }
+    // Liseré sombre (biseau d'écran) autour de l'écran, dans le solide :
+    // anneau entre l'écran et la coque, contour net et régulier.
+    var bezel = [0.045, 0.075, 0.14, 1];
+    for (var bi = 0; bi < fseg; bi++) {
+      var bj = (bi + 1) % fseg;
+      w.quadC(facePt(1.0, bi, 0.018), facePt(1.0, bj, 0.018),
+              facePt(1.07, bj, 0.010), facePt(1.07, bi, 0.010),
+              [0, 0, 0, 0], bezel, bezel, bezel, bezel);
+    }
+    var solidCount = w.n;
+    // Écran : éventail central + 2 anneaux, courbure suivant la coque
+    var rings = [0.38, 0.72, 1.0];
+    var center = [0, fcy, 0.27 * Math.sqrt(1 - (fcy / 0.31) * (fcy / 0.31)) + 0.022];
+    var cuv = faceUv(center);
+    for (var fi = 0; fi < fseg; fi++) {
+      var fj = (fi + 1) % fseg;
+      var p0 = facePt(rings[0], fi, 0.022), p1 = facePt(rings[0], fj, 0.022);
+      var uv0 = faceUv(p0), uv1 = faceUv(p1);
+      w.vert(center[0], center[1], center[2], cuv[0], cuv[1], 1, 1, 1, 1);
+      w.vert(p0[0], p0[1], p0[2], uv0[0], uv0[1], 1, 1, 1, 1);
+      w.vert(p1[0], p1[1], p1[2], uv1[0], uv1[1], 1, 1, 1, 1);
+    }
+    for (var ring = 0; ring < rings.length - 1; ring++) {
+      for (var ri = 0; ri < fseg; ri++) {
+        var rj = (ri + 1) % fseg;
+        var a0 = facePt(rings[ring], ri, 0.022), a1 = facePt(rings[ring], rj, 0.022);
+        var b1 = facePt(rings[ring + 1], rj, 0.022), b0 = facePt(rings[ring + 1], ri, 0.022);
+        var ua0 = faceUv(a0), ua1 = faceUv(a1), ub1 = faceUv(b1), ub0 = faceUv(b0);
+        w.vert(a0[0], a0[1], a0[2], ua0[0], ua0[1], 1, 1, 1, 1);
+        w.vert(a1[0], a1[1], a1[2], ua1[0], ua1[1], 1, 1, 1, 1);
+        w.vert(b1[0], b1[1], b1[2], ub1[0], ub1[1], 1, 1, 1, 1);
+        w.vert(a0[0], a0[1], a0[2], ua0[0], ua0[1], 1, 1, 1, 1);
+        w.vert(b1[0], b1[1], b1[2], ub1[0], ub1[1], 1, 1, 1, 1);
+        w.vert(b0[0], b0[1], b0[2], ub0[0], ub0[1], 1, 1, 1, 1);
+      }
+    }
+    var faceCount = w.n - solidCount;
+    // Ombre elliptique au sol : quad unité dans le plan XZ
+    w.quad([-1, 0, 1], [1, 0, 1], [1, 0, -1], [-1, 0, -1], [0, 0, 1, 1], white);
+    robotRanges = {
+      solid: [0, solidCount],
+      face: [solidCount, faceCount],
+      shadow: [solidCount + faceCount, w.n - solidCount - faceCount],
+      total: w.n
+    };
+  }
+
+  // Matrice modèle T * Rz(penché) * Ry(orientation) * S, sans allocation.
+  function composeModel(tx, ty, tz, rotZ, rotY, sx, sy, sz) {
+    var cz = Math.cos(rotZ), szn = Math.sin(rotZ);
+    var cy = Math.cos(rotY), syn = Math.sin(rotY);
+    var m = modelMat;
+    m[0] = cz * cy * sx;  m[1] = szn * cy * sx; m[2] = syn * sx;       m[3] = 0;
+    m[4] = -szn * sy;     m[5] = cz * sy;       m[6] = 0;              m[7] = 0;
+    m[8] = -cz * syn * sz; m[9] = -szn * syn * sz; m[10] = cy * sz;    m[11] = 0;
+    m[12] = tx; m[13] = ty; m[14] = tz; m[15] = 1;
+    return m;
+  }
+
+  function drawRobot(camX, camY) {
+    if (!robotRanges) return;
+    // Position logique -> monde, à profondeur fixe (même centre écran
+    // que l'ancien sprite, donc même lecture du jeu et même collision)
+    var x = camX + (head.x / 480 - 1) * ROBOT_D / 1.08253;
+    var y = camY + (1 - head.y / 300) * ROBOT_D / 1.73205;
+    var crouch = Math.max(0, Math.min(1, (head.y - 340) / 148));
+    var bob = Math.sin(elapsed * 3.2) * 0.02 * (1 - crouch);
+    if (state === "victory" || state === "leveldone") {
+      bob += Math.abs(Math.sin(elapsed * 5)) * 0.09;
+    }
+    var lean = Math.max(-0.26, Math.min(0.26, -headVx * 0.00045));
+    if (head.dizzy > 0) lean += Math.sin(elapsed * 10) * 0.07;
+    var yaw = Math.max(-0.38, Math.min(0.38, headVx * 0.00035));
+    gl.bindBuffer(gl.ARRAY_BUFFER, robotBuf);
+    bindAttribs();
+    // Ombre elliptique au sol, sous le robot
+    gl.uniformMatrix4fv(uni.uModel, false, composeModel(
+      x, FLOOR_Y + 0.015, -(ROBOT_D + 0.55), 0, 0, 0.44 - 0.07 * crouch, 1, 0.34 - 0.05 * crouch));
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    drawRange(shadowTex, robotRanges.shadow[0], robotRanges.shadow[1], 0, 0);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    // Tête puis visage (expression selon l'état, swap de texture)
+    gl.uniformMatrix4fv(uni.uModel, false, composeModel(
+      x, y + bob, -ROBOT_D, lean, yaw,
+      0.92 * (1 + 0.06 * crouch), 0.92 * (1 - 0.10 * crouch), 0.92));
+    drawRange(whiteTex, robotRanges.solid[0], robotRanges.solid[1], 0, 0);
+    var mood = "neutral";
+    if (head.dizzy > 0 || state === "gameover") mood = "dizzy";
+    else if ((state === "verdict" && verdict && verdict.ok) ||
+             state === "leveldone" || state === "victory") mood = "happy";
+    drawRange(faceTex[mood], robotRanges.face[0], robotRanges.face[1], 0, 0);
+    gl.uniformMatrix4fv(uni.uModel, false, IDENTITY_MAT);
+  }
+
+  function initGL() {
+    gl = glCanvas.getContext("webgl", {
+      alpha: false, antialias: false, depth: true, stencil: false,
+      preserveDrawingBuffer: false, powerPreference: "high-performance"
+    }) || glCanvas.getContext("experimental-webgl");
+    if (!gl) { showFallback(false); return false; }
+    try {
+      prog = gl.createProgram();
+      gl.attachShader(prog, compileShader(gl.VERTEX_SHADER, VERT_SRC));
+      gl.attachShader(prog, compileShader(gl.FRAGMENT_SHADER, FRAG_SRC));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error("link");
+    } catch (e) { showFallback(false); return false; }
+    gl.useProgram(prog);
+    att.aPos = gl.getAttribLocation(prog, "aPos");
+    att.aUv = gl.getAttribLocation(prog, "aUv");
+    att.aCol = gl.getAttribLocation(prog, "aCol");
+    uni.uMVP = gl.getUniformLocation(prog, "uMVP");
+    uni.uModel = gl.getUniformLocation(prog, "uModel");
+    uni.uUvOff = gl.getUniformLocation(prog, "uUvOff");
+    uni.uTex = gl.getUniformLocation(prog, "uTex");
+    uni.uFogColor = gl.getUniformLocation(prog, "uFogColor");
+    uni.uAlphaTest = gl.getUniformLocation(prog, "uAlphaTest");
+    uni.uFloorMode = gl.getUniformLocation(prog, "uFloorMode");
+    uni.uFogScale = gl.getUniformLocation(prog, "uFogScale");
+    gl.uniform1i(uni.uTex, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.disable(gl.CULL_FACE);
+
+    glVersion = gl.getParameter(gl.VERSION) || "";
+    try {
+      var ext = gl.getExtension("WEBGL_debug_renderer_info");
+      rendererName = ext ? (gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || "") : "";
+    } catch (e) { rendererName = ""; }
+
+    // Textures : générées une fois, uploadées une fois.
+    themeTex = LEVELS.map(function (lv, ti) {
+      var surfaces = SURFACE_PAINT[ti].map(function (paint) {
+        var c = makeCanvas(256, 256);
+        paint(c.getContext("2d"));
+        return makeTexture(c, true);
+      });
+      return {
+        wall: surfaces[0], floor: surfaces[1], ceil: surfaces[2],
+        block: makeTexture(paintBlockFace(ti), false),
+        spirals: ti === 0 ? LOLLIPOPS.map(function (lp) {
+          return makeTexture(paintSpiral(lp[0], lp[1]), false);
+        }) : null,
+        fog: hexRgb(lv.fog),
+        blockTints: lv.blocks.map(hexRgb)
+      };
+    });
+    var wc = makeCanvas(4, 4), wg = wc.getContext("2d");
+    wg.fillStyle = "#ffffff"; wg.fillRect(0, 0, 4, 4);
+    whiteTex = makeTexture(wc, false);
+    var sc = makeCanvas(128, 128), sg = sc.getContext("2d");
+    var sgrad = sg.createRadialGradient(64, 64, 4, 64, 64, 62);
+    sgrad.addColorStop(0, "rgba(0,0,0,0.42)");
+    sgrad.addColorStop(0.7, "rgba(0,0,0,0.22)");
+    sgrad.addColorStop(1, "rgba(0,0,0,0)");
+    sg.fillStyle = sgrad; sg.fillRect(0, 0, 128, 128);
+    shadowTex = makeTexture(sc, false);
+    // Halo lumineux radial blanc, teinté par la couleur de sommet
+    // (lanternes, champignons), dessiné en blending additif.
+    var gc = makeCanvas(128, 128), gg = gc.getContext("2d");
+    var ggrad = gg.createRadialGradient(64, 64, 2, 64, 64, 62);
+    ggrad.addColorStop(0, "rgba(255,255,255,0.85)");
+    ggrad.addColorStop(0.35, "rgba(255,255,255,0.32)");
+    ggrad.addColorStop(1, "rgba(255,255,255,0)");
+    gg.fillStyle = ggrad; gg.fillRect(0, 0, 128, 128);
+    glowTex = makeTexture(gc, false);
+
+    faceTex = {
+      neutral: makeTexture(paintFace("neutral"), false),
+      happy: makeTexture(paintFace("happy"), false),
+      dizzy: makeTexture(paintFace("dizzy"), false)
+    };
+    buildRobotGeometry();
+    robotBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, robotBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, robotVerts.subarray(0, robotRanges.total * 9), gl.STATIC_DRAW);
+    corridorBuf = gl.createBuffer();
+    blockBuf = gl.createBuffer();
+    decorBuf = gl.createBuffer();
+    buildCorridor();
+    buildBackground();
+    bgBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, bgBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, bgVerts.subarray(0, bgRanges.total * 9), gl.STATIC_DRAW);
+    buildTrophyGeometry();
+    trophyBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, trophyBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, trophyVerts.subarray(0, trophyRanges.total * 9), gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, blockBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, blockVerts.byteLength, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, decorBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, decorVerts.byteLength, gl.DYNAMIC_DRAW);
+    glOK = true;
+    return true;
+  }
+
+  function showFallback(contextLost) {
+    var fb = document.getElementById("fallback");
+    document.getElementById("fallbackTitle").textContent =
+      contextLost ? "Le rendu 3D s'est interrompu" : "WebGL n'est pas disponible";
+    document.getElementById("fallbackText").textContent = contextLost
+      ? "Le contexte WebGL a été perdu (souvent un manque de mémoire graphique). Recharge le jeu pour repartir, ou joue à la version Canvas « Esquive les murs »."
+      : "Ce prototype a besoin de WebGL pour dessiner le couloir en 3D. Essaie de rouvrir le jeu, ou joue à la version Canvas « Esquive les murs ».";
+    fb.classList.add("show");
+  }
+  document.getElementById("btnReload").addEventListener("click", function () {
+    try { window.location.reload(); } catch (e) {}
+  });
+  glCanvas.addEventListener("webglcontextlost", function (ev) {
+    ev.preventDefault();
+    glOK = false;
+    showFallback(true);
+  });
+  glCanvas.addEventListener("webglcontextrestored", function () {
+    document.getElementById("fallback").classList.remove("show");
+    initGL();
+  });
+
+  // Matrice perspective × translation caméra, recalculée sans allocation.
+  var mvp = new Float32Array(16);
+  function computeMVP(camX, camY) {
+    var f = 1 / Math.tan(Math.PI / 6); // FOV vertical 60°
+    var aspect = resW / resH, near = 0.1, far = 80;
+    var nf = 1 / (near - far);
+    for (var i = 0; i < 16; i++) mvp[i] = 0;
+    mvp[0] = f / aspect;
+    mvp[5] = f;
+    mvp[10] = (far + near) * nf;
+    mvp[11] = -1;
+    mvp[14] = 2 * far * near * nf;
+    // translation caméra (-camX, -camY, 0) appliquée avant projection
+    mvp[12] = -camX * mvp[0];
+    mvp[13] = -camY * mvp[5];
+  }
+
+  function bindAttribs() {
+    gl.enableVertexAttribArray(att.aPos);
+    gl.enableVertexAttribArray(att.aUv);
+    gl.enableVertexAttribArray(att.aCol);
+    gl.vertexAttribPointer(att.aPos, 3, gl.FLOAT, false, 36, 0);
+    gl.vertexAttribPointer(att.aUv, 2, gl.FLOAT, false, 36, 12);
+    gl.vertexAttribPointer(att.aCol, 4, gl.FLOAT, false, 36, 20);
+  }
+  function drawRange(tex, start, count, uvOffU, alphaTest, floorMode, fogScale) {
+    if (count <= 0) return;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniform2f(uni.uUvOff, uvOffU || 0, 0);
+    gl.uniform1f(uni.uAlphaTest, alphaTest || 0);
+    gl.uniform1f(uni.uFloorMode, floorMode || 0);
+    gl.uniform1f(uni.uFogScale, fogScale == null ? 1 : fogScale);
+    gl.drawArrays(gl.TRIANGLES, start, count);
+    drawCalls++;
+    triCount += count / 3;
+  }
+
+  /* ---------------- Sons (WebAudio, comme la version Canvas) ---------------- */
+  var audioCtx = null, soundOn = true;
+  function initAudio() {
+    if (audioCtx) return;
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) audioCtx = new AC();
+    } catch (e) { audioCtx = null; }
+  }
+  function tone(freq, dur, type, vol, slideTo, delay) {
+    if (!soundOn || !audioCtx) return;
+    try {
+      var t0 = audioCtx.currentTime + (delay || 0);
+      var osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+      osc.type = type || "sine";
+      osc.frequency.setValueAtTime(freq, t0);
+      if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+      gain.gain.setValueAtTime(vol || 0.1, t0);
+      gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.start(t0); osc.stop(t0 + dur + 0.02);
+    } catch (e) {}
+  }
+  function sndBip(step) { tone(520 + step * 170, 0.11, "square", 0.05); }
+  function sndBravo() { [523, 659, 784, 1047].forEach(function (f, i) { tone(f, 0.22, "triangle", 0.14, null, i * 0.09); }); }
+  function sndBoum() { tone(160, 0.45, "sine", 0.30, 45); tone(90, 0.4, "triangle", 0.2, 40); }
+  function sndSwap() { tone(300, 0.30, "triangle", 0.13, 780); tone(150, 0.30, "sine", 0.08, 390); }
+  function sndLevel() { [392, 523, 659, 784].forEach(function (f, i) { tone(f, 0.26, "triangle", 0.14, null, i * 0.11); }); }
+
+  /* ---------------- État du jeu ---------------- */
+  var state = "idle"; // idle | banner | wall | verdict | leveldone | victory | gameover
+  var paused = false;
+  var demo = false;
+  var level = 1, score = 0, lives = 3, successes = 0;
+  var endless = false;
+  var hitsThisLevel = 0, totalHits = 0, totalCleared = 0, totalAttempted = 0;
+  var victoryStars = 0, victoryNotified = false;
+  var endTimer = 0, confettiTimer = 0;
+  var bannerText = "", bannerSub = "", bannerTimer = 0, bannerNext = null;
+  var wall = null;    // {zone, t, d, event, eventAt, eventT, fromZone, beepStep, demoAt}
+  var verdict = null; // {ok, timer, zone}
+  var shake = 0;
+  var head = { x: 480, y: 330, tx: 480, ty: 330, dizzy: 0 };
+  var headVx = 0; // vitesse horizontale lissée (px logiques/s), pour le robot 3D
+  var particles = [];
+  var lastZone = null;
+  var elapsed = 0;
+  var camDist = 0; // distance parcourue dans le couloir (unités 3D)
+
+  /* ================================================================
+     Mode caméra « Avec ma tête » (spec esquive-murs-camera §5-7).
+     Le natif MuseTablet détecte le visage en local (YuNet, 12 Hz) et
+     pousse des coordonnées normalisées, cx déjà en miroir : pencher
+     à sa droite fait augmenter cx, le robot va à droite. Ici :
+     calibration par médianes, validation éclair qui adapte les
+     seuils, classification en largeurs de visage avec hystérésis,
+     verdict sur la médiane des échantillons bruts des dernières
+     ~350 ms, pause douce si le visage est perdu (jamais de BOUM
+     injuste, disparaître ne valide pas « baisse-toi »).
+     Télémétrie console [esquive-face], jamais patate.send.
+     ================================================================ */
+  var faceMode = false;       // mode caméra choisi (survit à victoire/défaite pour la revanche)
+  var faceTracking = false;   // suivi natif démarré
+  var faceStatus = "";        // starting | running | stopped | error:*
+  var faceCal = null;         // {cx0, cy0, w0, h0} référence de calibration
+  var FACE_THR_DEFAULT = { left: 0.75, right: 0.75, down: 0.65 };
+  var faceThr = { left: 0.75, right: 0.75, down: 0.65 };
+  var faceZone = null;        // zone courante avec hystérésis : left|right|down|null
+  var faceSamples = [];       // anneau borné, 30 derniers échantillons reçus
+  var faceLastAt = 0;         // performance.now() du dernier échantillon (tout type)
+  var faceLastFoundAt = 0;    // idem, dernier found:true
+  var faceSmooth = null;      // {cx, cy} lissé affichage, alpha ~0,5
+  var faceLost = false, faceLostSince = 0, faceStableSince = 0, faceLostPromptShown = false;
+  var faceMsg = "", faceMsgUntil = 0;
+  var faceReturn = "start";   // après calibration : start | resume | leveldone | victory
+  var faceReturnState = "idle";
+  var calib = { collect: [], startedAt: 0, msg: "" };
+  var FACE_CHECK_STEPS = [
+    { zone: "left",  label: "Penche-toi à GAUCHE !", arrow: "left",  hold: 0.45 },
+    { zone: "right", label: "Penche-toi à DROITE !", arrow: "right", hold: 0.45 },
+    { zone: "down",  label: "BAISSE-TOI !",          arrow: "down",  hold: 0.40 }
+  ];
+  var faceCheck = { step: 0, amp: 0, holdMs: 0, stepStartedAt: 0, lastTickAt: 0 };
+  var faceStats = null;
+  var faceDriftWarnedAt = 0;
+  function faceResetStats() {
+    faceStats = { samples: 0, found: 0, inferSum: 0, inferN: 0, verdicts: 0, ok: 0 };
+  }
+  faceResetStats();
+  function faceLog(obj) {
+    try { console.log("[esquive-face] " + JSON.stringify(obj)); } catch (e) {}
+  }
+  function faceShowMsg(msg, durMs) {
+    faceMsg = msg;
+    faceMsgUntil = performance.now() + (durMs || 6000);
+  }
+  function clampNum(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }
+  function medianOf(arr) {
+    var s = arr.slice().sort(function (a, b) { return a - b; });
+    var n = s.length;
+    return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
+  }
+  function faceDxDy(cx, cy) {
+    return { dx: (cx - faceCal.cx0) / faceCal.w0, dy: (cy - faceCal.cy0) / faceCal.h0 };
+  }
+  // Classification à l'entrée (verdict, validation) : baissé d'abord si
+  // dy dépasse nettement, sinon le côté dominant, sinon centre.
+  function classifyFace(dx, dy) {
+    var sideThr = dx < 0 ? faceThr.left : faceThr.right;
+    var downOver = dy - faceThr.down;
+    var sideOver = Math.abs(dx) - sideThr;
+    if (downOver > 0 && downOver >= sideOver) return "down";
+    if (sideOver > 0) return dx < 0 ? "left" : "right";
+    if (downOver > 0) return "down";
+    return "centre";
+  }
+  function faceZoneFr(z) {
+    return z === "left" ? "gauche" : z === "right" ? "droite" :
+           z === "down" ? "bas" : "centre";
+  }
+  // Hystérésis pour la zone courante affichée : sortie à ±0,55 / +0,45
+  // (proportionnellement aux seuils adaptés si plus petits).
+  function updateFaceZone(dx, dy) {
+    var exitSide = Math.min(0.55, faceThr.left * 0.75);
+    var exitSideR = Math.min(0.55, faceThr.right * 0.75);
+    var exitDown = Math.min(0.45, faceThr.down * 0.72);
+    if (faceZone === "down" && dy > exitDown) return;
+    if (faceZone === "left" && dx < -exitSide && dy <= faceThr.down) return;
+    if (faceZone === "right" && dx > exitSideR && dy <= faceThr.down) return;
+    var z = classifyFace(dx, dy);
+    faceZone = z === "centre" ? null : z;
+  }
+
+  function patateActionAvailable() {
+    return !!(window.patate && typeof window.patate.action === "function");
+  }
+  function startFaceTracking() {
+    if (!patateActionAvailable()) return false;
+    try {
+      window.patate.action("face_tracking_start", { targetHz: 12 });
+      faceTracking = true;
+      faceStatus = "starting";
+      return true;
+    } catch (e) { return false; }
+  }
+  function stopFaceTracking() {
+    if (faceTracking && patateActionAvailable()) {
+      try { window.patate.action("face_tracking_stop", {}); } catch (e) {}
+    }
+    faceTracking = false;
+  }
+  function exitFaceMode(msg) {
+    faceMode = false;
+    faceLost = false;
+    faceLostPromptShown = false;
+    faceZone = null;
+    stopFaceTracking();
+    if (msg) faceShowMsg(msg);
+    refreshFaceOverlay();
+    updateHud();
+  }
+  function faceErrorMessage(status) {
+    if (status === "error:camera_busy") return "La caméra est occupée, réessaie dans un instant !";
+    if (status === "error:no_camera") return "Je ne trouve pas de caméra sur cette tablette !";
+    return "La caméra n'a pas démarré, joue au doigt !";
+  }
+  function handleFaceError(status) {
+    faceStatus = status;
+    faceTracking = false;
+    var wasCalibrating = state === "calibrating" || state === "facecheck";
+    faceMode = false;
+    faceLost = false;
+    faceLostPromptShown = false;
+    faceZone = null;
+    if (wasCalibrating) {
+      // Retour accueil (ou reprise tactile si une partie était en cours)
+      if (faceReturn === "resume" && (faceReturnState === "wall" ||
+          faceReturnState === "banner" || faceReturnState === "verdict")) {
+        state = faceReturnState;
+      } else {
+        state = "idle";
+        head.tx = 480; head.ty = 330;
+      }
+    }
+    // En pleine partie : on continue au doigt, le mur ne s'arrête pas.
+    faceShowMsg(faceErrorMessage(status), 8000);
+    faceLog({ event: "error", status: status, state: state });
+    refreshFaceOverlay();
+    updateHud();
+  }
+
+  /* Réception : anneau borné de 30 échantillons, lissage affichage,
+     verdict sur échantillons bruts. Défensif : tout champ absent ou
+     non numérique est ignoré sans plantage. */
+  window.__patateFace = function (s) {
+    if (!s || typeof s !== "object") return;
+    var now = performance.now();
+    faceLastAt = now;
+    if (typeof s.status === "string" && s.status) {
+      if (s.status.indexOf("error:") === 0) { handleFaceError(s.status); return; }
+      faceStatus = s.status;
+      if (s.status === "stopped") faceTracking = false;
+      if (s.status === "running") faceTracking = true;
+    }
+    var found = s.found === true &&
+      isFinite(s.cx) && isFinite(s.cy) && isFinite(s.w) && isFinite(s.h) &&
+      s.w > 0.01 && s.h > 0.01;
+    var sample = {
+      found: found,
+      cx: found ? clampNum(s.cx, 0, 1) : 0,
+      cy: found ? clampNum(s.cy, 0, 1) : 0,
+      w: found ? s.w : 0,
+      h: found ? s.h : 0,
+      score: isFinite(s.score) ? s.score : 0,
+      faces: isFinite(s.faces) ? s.faces : (found ? 1 : 0),
+      tms: isFinite(s.tms) ? s.tms : 0,
+      inferMs: isFinite(s.inferMs) ? s.inferMs : null,
+      at: now
+    };
+    faceSamples.push(sample);
+    if (faceSamples.length > 30) faceSamples.shift();
+    if (found) {
+      faceLastFoundAt = now;
+      if (!faceSmooth) faceSmooth = { cx: sample.cx, cy: sample.cy };
+      else {
+        faceSmooth.cx += (sample.cx - faceSmooth.cx) * 0.5;
+        faceSmooth.cy += (sample.cy - faceSmooth.cy) * 0.5;
+      }
+      if (faceCal) {
+        var d = faceDxDy(sample.cx, sample.cy);
+        updateFaceZone(d.dx, d.dy);
+      }
+      if (state === "calibrating" && !paused && calib.collect.length < 80) {
+        calib.collect.push(sample);
+      }
+    }
+    if (faceMode && (state === "wall" || state === "banner" || state === "verdict")) {
+      faceStats.samples++;
+      if (found) faceStats.found++;
+      if (sample.inferMs != null) {
+        faceStats.inferSum += sample.inferMs;
+        faceStats.inferN++;
+      }
+    }
+  };
+
+  function beginCalibration(ret) {
+    faceReturn = ret;
+    faceReturnState = state;
+    state = "calibrating";
+    paused = false;
+    faceLost = false;
+    faceLostPromptShown = false;
+    faceZone = null;
+    calib.collect = [];
+    calib.startedAt = performance.now();
+    calib.msg = "";
+    head.tx = 150; head.ty = 452; // robot garé en bas à gauche, ovale libre
+    refreshFaceOverlay();
+    updateHud();
+  }
+  function beginFaceMode() {
+    initAudio();
+    if (demo) demo = false;
+    if (!patateActionAvailable()) {
+      faceShowMsg("« Avec ma tête » marche sur la tablette Patate !", 8000);
+      updateHud();
+      return;
+    }
+    faceMode = true;
+    faceMsg = "";
+    faceSamples.length = 0;
+    faceSmooth = null;
+    faceLastFoundAt = 0;
+    if (!startFaceTracking()) {
+      faceMode = false;
+      faceShowMsg("La caméra n'a pas démarré, joue au doigt !", 8000);
+      updateHud();
+      return;
+    }
+    var ret = "start";
+    if (state === "wall" || state === "banner" || state === "verdict") ret = "resume";
+    else if (state === "leveldone") ret = "leveldone";
+    else if (state === "victory") ret = "victory";
+    beginCalibration(ret);
+  }
+  function cancelCalibration() {
+    var resume = faceReturn === "resume" && (faceReturnState === "wall" ||
+      faceReturnState === "banner" || faceReturnState === "verdict");
+    exitFaceMode();
+    if (resume) state = faceReturnState;
+    else { state = "idle"; head.tx = 480; head.ty = 330; }
+    refreshFaceOverlay();
+    updateHud();
+  }
+  function finishFaceCheck() {
+    refreshFaceOverlay();
+    if (faceReturn === "resume" &&
+        (faceReturnState === "wall" || faceReturnState === "banner" ||
+         faceReturnState === "verdict")) {
+      state = faceReturnState;
+      updateHud();
+    } else if (faceReturn === "leveldone") {
+      nextLevel();
+    } else {
+      startGame(faceReturn === "victory");
+    }
+    refreshFaceOverlay();
+    updateHud();
+  }
+  function evaluateCalibration(now) {
+    var c = calib.collect;
+    var cxs = [], cys = [], ws = [], hs = [], scoreSum = 0, i;
+    for (i = 0; i < c.length; i++) {
+      cxs.push(c[i].cx); cys.push(c[i].cy); ws.push(c[i].w); hs.push(c[i].h);
+      scoreSum += c[i].score;
+    }
+    var cx0 = medianOf(cxs), cy0 = medianOf(cys);
+    var w0 = medianOf(ws), h0 = medianOf(hs);
+    var scoreAvg = scoreSum / c.length;
+    var varX = 0, varY = 0;
+    for (i = 0; i < c.length; i++) {
+      varX += (c[i].cx - cx0) * (c[i].cx - cx0);
+      varY += (c[i].cy - cy0) * (c[i].cy - cy0);
+    }
+    var stdX = Math.sqrt(varX / c.length), stdY = Math.sqrt(varY / c.length);
+    var fail = "";
+    if (w0 < 0.15) fail = "Rapproche-toi un peu de Patate !";
+    else if (w0 > 0.38) fail = "Recule un peu, tu es trop près !";
+    else if (cx0 < 0.32 || cx0 > 0.68 || cy0 < 0.25 || cy0 > 0.65) {
+      fail = "Mets-toi bien en face de Patate !";
+    } else if (stdX >= 0.02 || stdY >= 0.02) fail = "Tiens-toi tranquille, comme une statue !";
+    else if (scoreAvg < 0.65) fail = "Il fait trop sombre, cherche la lumière !";
+    if (fail) {
+      calib.msg = fail;
+      calib.collect = [];
+      calib.startedAt = now;
+      tone(220, 0.18, "triangle", 0.1);
+      faceLog({ event: "calibration_retry", reason: fail,
+                cx0: r1(cx0 * 100) / 100, cy0: r1(cy0 * 100) / 100,
+                w0: r1(w0 * 100) / 100, samples: c.length });
+      return;
+    }
+    faceCal = { cx0: cx0, cy0: cy0, w0: w0, h0: h0 };
+    faceThr = { left: FACE_THR_DEFAULT.left, right: FACE_THR_DEFAULT.right,
+                down: FACE_THR_DEFAULT.down };
+    faceZone = null;
+    faceLog({ event: "calibration_ok", cx0: r1(cx0 * 1000) / 1000,
+              cy0: r1(cy0 * 1000) / 1000, w0: r1(w0 * 1000) / 1000,
+              h0: r1(h0 * 1000) / 1000, samples: c.length,
+              score: r1(scoreAvg * 100) / 100 });
+    sndLevel();
+    state = "facecheck";
+    faceCheck.step = 0;
+    faceCheck.amp = 0;
+    faceCheck.holdMs = 0;
+    faceCheck.stepStartedAt = now;
+    faceCheck.lastTickAt = now;
+    refreshFaceOverlay();
+    updateHud();
+  }
+  function tickCalibration(now) {
+    var elapsedMs = now - calib.startedAt;
+    if (elapsedMs < 1500) return;
+    if (calib.collect.length >= 10) { evaluateCalibration(now); return; }
+    if (elapsedMs >= 3000) {
+      calib.msg = now - faceLastFoundAt > 500 ?
+        "Je ne te vois pas, mets-toi en face de Patate !" :
+        "Encore un petit instant, ne bouge plus !";
+      calib.collect = [];
+      calib.startedAt = now;
+    }
+  }
+  function finishCheckStep(now) {
+    var step = FACE_CHECK_STEPS[faceCheck.step];
+    var amp = faceCheck.amp;
+    var def = FACE_THR_DEFAULT[step.zone];
+    if (amp >= 0.3 && amp < def) {
+      // Seuil adapté à 70 % de l'amplitude mesurée, borné (spec §5.4)
+      if (step.zone === "down") faceThr.down = clampNum(0.7 * amp, 0.40, 0.85);
+      else faceThr[step.zone] = clampNum(0.7 * amp, 0.45, 0.95);
+    }
+    faceLog({ event: "check_step", zone: faceZoneFr(step.zone),
+              amp: r1(amp * 100) / 100,
+              thr: r1(faceThr[step.zone] * 100) / 100 });
+    sndBip(faceCheck.step + 1);
+    faceCheck.step++;
+    faceCheck.amp = 0;
+    faceCheck.holdMs = 0;
+    faceCheck.stepStartedAt = now;
+    if (faceCheck.step >= FACE_CHECK_STEPS.length) finishFaceCheck();
+  }
+  function tickFaceCheck(now) {
+    var dtMs = Math.min(100, now - faceCheck.lastTickAt);
+    faceCheck.lastTickAt = now;
+    var step = FACE_CHECK_STEPS[faceCheck.step];
+    if (!step) return;
+    var disp = 0;
+    if (faceSmooth && faceCal && now - faceLastFoundAt <= 500) {
+      var d = faceDxDy(faceSmooth.cx, faceSmooth.cy);
+      disp = step.zone === "left" ? -d.dx : step.zone === "right" ? d.dx : d.dy;
+    }
+    if (disp > faceCheck.amp) faceCheck.amp = disp;
+    if (disp >= step.hold) faceCheck.holdMs += dtMs;
+    else faceCheck.holdMs = 0;
+    if (faceCheck.holdMs >= 600 || now - faceCheck.stepStartedAt >= 4500) {
+      finishCheckStep(now);
+    }
+  }
+  // Avant le lissage de la tête : calibration/validation, et robot qui
+  // suit dx,dy en continu (bornés ±1,2 / -0,4…1,1), interpolé par le
+  // lissage existant entre les échantillons à 12 Hz.
+  function facePreUpdate() {
+    if (!faceMode || demo || paused) return;
+    var now = performance.now();
+    if (state === "calibrating") { tickCalibration(now); return; }
+    if (state === "facecheck") tickFaceCheck(now);
+    if (!faceCal || !faceSmooth || faceLost) return;
+    if (state !== "wall" && state !== "banner" && state !== "verdict" &&
+        state !== "facecheck") return;
+    if (now - faceLastFoundAt > 500) return; // visage périmé : robot figé
+    var d = faceDxDy(faceSmooth.cx, faceSmooth.cy);
+    head.tx = clampNum(480 + clampNum(d.dx, -1.2, 1.2) * 300, 70, W - 70);
+    head.ty = clampNum(330 + clampNum(d.dy, -0.4, 1.1) * 180, 90, H - 70);
+  }
+  // Visage perdu > 500 ms en approche : couloir gelé (voir update),
+  // reprise après ~400 ms de visage stable, options après 10 s.
+  function faceLostTick() {
+    if (!faceMode || demo || !faceCal) return;
+    if (state !== "wall" && state !== "banner") return;
+    var now = performance.now();
+    if (!faceLost) {
+      if (now - faceLastFoundAt > 500) {
+        faceLost = true;
+        faceLostSince = faceLastFoundAt + 500;
+        faceStableSince = 0;
+        faceLostPromptShown = false;
+        faceLog({ event: "face_lost", level: level, wall: currentWall() });
+      } else {
+        // Recalibration proposée si la distance a beaucoup changé (w ±35 %)
+        if (now - faceDriftWarnedAt > 60000) {
+          var ws = [], i;
+          for (i = 0; i < faceSamples.length; i++) {
+            var s = faceSamples[i];
+            if (s.found && now - s.at <= 3000) ws.push(s.w);
+          }
+          if (ws.length >= 20) {
+            var wMed = medianOf(ws);
+            if (wMed < faceCal.w0 * 0.65 || wMed > faceCal.w0 * 1.35) {
+              faceDriftWarnedAt = now;
+              faceShowMsg("Tu as changé de distance ? Pause, puis Recalibrer !", 6000);
+            }
+          }
+        }
+      }
+      return;
+    }
+    if (now - faceLastFoundAt <= 200) {
+      if (!faceStableSince) faceStableSince = now;
+      else if (now - faceStableSince >= 400) {
+        faceLost = false;
+        faceLostPromptShown = false;
+        faceLog({ event: "face_back", lostMs: Math.round(now - faceLostSince) });
+        refreshFaceOverlay();
+      }
+    } else {
+      faceStableSince = 0;
+    }
+    if (faceLost && !faceLostPromptShown && now - faceLostSince > 10000) {
+      faceLostPromptShown = true;
+      refreshFaceOverlay();
+    }
+  }
+  function faceLevelSummary() {
+    if (!faceStats || (!faceStats.samples && !faceStats.verdicts)) return;
+    faceLog({
+      event: "level_summary", level: level,
+      detectionRate: faceStats.samples ?
+        r1(faceStats.found / faceStats.samples * 100) / 100 : null,
+      samples: faceStats.samples, found: faceStats.found,
+      inferMsAvg: faceStats.inferN ?
+        r1(faceStats.inferSum / faceStats.inferN) : null,
+      verdicts: faceStats.verdicts, ok: faceStats.ok,
+      thr: { left: r1(faceThr.left * 100) / 100,
+             right: r1(faceThr.right * 100) / 100,
+             down: r1(faceThr.down * 100) / 100 }
+    });
+  }
+  // Verdict caméra à l'impact : médiane dx,dy des échantillons found
+  // des dernières ~350 ms. < 2 valides : null (pause, pas de BOUM).
+  function faceVerdict(needZone) {
+    var now = performance.now();
+    var dxs = [], dys = [], inferSum = 0, inferN = 0, i;
+    for (i = 0; i < faceSamples.length; i++) {
+      var s = faceSamples[i];
+      if (!s.found || now - s.at > 350) continue;
+      var d = faceDxDy(s.cx, s.cy);
+      dxs.push(d.dx); dys.push(d.dy);
+      if (s.inferMs != null) { inferSum += s.inferMs; inferN++; }
+    }
+    if (dxs.length < 2 || !faceCal) return null;
+    var dx = medianOf(dxs), dy = medianOf(dys);
+    var got = classifyFace(dx, dy);
+    var ok = got === needZone;
+    faceStats.verdicts++;
+    if (ok) faceStats.ok++;
+    faceLog({
+      event: "verdict", level: level, wall: currentWall(),
+      need: faceZoneFr(needZone), got: faceZoneFr(got),
+      dx: r1(dx * 100) / 100, dy: r1(dy * 100) / 100, ok: ok,
+      samples: dxs.length,
+      inferMs: inferN ? r1(inferSum / inferN) : null
+    });
+    return ok;
+  }
+
+  /* ---------------- Télémétrie FPS (identique à la version Canvas) ----------------
+     Ligne console [esquive-fps] toutes les 5 s de jeu actif + résumés aux
+     événements ; jamais window.patate.send ici. Images > 250 ms comptées à part. */
+  var tele = {
+    startAt: 0, lastLogAt: 0, wonEmitted: false, lostEmitted: false,
+    winFrames: 0, winMs: 0, winWorst: 0, winLong: 0,
+    lvlFrames: 0, lvlMs: 0, lvlWorst: 0, lvlLong: 0,
+    gameFrames: 0, gameMs: 0, gameWorst: 0, gameLong: 0
+  };
+  function r1(x) { return Math.round(x * 10) / 10; }
+  function teleMode() { return demo ? "demo" : faceMode ? "camera" : "jeu"; }
+  function wallsForLevel() { return LEVEL_WALLS[level - 1]; }
+  function currentWall() {
+    var total = wallsForLevel(), mur = successes;
+    if (state === "wall" || state === "banner" || (state === "verdict" && verdict && !verdict.ok)) {
+      mur = Math.min(total, successes + 1);
+    }
+    return mur;
+  }
+  function teleActive() {
+    return !paused && (state === "banner" || state === "wall" || state === "verdict");
+  }
+  function avgFps(frames, ms) { return ms > 0 ? r1(frames * 1000 / ms) : r1(fpsEma || 0); }
+  function teleSnapshot() {
+    return {
+      t: tele.startAt ? r1((performance.now() - tele.startAt) / 1000) : 0,
+      mode: teleMode(),
+      level: level,
+      theme: LEVELS[level - 1].name,
+      wall: currentWall(),
+      walls: wallsForLevel(),
+      fps: r1(fpsEma || 0),
+      fpsAvg5s: avgFps(tele.winFrames, tele.winMs),
+      fpsAvgLevel: avgFps(tele.lvlFrames, tele.lvlMs),
+      worstMs5s: r1(tele.winWorst),
+      worstMsLevel: r1(tele.lvlWorst),
+      lives: lives,
+      score: score,
+      longFrames5s: tele.winLong,
+      longFramesLevel: tele.lvlLong,
+      renderer: "webgl",
+      resolution: resW + "x" + resH,
+      triangles: triCount,
+      drawCalls: drawCalls
+    };
+  }
+  function teleLog(obj) {
+    try { console.log("[esquive-fps] " + JSON.stringify(obj)); } catch (e) {}
+  }
+  function telePublish(obj) {
+    try {
+      if (window.patate && typeof window.patate.setState === "function") {
+        window.patate.setState(obj);
+      }
+    } catch (e) {}
+  }
+  function teleEvent(name, extra) {
+    var obj = { event: name }, snap = teleSnapshot(), k;
+    for (k in snap) obj[k] = snap[k];
+    if (extra) for (k in extra) obj[k] = extra[k];
+    teleLog(obj);
+    return obj;
+  }
+  function teleResetWindow() { tele.winFrames = 0; tele.winMs = 0; tele.winWorst = 0; tele.winLong = 0; }
+  function teleResetLevel() {
+    tele.lvlFrames = 0; tele.lvlMs = 0; tele.lvlWorst = 0; tele.lvlLong = 0;
+    faceResetStats();
+  }
+  function teleStartSession() {
+    var now = performance.now();
+    tele.startAt = now; tele.lastLogAt = now;
+    tele.wonEmitted = false; tele.lostEmitted = false;
+    teleResetWindow(); teleResetLevel();
+    tele.gameFrames = 0; tele.gameMs = 0; tele.gameWorst = 0; tele.gameLong = 0;
+    teleEvent("start", {});
+  }
+  function teleLevelEnd() {
+    faceLevelSummary();
+    teleEvent("level_end", {
+      fpsAvg: avgFps(tele.lvlFrames, tele.lvlMs),
+      worstMs: r1(tele.lvlWorst),
+      hits: hitsThisLevel,
+      stars: levelStars()
+    });
+  }
+  function teleFrame(rawDtMs, now) {
+    if (!teleActive()) { tele.lastLogAt += rawDtMs; return; }
+    if (rawDtMs > 250) {
+      tele.winLong++; tele.lvlLong++; tele.gameLong++;
+    } else if (rawDtMs > 0) {
+      tele.winFrames++; tele.winMs += rawDtMs;
+      if (rawDtMs > tele.winWorst) tele.winWorst = rawDtMs;
+      tele.lvlFrames++; tele.lvlMs += rawDtMs;
+      if (rawDtMs > tele.lvlWorst) tele.lvlWorst = rawDtMs;
+      tele.gameFrames++; tele.gameMs += rawDtMs;
+      if (rawDtMs > tele.gameWorst) tele.gameWorst = rawDtMs;
+    } else {
+      return;
+    }
+    if (now - tele.lastLogAt >= 5000) {
+      tele.lastLogAt = now;
+      var snap = teleSnapshot();
+      teleLog(snap);
+      telePublish(snap);
+      teleResetWindow();
+    }
+  }
+
+  /* ---------------- HUD DOM ---------------- */
+  var elScore = document.getElementById("score");
+  var elLives = document.getElementById("lives");
+  var elLevel = document.getElementById("levelLabel");
+  var elDots = document.getElementById("dots");
+  var elFps = document.getElementById("fps");
+  var elStats = document.getElementById("stats");
+  var btnStart = document.getElementById("btnStart");
+  var btnFace = document.getElementById("btnFace");
+  var btnDemo = document.getElementById("btnDemo");
+  var elFaceOverlay = document.getElementById("faceOverlay");
+  var btnFaceSkip = document.getElementById("btnFaceSkip");
+  var btnFaceRecalib = document.getElementById("btnFaceRecalib");
+  var btnFaceTouch = document.getElementById("btnFaceTouch");
+  var btnFaceCancel = document.getElementById("btnFaceCancel");
+  // Boutons caméra selon la phase : calibration (Annuler), validation
+  // éclair (Jouer directement / Annuler), visage perdu > 10 s ou pause
+  // en mode caméra (Recalibrer / Continuer au doigt).
+  function refreshFaceOverlay() {
+    if (!elFaceOverlay) return;
+    var show = false, skip = false, recalib = false, touch = false, cancel = false;
+    if (state === "calibrating") { show = true; cancel = true; }
+    else if (state === "facecheck") { show = true; skip = true; cancel = true; }
+    else if (faceMode && faceLost && faceLostPromptShown &&
+             (state === "wall" || state === "banner")) {
+      show = true; recalib = true; touch = true;
+    } else if (faceMode && paused &&
+               (state === "wall" || state === "banner" || state === "verdict")) {
+      show = true; recalib = true; touch = true;
+    }
+    elFaceOverlay.hidden = !show;
+    btnFaceSkip.style.display = skip ? "" : "none";
+    btnFaceRecalib.style.display = recalib ? "" : "none";
+    btnFaceTouch.style.display = touch ? "" : "none";
+    btnFaceCancel.style.display = cancel ? "" : "none";
+  }
+  var elOverlay = document.getElementById("overlay");
+  var btnNext = document.getElementById("btnNext");
+  var btnReplay = document.getElementById("btnReplay");
+  var btnEndless = document.getElementById("btnEndless");
+  var levelBtns = Array.prototype.slice.call(document.querySelectorAll("#levels button"));
+  var resBtns = Array.prototype.slice.call(document.querySelectorAll("#resSel button"));
+
+  function fmt(n) { return String(n).replace(".", ","); }
+  function updateHud() {
+    elScore.textContent = "⭐ " + score;
+    var hearts = "";
+    for (var i = 0; i < 3; i++) hearts += i < lives ? "❤" : '<span class="lost">❤</span>';
+    elLives.innerHTML = hearts;
+    var total = wallsForLevel();
+    elLevel.textContent = (endless ? "Mode infini" : "Niveau " + level) +
+      " · " + LEVELS[level - 1].name + " · Mur " + currentWall() + "/" + total;
+    var dots = "";
+    for (var d = 0; d < total; d++) dots += d < successes ? "●" : '<span class="off">●</span>';
+    elDots.innerHTML = dots;
+    levelBtns.forEach(function (b) {
+      b.classList.toggle("active", parseInt(b.getAttribute("data-level"), 10) === level);
+    });
+    var showOverlay = state === "leveldone" || state === "victory";
+    elOverlay.hidden = !showOverlay;
+    btnNext.style.display = state === "leveldone" ? "" : "none";
+    btnReplay.style.display = state === "victory" ? "" : "none";
+    btnEndless.style.display = state === "victory" ? "" : "none";
+    if (state === "calibrating" || state === "facecheck") {
+      btnStart.textContent = "📷 Calibration…"; btnStart.classList.remove("pause");
+    } else if (state === "idle" || state === "gameover") {
+      btnStart.textContent = "▶ Commencer"; btnStart.classList.remove("pause");
+    } else if (state === "leveldone") {
+      btnStart.textContent = "▶ Niveau suivant"; btnStart.classList.remove("pause");
+    } else if (state === "victory") {
+      btnStart.textContent = "↻ Rejouer"; btnStart.classList.remove("pause");
+    } else if (paused) {
+      btnStart.textContent = "▶ Reprendre"; btnStart.classList.remove("pause");
+    } else {
+      btnStart.textContent = "⏸ Pause"; btnStart.classList.add("pause");
+    }
+    btnDemo.classList.toggle("on", demo);
+    btnDemo.textContent = demo ? "Démo auto : OUI" : "Démo auto";
+    btnFace.classList.toggle("on", faceMode);
+    btnFace.textContent = faceMode ? "📷 Tête : OUI" : "📷 Avec ma tête";
+    refreshFaceOverlay();
+  }
+  function updateStats() {
+    elStats.textContent = "Prototype WebGL " + resW + "×" + resH +
+      " : couloir 3D texturé par le GPU, aucune couture" +
+      (triCount ? " · " + triCount + " triangles · " + drawCalls + " draw calls" : "") + ".";
+  }
+
+  function spawnConfetti(x, y, count) {
+    var colors = ["#ffd93b", "#ff5d8f", "#6be3ff", "#7dffb0", "#c77dff", "#ffffff"];
+    for (var i = 0; i < (count || 70) && particles.length < 130; i++) {
+      particles.push({
+        x: x, y: y,
+        vx: (Math.random() - 0.5) * 560, vy: -Math.random() * 430 - 90,
+        w: 7 + Math.random() * 8, h: 5 + Math.random() * 6,
+        rot: Math.random() * 6.28, vr: (Math.random() - 0.5) * 14,
+        color: colors[i % colors.length], life: 1.15 + Math.random() * 0.5
+      });
+    }
+  }
+
+  /* ---------------- Déroulement ---------------- */
+  function wallDuration() {
+    var dur = LEVELS[level - 1].duration / 1000;
+    if (level === 5 && score >= 3000) dur *= 0.92;
+    return dur;
+  }
+  var EVENT_CHANCES = [
+    null,
+    { swap: 0.25, feint: 0.15 },
+    { swap: 0.30, feint: 0.18 },
+    { swap: 0.35, feint: 0.22 },
+    { swap: 0.40, feint: 0.25 }
+  ];
+  function nextWall() {
+    var key;
+    do { key = ZONE_KEYS[Math.floor(Math.random() * ZONE_KEYS.length)]; }
+    while (key === lastZone && Math.random() < 0.75);
+    lastZone = key;
+    var event = null, eventAt = 0;
+    var chances = EVENT_CHANCES[level - 1];
+    if (chances && key !== "down") {
+      var roll = Math.random();
+      if (roll < chances.swap) event = "swap";
+      else if (roll < chances.swap + chances.feint) event = "feint";
+      if (event) {
+        var dur = wallDuration();
+        eventAt = Math.min((0.45 + Math.random() * 0.15) * dur, dur - 1.2);
+      }
+    }
+    wall = {
+      zone: key, t: 0, d: D_FAR,
+      event: event, eventAt: eventAt, eventT: -1, fromZone: null,
+      beepStep: 0, demoAt: elapsed + 0.38
+    };
+    state = "wall";
+    sndBip(0);
+    updateHud();
+  }
+  function showBanner(text, sub, dur, next) {
+    bannerText = text; bannerSub = sub; bannerTimer = dur; bannerNext = next;
+    state = "banner";
+  }
+  function startGame(fromLevel1) {
+    if (fromLevel1) level = 1;
+    score = 0; lives = 3; successes = 0;
+    hitsThisLevel = 0; totalHits = 0; totalCleared = 0; totalAttempted = 0;
+    endless = false; victoryStars = 0; victoryNotified = false;
+    paused = false;
+    faceLost = false; faceLostPromptShown = false;
+    if (faceMode && !faceTracking) startFaceTracking(); // revanche caméra
+    head.tx = 480; head.ty = 330; head.dizzy = 0;
+    particles.length = 0;
+    teleStartSession();
+    showBanner("PRÊTE ?", "Va du côté libre du mur !", 1.15, nextWall);
+    updateHud();
+  }
+  function setLevel(n) {
+    level = Math.max(1, Math.min(5, n));
+    successes = 0;
+    hitsThisLevel = 0;
+    endless = false;
+    teleResetLevel();
+    if (state === "leveldone" || state === "victory") {
+      state = "idle";
+      paused = false;
+      if (faceMode) exitFaceMode(); // retour accueil : caméra éteinte
+      head.tx = 480; head.ty = 330;
+    } else if (state !== "idle" && state !== "gameover") {
+      paused = false;
+      showBanner("NIVEAU " + level, LEVELS[level - 1].name + " !", 1.1, nextWall);
+    }
+    updateHud();
+  }
+  function impact() {
+    var ok;
+    if (faceMode && !demo) {
+      // Verdict caméra sur l'ouverture finale (après bascule éventuelle)
+      ok = faceVerdict(wall.zone);
+      if (ok === null) {
+        // Moins de 2 échantillons valides : pause douce, mur repoussé,
+        // jamais un BOUM — et disparaître ne valide pas « baisse-toi ».
+        faceLost = true;
+        faceLostSince = performance.now();
+        faceStableSince = 0;
+        faceLostPromptShown = false;
+        wall.t = Math.max(0, wall.t - 0.8);
+        wall.d = D_FAR - ((D_FAR - D_NEAR) / wallDuration()) * wall.t;
+        faceLog({ event: "verdict_deferred", level: level, wall: currentWall(),
+                  need: faceZoneFr(wall.zone) });
+        refreshFaceOverlay();
+        return;
+      }
+    } else {
+      ok = isSafe(wall.zone);
+    }
+    verdict = { ok: ok, timer: 1.15, zone: wall.zone };
+    state = "verdict";
+    totalAttempted++;
+    if (ok) {
+      score += 100;
+      successes++;
+      totalCleared++;
+      spawnConfetti(head.x, head.y - 40);
+      sndBravo();
+    } else {
+      lives--;
+      hitsThisLevel++;
+      totalHits++;
+      shake = 1;
+      head.dizzy = 1.1;
+      sndBoum();
+    }
+    wall = null;
+    updateHud();
+  }
+  function levelStars() { return Math.max(1, 3 - hitsThisLevel); }
+  function gameStars() { return totalHits === 0 ? 3 : totalHits <= 3 ? 2 : 1; }
+  function enterLevelDone() {
+    teleLevelEnd();
+    state = "leveldone";
+    endTimer = 1.7;
+    head.tx = 480; head.ty = 372; head.dizzy = 0;
+    spawnConfetti(480, 210, 60);
+    sndLevel();
+    updateHud();
+  }
+  function enterVictory() {
+    stopFaceTracking(); // caméra éteinte à la victoire (revanche : redémarrée)
+    state = "victory";
+    victoryStars = gameStars();
+    if (!tele.wonEmitted) {
+      tele.wonEmitted = true;
+      teleLevelEnd();
+      teleEvent("game_won", {
+        fpsAvg: avgFps(tele.gameFrames, tele.gameMs),
+        worstMs: r1(tele.gameWorst),
+        stars: victoryStars,
+        hits: totalHits
+      });
+    }
+    confettiTimer = 0;
+    head.tx = 628; head.ty = 332; head.dizzy = 0;
+    spawnConfetti(330, 190, 70);
+    spawnConfetti(640, 190, 70);
+    sndLevel();
+    sndBravo();
+    updateHud();
+    if (!victoryNotified) {
+      victoryNotified = true;
+      try {
+        if (window.patate) {
+          if (typeof window.patate.action === "function") {
+            window.patate.action("game_won", {
+              game: "patate_esquive_webgl", won: true,
+              score: score, stars: victoryStars, lives: lives
+            });
+          }
+          if (typeof window.patate.send === "function") {
+            window.patate.send("Bravo ! Tu as esquivé tous les murs !");
+          }
+        }
+      } catch (e) {}
+    }
+  }
+  function nextLevel() {
+    if (state !== "leveldone") return;
+    if (lives < 3) lives++;
+    level++;
+    successes = 0;
+    hitsThisLevel = 0;
+    teleResetLevel();
+    paused = false;
+    faceLost = false; faceLostPromptShown = false;
+    if (faceMode && !faceTracking) startFaceTracking();
+    head.tx = 480; head.ty = 330;
+    sndLevel();
+    showBanner("NIVEAU " + level + " !",
+      LEVELS[level - 1].name + (level === 2 ? " — attention, ça peut basculer !" : " — ça accélère !"),
+      1.5, nextWall);
+    updateHud();
+  }
+  function startEndless() {
+    if (state !== "victory") return;
+    endless = true;
+    level = 5;
+    successes = 0;
+    hitsThisLevel = 0;
+    teleResetLevel();
+    paused = false;
+    faceLost = false; faceLostPromptShown = false;
+    if (faceMode && !faceTracking) startFaceTracking();
+    head.tx = 480; head.ty = 330;
+    sndLevel();
+    showBanner("MODE INFINI !", "Encore plus vite, championne !", 1.5, nextWall);
+    updateHud();
+  }
+  function afterVerdict() {
+    if (lives <= 0) {
+      if (!tele.lostEmitted) {
+        tele.lostEmitted = true;
+        teleEvent("game_lost", {
+          fpsAvg: avgFps(tele.gameFrames, tele.gameMs),
+          worstMs: r1(tele.gameWorst),
+          hits: totalHits
+        });
+      }
+      faceLevelSummary();
+      stopFaceTracking(); // caméra éteinte à la défaite
+      state = "gameover";
+      updateHud();
+      return;
+    }
+    if (verdict.ok && successes >= wallsForLevel()) {
+      if (endless) {
+        teleLevelEnd();
+        successes = 0;
+        hitsThisLevel = 0;
+        teleResetLevel();
+        sndLevel();
+        showBanner("CHAMPIONNE !", "Encore plus vite !", 1.5, nextWall);
+        updateHud();
+      } else if (level < 5) {
+        enterLevelDone();
+      } else {
+        enterVictory();
+      }
+      return;
+    }
+    nextWall();
+  }
+
+  function update(dt) {
+    elapsed += dt;
+    facePreUpdate();
+    var k = Math.min(1, dt * 11);
+    var prevHeadX = head.x;
+    head.x += (head.tx - head.x) * k;
+    head.y += (head.ty - head.y) * k;
+    if (dt > 0) headVx += ((head.x - prevHeadX) / dt - headVx) * Math.min(1, dt * 10);
+    if (head.dizzy > 0) head.dizzy -= dt;
+    if (shake > 0) shake = Math.max(0, shake - dt * 2.4);
+    for (var i = particles.length - 1; i >= 0; i--) {
+      var pt = particles[i];
+      pt.life -= dt;
+      if (pt.life <= 0) { particles.splice(i, 1); continue; }
+      pt.vy += 760 * dt;
+      pt.x += pt.vx * dt; pt.y += pt.vy * dt;
+      pt.rot += pt.vr * dt;
+    }
+    if (paused) return;
+    faceLostTick();
+    // Visage perdu en approche : couloir et mur gelés jusqu'au retour
+    // stable du visage (ou choix Recalibrer / Continuer au doigt).
+    if (faceMode && faceLost && (state === "wall" || state === "banner")) return;
+
+    // Le couloir avance : pendant l'approche, camDist progresse exactement
+    // de la distance du mur (D_FAR -> D_NEAR) sur sa durée, donc textures,
+    // décor et mur se rapprochent au même rythme.
+    if (state === "wall" && wall) {
+      camDist += ((D_FAR - D_NEAR) / wallDuration()) * dt;
+    } else if (state === "banner" || state === "verdict" ||
+               state === "leveldone" || state === "victory") {
+      camDist += dt * 0.9;
+    } else {
+      camDist += dt * 0.25;
+    }
+
+    if (state === "banner") {
+      bannerTimer -= dt;
+      if (bannerTimer <= 0 && bannerNext) { var n = bannerNext; bannerNext = null; n(); }
+    } else if (state === "wall" && wall) {
+      wall.t += dt;
+      wall.d = D_FAR - ((D_FAR - D_NEAR) / wallDuration()) * wall.t;
+      var p = Math.max(0, Math.min(1, (D_FAR - wall.d) / (D_FAR - D_NEAR)));
+      var step = Math.floor(p * 4);
+      if (step > wall.beepStep && step < 4) { wall.beepStep = step; sndBip(step); }
+      if (wall.event && wall.eventT < 0 && wall.t >= wall.eventAt) {
+        wall.eventT = 0;
+        if (wall.event === "swap") {
+          wall.fromZone = wall.zone;
+          wall.zone = wall.zone === "left" ? "right" : "left";
+          lastZone = wall.zone;
+          sndSwap();
+          if (demo) wall.demoAt = elapsed + 0.25;
+        }
+      }
+      if (wall.eventT >= 0) wall.eventT += dt;
+      if (demo && elapsed >= wall.demoAt) {
+        var z = ZONES[wall.zone];
+        head.tx = z.cx; head.ty = z.cy;
+      }
+      if (wall.d <= D_NEAR) impact();
+    } else if (state === "verdict" && verdict) {
+      verdict.timer -= dt;
+      if (verdict.timer <= 0) afterVerdict();
+    } else if (state === "leveldone") {
+      if (demo) {
+        endTimer -= dt;
+        if (endTimer <= 0) nextLevel();
+      }
+    } else if (state === "victory") {
+      confettiTimer -= dt;
+      if (confettiTimer <= 0) {
+        confettiTimer = 0.75;
+        spawnConfetti(140 + Math.random() * 680, 150, 26);
+      }
+    }
+  }
+
+  /* ================================================================
+     Rendu WebGL par monde : couloir texturé (Bonbons, Château),
+     mondes ouverts (Océan et Désert : fond dégradé tronqué sous
+     l'horizon + nappe de sable large, sans murs ni plafond),
+     espace (étoiles, planètes, tunnel hologramme). Décor 3D avant
+     le mur, halos/tunnel additifs après le mur (profondeur testée),
+     tête Patate, puis trophée/étoiles 3D aux écrans de fin.
+     ================================================================ */
+  var FLOOR_MODES = [1, 0, 0, 0, 0]; // détail shader : chocolat seul, autres sols en texture
+  var blockWriter = new QuadWriter(blockVerts);
+  var decorWriter = new QuadWriter(decorVerts);
+
+  function renderGL() {
+    drawCalls = 0; triCount = 0;
+    if (!glOK) return;
+    var theme = themeTex[level - 1];
+    gl.viewport(0, 0, resW, resH);
+    gl.clearColor(theme.fog[0], theme.fog[1], theme.fog[2], 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
+
+    // Caméra fixe, balancement très discret + tremblement au BOUM
+    var camX = Math.sin(elapsed * 0.5) * 0.03;
+    var camY = Math.cos(elapsed * 0.42) * 0.02;
+    if (shake > 0) {
+      camX += (Math.random() - 0.5) * shake * 0.12;
+      camY += (Math.random() - 0.5) * shake * 0.12;
+    }
+    computeMVP(camX, camY);
+    gl.uniformMatrix4fv(uni.uMVP, false, mvp);
+    gl.uniformMatrix4fv(uni.uModel, false, IDENTITY_MAT);
+    gl.uniform3f(uni.uFogColor, theme.fog[0], theme.fog[1], theme.fog[2]);
+
+    if (level === 2 || level === 3) {
+      // Monde ouvert : fond dégradé (eau ou ciel) puis nappe de
+      // sable large, sans murs ni plafond
+      gl.bindBuffer(gl.ARRAY_BUFFER, bgBuf);
+      bindAttribs();
+      gl.depthMask(false);
+      var bgRange = level === 2 ? bgRanges.sea : bgRanges.sky;
+      drawRange(whiteTex, bgRange[0], bgRange[1], 0, 0, 0, 0);
+      gl.depthMask(true);
+      gl.bindBuffer(gl.ARRAY_BUFFER, corridorBuf);
+      bindAttribs();
+      drawRange(theme.floor, corridorRanges.wideFloor[0],
+                corridorRanges.wideFloor[1], camDist / 4.4, 0, FLOOR_MODES[level - 1], 1);
+    } else if (level === 4) {
+      // Espace : étoiles, planètes et anneau, aucune paroi pleine
+      gl.bindBuffer(gl.ARRAY_BUFFER, bgBuf);
+      bindAttribs();
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      drawRange(whiteTex, bgRanges.stars[0], bgRanges.stars[1], 0, 0, 0, 0);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+      drawRange(whiteTex, bgRanges.planets[0], bgRanges.planets[1], 0, 0, 0, 0);
+      gl.enable(gl.BLEND);
+      gl.depthMask(false);
+      drawRange(whiteTex, bgRanges.ring[0], bgRanges.ring[1], 0, 0, 0, 0);
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    } else {
+      // Couloir : défilement par offset UV (tuile paroi 3,2 ; sol/plafond 4,4)
+      gl.bindBuffer(gl.ARRAY_BUFFER, corridorBuf);
+      bindAttribs();
+      drawRange(theme.wall, corridorRanges.walls[0], corridorRanges.walls[1], camDist / 3.2, 0);
+      drawRange(theme.floor, corridorRanges.floor[0], corridorRanges.floor[1],
+                camDist / 4.4, 0, FLOOR_MODES[level - 1], 1);
+      drawRange(theme.ceil, corridorRanges.ceil[0], corridorRanges.ceil[1], camDist / 4.4, 0);
+    }
+
+    buildDecor(theme);
+    drawDecorRanges(decorPre);
+    buildWall(theme);
+    drawDecorRanges(decorPost);
+    drawRobot(camX, camY);
+    drawRewards();
+  }
+
+  /* ================================================================
+     Monde Bonbons : décor en vraie 3D, aucun billboard.
+     Sucettes plantées debout au sol sur les côtés : bâton cylindre
+     blanc, tête en disque épais chanfreiné (tranche colorée, face
+     avant à texture spirale), légèrement tournée vers le centre.
+     Smarties : piles de lentilles épaisses colorées brillantes,
+     empilées avec léger décalage et inclinaison, une tombée au pied.
+     Éclairage Lambert cuit dans les couleurs de sommets, ombres au
+     sol, fondu en profondeur ; visible entre le robot et le mur,
+     effacé avant le plan du robot. Géométrie fusionnée réécrite chaque
+     image dans le buffer préalloué, aucune allocation par image.
+     Densité doublée : une sucette ou une pile tous les 1,75 unités.
+     ================================================================ */
+  var LOLLIPOP_RGB = LOLLIPOPS.map(function (lp) {
+    var base = hexRgb(lp[0]);
+    return {
+      base: base, dark: hexRgb(lp[1]), tilt: lp[2],
+      bevel: [base[0] * 0.65 + 0.35, base[1] * 0.65 + 0.35, base[2] * 0.65 + 0.35],
+      backBevel: [base[0] * 0.85, base[1] * 0.85, base[2] * 0.85]
+    };
+  });
+  var lolliFrame = { hx: 0, hy: 0, hz: 0, yaw: 0, tilt: 0, lp: null };
+  var COS10 = [], SIN10 = [], COS6 = [], SIN6 = [];
+  (function () {
+    var i, a;
+    for (i = 0; i < 10; i++) { a = i * Math.PI / 5; COS10.push(Math.cos(a)); SIN10.push(Math.sin(a)); }
+    for (i = 0; i < 6; i++) { a = i * Math.PI / 3; COS6.push(Math.cos(a)); SIN6.push(Math.sin(a)); }
+  })();
+  var SMARTIE_OFF_X = [0, -0.03, 0.025, -0.02, 0.03, -0.015];
+  var SMARTIE_OFF_Z = [0, 0.02, -0.015, 0.025, -0.02, 0.01];
+  var SMARTIE_TILT = [-0.05, 0.06, -0.04, 0.05, -0.06, 0.03];
+  var scratchPos = new Float32Array(40 * 3); // anneaux sucette / bord Smartie
+  var scratchCos = new Float32Array(10), scratchSin = new Float32Array(10);
+
+  function shadeOf(nx, ny, nz, ambient) {
+    var d = nx * LIGHT_DIR[0] + ny * LIGHT_DIR[1] + nz * LIGHT_DIR[2];
+    return ambient + (1 - ambient) * Math.max(0, d);
+  }
+
+  // Lentille Smartie fermée : éventail du dessus bombé + éventail du
+  // dessous, bord commun. 10 segments, 20 triangles, normales lissées.
+  function writeSmartie(w, cx, cy, cz, r, ry, pal, rot, tilt, alpha) {
+    var cosT = Math.cos(tilt), sinT = Math.sin(tilt);
+    var cosR = Math.cos(rot), sinR = Math.sin(rot);
+    var i, j, ca, sa;
+    for (i = 0; i < 10; i++) {
+      ca = COS10[i] * cosR - SIN10[i] * sinR;
+      sa = COS10[i] * sinR + SIN10[i] * cosR;
+      scratchCos[i] = ca; scratchSin[i] = sa;
+      var lx = r * ca;
+      scratchPos[i * 3] = cx + lx * cosT;
+      scratchPos[i * 3 + 1] = cy + lx * sinT;
+      scratchPos[i * 3 + 2] = cz + r * sa;
+    }
+    var base = pal[0], dark = pal[1], light = pal[2];
+    // Dessous d'abord (il s'écrit en profondeur, le dessus passe par-dessus)
+    var botX = cx + ry * sinT, botY = cy - ry * cosT;
+    var shBot = shadeOf(sinT, -cosT, 0, 0.58);
+    for (i = 0; i < 10; i++) {
+      j = (i + 1) % 10;
+      w.vert(botX, botY, cz, 0, 0, dark[0] * shBot, dark[1] * shBot, dark[2] * shBot, alpha);
+      var shB = shadeOf(scratchCos[j] * 0.894, -0.447, scratchSin[j] * 0.894, 0.58) * 0.88;
+      w.vert(scratchPos[j * 3], scratchPos[j * 3 + 1], scratchPos[j * 3 + 2], 0, 0,
+             base[0] * shB, base[1] * shB, base[2] * shB, alpha);
+      var shB2 = shadeOf(scratchCos[i] * 0.894, -0.447, scratchSin[i] * 0.894, 0.58) * 0.88;
+      w.vert(scratchPos[i * 3], scratchPos[i * 3 + 1], scratchPos[i * 3 + 2], 0, 0,
+             base[0] * shB2, base[1] * shB2, base[2] * shB2, alpha);
+    }
+    // Dessus : centre clair (reflet), bord éclairé en Lambert
+    var topX = cx - ry * sinT, topY = cy + ry * cosT;
+    var shTop = shadeOf(-sinT, cosT, 0, 0.55);
+    var cr = (base[0] + light[0]) * 0.5 * shTop;
+    var cg = (base[1] + light[1]) * 0.5 * shTop;
+    var cb = (base[2] + light[2]) * 0.5 * shTop;
+    for (i = 0; i < 10; i++) {
+      j = (i + 1) % 10;
+      w.vert(topX, topY, cz, 0, 0, cr, cg, cb, alpha);
+      var sh1 = shadeOf(scratchCos[i] * 0.894, 0.447, scratchSin[i] * 0.894, 0.55);
+      w.vert(scratchPos[i * 3], scratchPos[i * 3 + 1], scratchPos[i * 3 + 2], 0, 0,
+             base[0] * sh1, base[1] * sh1, base[2] * sh1, alpha);
+      var sh2 = shadeOf(scratchCos[j] * 0.894, 0.447, scratchSin[j] * 0.894, 0.55);
+      w.vert(scratchPos[j * 3], scratchPos[j * 3 + 1], scratchPos[j * 3 + 2], 0, 0,
+             base[0] * sh2, base[1] * sh2, base[2] * sh2, alpha);
+    }
+  }
+
+  // Anneaux de la tête de sucette : [rayon, z] face avant, tranche, dos.
+  var LOLLI_RINGS = [[0.276, 0.065], [0.30, 0.028], [0.30, -0.028], [0.276, -0.065]];
+  function lolliHeadFrame(x, z, variant) {
+    var f = lolliFrame, lp = LOLLIPOP_RGB[variant];
+    f.hx = x; f.hy = FLOOR_Y + 0.80; f.hz = z;
+    f.yaw = x < 0 ? 0.22 : -0.22; f.tilt = lp.tilt; f.lp = lp;
+    return f;
+  }
+  // Point local de la tête -> monde, écrit dans scratchPos[slot]
+  function lolliPoint(f, slot, lx, ly, lz) {
+    var cosT = Math.cos(f.tilt), sinT = Math.sin(f.tilt);
+    var x1 = lx * cosT - ly * sinT, y1 = lx * sinT + ly * cosT;
+    var cosY = Math.cos(f.yaw), sinY = Math.sin(f.yaw);
+    scratchPos[slot * 3] = f.hx + x1 * cosY + lz * sinY;
+    scratchPos[slot * 3 + 1] = f.hy + y1;
+    scratchPos[slot * 3 + 2] = f.hz - x1 * sinY + lz * cosY;
+  }
+  function lolliShade(f, nx, ny, nz, ambient) {
+    var cosT = Math.cos(f.tilt), sinT = Math.sin(f.tilt);
+    var x1 = nx * cosT - ny * sinT, y1 = nx * sinT + ny * cosT;
+    var cosY = Math.cos(f.yaw), sinY = Math.sin(f.yaw);
+    return shadeOf(x1 * cosY + nz * sinY, y1, -x1 * sinY + nz * cosY, ambient);
+  }
+  function writeLollipopSolid(w, x, z, variant, alpha) {
+    var f = lolliHeadFrame(x, z, variant);
+    var i, j, ring, band;
+    // Bâton cylindre blanc planté au sol, jusqu'au centre de la tête
+    for (i = 0; i < 6; i++) {
+      j = (i + 1) % 6;
+      var sh1 = shadeOf(COS6[i], 0, SIN6[i], 0.68);
+      var sh2 = shadeOf(COS6[j], 0, SIN6[j], 0.68);
+      var ax = x + 0.035 * COS6[i], az = z + 0.035 * SIN6[i];
+      var bx = x + 0.035 * COS6[j], bz = z + 0.035 * SIN6[j];
+      w.vert(ax, FLOOR_Y, az, 0, 0, 0.96 * sh1, 0.97 * sh1, sh1, alpha);
+      w.vert(bx, FLOOR_Y, bz, 0, 0, 0.96 * sh2, 0.97 * sh2, sh2, alpha);
+      w.vert(bx, f.hy, bz, 0, 0, 0.96 * sh2, 0.97 * sh2, sh2, alpha);
+      w.vert(ax, FLOOR_Y, az, 0, 0, 0.96 * sh1, 0.97 * sh1, sh1, alpha);
+      w.vert(bx, f.hy, bz, 0, 0, 0.96 * sh2, 0.97 * sh2, sh2, alpha);
+      w.vert(ax, f.hy, az, 0, 0, 0.96 * sh1, 0.97 * sh1, sh1, alpha);
+    }
+    // Anneaux de la tête dans le scratch (4 anneaux × 10 segments)
+    for (ring = 0; ring < 4; ring++) {
+      for (i = 0; i < 10; i++) {
+        lolliPoint(f, ring * 10 + i,
+          LOLLI_RINGS[ring][0] * COS10[i], LOLLI_RINGS[ring][0] * SIN10[i], LOLLI_RINGS[ring][1]);
+      }
+    }
+    // Bandes : chanfrein avant clair, tranche sombre, chanfrein arrière
+    for (band = 0; band < 3; band++) {
+      var col = band === 0 ? f.lp.bevel : band === 1 ? f.lp.dark : f.lp.backBevel;
+      var bandRf = band === 1 ? 1 : 0.55;
+      var bandZf = band === 0 ? 0.84 : band === 1 ? 0 : -0.84;
+      for (i = 0; i < 10; i++) {
+        j = (i + 1) % 10;
+        var sA = band * 10 + i, sB = band * 10 + j;
+        var sC = (band + 1) * 10 + j, sD = (band + 1) * 10 + i;
+        var shA = lolliShade(f, COS10[i] * bandRf, SIN10[i] * bandRf, bandZf, 0.58);
+        var shB = lolliShade(f, COS10[j] * bandRf, SIN10[j] * bandRf, bandZf, 0.58);
+        w.vert(scratchPos[sA * 3], scratchPos[sA * 3 + 1], scratchPos[sA * 3 + 2], 0, 0,
+               col[0] * shA, col[1] * shA, col[2] * shA, alpha);
+        w.vert(scratchPos[sB * 3], scratchPos[sB * 3 + 1], scratchPos[sB * 3 + 2], 0, 0,
+               col[0] * shB, col[1] * shB, col[2] * shB, alpha);
+        w.vert(scratchPos[sC * 3], scratchPos[sC * 3 + 1], scratchPos[sC * 3 + 2], 0, 0,
+               col[0] * shB, col[1] * shB, col[2] * shB, alpha);
+        w.vert(scratchPos[sA * 3], scratchPos[sA * 3 + 1], scratchPos[sA * 3 + 2], 0, 0,
+               col[0] * shA, col[1] * shA, col[2] * shA, alpha);
+        w.vert(scratchPos[sC * 3], scratchPos[sC * 3 + 1], scratchPos[sC * 3 + 2], 0, 0,
+               col[0] * shB, col[1] * shB, col[2] * shB, alpha);
+        w.vert(scratchPos[sD * 3], scratchPos[sD * 3 + 1], scratchPos[sD * 3 + 2], 0, 0,
+               col[0] * shA, col[1] * shA, col[2] * shA, alpha);
+      }
+    }
+    // Dos du disque, teinte de base
+    lolliPoint(f, 0, 0, 0, -0.065);
+    var shBack = lolliShade(f, 0, 0, -1, 0.5);
+    var bcx = scratchPos[0], bcy = scratchPos[1], bcz = scratchPos[2];
+    for (i = 0; i < 10; i++) {
+      j = (i + 1) % 10;
+      var rA = 30 + i, rB = 30 + j;
+      w.vert(bcx, bcy, bcz, 0, 0,
+             f.lp.base[0] * shBack, f.lp.base[1] * shBack, f.lp.base[2] * shBack, alpha);
+      w.vert(scratchPos[rB * 3], scratchPos[rB * 3 + 1], scratchPos[rB * 3 + 2], 0, 0,
+             f.lp.base[0] * shBack, f.lp.base[1] * shBack, f.lp.base[2] * shBack, alpha);
+      w.vert(scratchPos[rA * 3], scratchPos[rA * 3 + 1], scratchPos[rA * 3 + 2], 0, 0,
+             f.lp.base[0] * shBack, f.lp.base[1] * shBack, f.lp.base[2] * shBack, alpha);
+    }
+  }
+  // Face avant texturée spirale (éventail sur l'anneau avant)
+  function writeLollipopFace(w, x, z, variant, alpha) {
+    var f = lolliHeadFrame(x, z, variant);
+    var i, j;
+    for (i = 0; i < 10; i++) {
+      lolliPoint(f, i, LOLLI_RINGS[0][0] * COS10[i], LOLLI_RINGS[0][0] * SIN10[i], LOLLI_RINGS[0][1]);
+    }
+    lolliPoint(f, 10, 0, 0, 0.067);
+    var cx = scratchPos[30], cy = scratchPos[31], cz = scratchPos[32];
+    for (i = 0; i < 10; i++) {
+      j = (i + 1) % 10;
+      w.vert(cx, cy, cz, 0.5, 0.5, 1, 1, 1, alpha);
+      w.vert(scratchPos[i * 3], scratchPos[i * 3 + 1], scratchPos[i * 3 + 2],
+             0.5 + 0.46 * COS10[i], 0.5 + 0.46 * SIN10[i], 1, 1, 1, alpha);
+      w.vert(scratchPos[j * 3], scratchPos[j * 3 + 1], scratchPos[j * 3 + 2],
+             0.5 + 0.46 * COS10[j], 0.5 + 0.46 * SIN10[j], 1, 1, 1, alpha);
+    }
+  }
+
+
+  /* ================================================================
+     Primitives low-poly partagées par les décors, le fond (ciel,
+     étoiles, planètes) et les récompenses (trophée, étoiles).
+     Éclairage Lambert cuit dans les couleurs de sommets.
+     ================================================================ */
+  function writeTube(w, p0, p1, r0, r1, seg, base, alpha, ambient) {
+    var ax = p1[0] - p0[0], ay = p1[1] - p0[1], az = p1[2] - p0[2];
+    var al = Math.sqrt(ax * ax + ay * ay + az * az) || 1;
+    ax /= al; ay /= al; az /= al;
+    var hx = Math.abs(ay) < 0.9 ? 0 : 1, hy = Math.abs(ay) < 0.9 ? 1 : 0;
+    var ux = ay * 0 - az * hy, uy = az * hx - ax * 0, uz = ax * hy - ay * hx;
+    var ul = Math.sqrt(ux * ux + uy * uy + uz * uz) || 1;
+    ux /= ul; uy /= ul; uz /= ul;
+    var vx = ay * uz - az * uy, vy = az * ux - ax * uz, vz = ax * uy - ay * ux;
+    for (var i = 0; i < seg; i++) {
+      var a0 = Math.PI * 2 * i / seg, a1 = Math.PI * 2 * (i + 1) / seg;
+      function pt(p, r, a) {
+        var ca = Math.cos(a), sa = Math.sin(a);
+        var nx = ca * ux + sa * vx, ny = ca * uy + sa * vy, nz = ca * uz + sa * vz;
+        return { p: [p[0] + r * nx, p[1] + r * ny, p[2] + r * nz],
+                 c: lambert(base, nx, ny, nz, ambient, alpha) };
+      }
+      var A = pt(p0, r0, a0), B = pt(p0, r0, a1), C = pt(p1, r1, a1), D = pt(p1, r1, a0);
+      w.quadC(A.p, B.p, C.p, D.p, [0, 0, 0, 0], A.c, B.c, C.c, D.c);
+    }
+  }
+  function writeConeY(w, cx, y0, y1, cz, r, seg, base, alpha, ambient) {
+    var apexC = lambert(base, 0, 0.7, 0.7, ambient, alpha);
+    for (var i = 0; i < seg; i++) {
+      var a0 = Math.PI * 2 * i / seg, a1 = Math.PI * 2 * (i + 1) / seg;
+      function rim(a) {
+        var ca = Math.cos(a), sa = Math.sin(a);
+        return { p: [cx + r * ca, y0, cz + r * sa],
+                 c: lambert(base, ca * 0.8, 0.45, sa * 0.8, ambient, alpha) };
+      }
+      var A = rim(a0), B = rim(a1);
+      w.triC([cx, y1, cz], B.p, A.p, apexC, B.c, A.c);
+    }
+  }
+  function writeBox(w, cx, cy, cz, sx, sy, sz, base, alpha, bright) {
+    var x0 = cx - sx / 2, x1 = cx + sx / 2;
+    var y0 = cy - sy / 2, y1 = cy + sy / 2;
+    var z0 = cz - sz / 2, z1 = cz + sz / 2;
+    function col(f) {
+      var sh = bright ? 0.92 + 0.08 * f : f;
+      return [Math.min(1, base[0] * sh), Math.min(1, base[1] * sh),
+              Math.min(1, base[2] * sh), alpha];
+    }
+    w.quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0, 0, 0, 0], col(1));
+    w.quad([x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [0, 0, 0, 0], col(0.55));
+    w.quad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [0, 0, 0, 0], col(0.72));
+    w.quad([x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [0, 0, 0, 0], col(0.82));
+    w.quad([x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], [0, 0, 0, 0], col(1.12));
+    w.quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0, 0, 0, 0], col(0.45));
+  }
+  // Lame végétale courbée (algue, touffe d'herbe sèche), face caméra
+  function writeBlade(w, cx, cz, height, width, lean, phase, base, alpha) {
+    var segs = 4, prev = null;
+    for (var i = 0; i <= segs; i++) {
+      var t = i / segs;
+      var x = cx + Math.sin(phase + t * 2.2) * 0.09 * t + lean * t * t;
+      var y = FLOOR_Y + height * t;
+      var hw = width * (1 - t * 0.75);
+      var sh = 0.55 + 0.55 * t;
+      var cur = { l: [x - hw, y, cz], r: [x + hw, y, cz],
+                  c: [base[0] * sh, base[1] * sh, base[2] * sh, alpha] };
+      if (prev) w.quadC(prev.l, prev.r, cur.r, cur.l, [0, 0, 0, 0], prev.c, prev.c, cur.c, cur.c);
+      prev = cur;
+    }
+  }
+  // Étoile de mer : prisme étoilé posé à plat sur le sol
+  function writeStarPrism(w, cx, cz, r, thick, rot, base, alpha) {
+    var top = [Math.min(1, base[0] * 1.12), Math.min(1, base[1] * 1.12),
+               Math.min(1, base[2] * 1.12), alpha];
+    var side = [base[0] * 0.72, base[1] * 0.72, base[2] * 0.72, alpha];
+    var pts = [];
+    for (var i = 0; i < 10; i++) {
+      var a = rot + i * Math.PI / 5, rad = i % 2 ? r * 0.5 : r;
+      pts.push([cx + Math.cos(a) * rad, cz + Math.sin(a) * rad]);
+    }
+    var yTop = FLOOR_Y + thick, yBot = FLOOR_Y + 0.01;
+    for (i = 0; i < 10; i++) {
+      var j = (i + 1) % 10;
+      w.triC([cx, yTop + 0.03, cz],
+             [pts[i][0], yTop, pts[i][1]], [pts[j][0], yTop, pts[j][1]], top, top, top);
+      w.quad([pts[i][0], yBot, pts[i][1]], [pts[j][0], yBot, pts[j][1]],
+             [pts[j][0], yTop, pts[j][1]], [pts[i][0], yTop, pts[i][1]],
+             [0, 0, 0, 0], side);
+    }
+  }
+  function writeShadowQuad(w, cx, cz, sw, sd, alpha) {
+    var y = FLOOR_Y + 0.012;
+    w.quad([cx - sw, y, cz + sd], [cx + sw, y, cz + sd],
+           [cx + sw, y, cz - sd], [cx - sw, y, cz - sd],
+           [0, 0, 1, 1], [1, 1, 1, alpha]);
+  }
+  function writeGlowQuad(w, cx, cy, cz, size, color, alpha) {
+    var h = size / 2;
+    w.quad([cx - h, cy - h, cz], [cx + h, cy - h, cz],
+           [cx + h, cy + h, cz], [cx - h, cy + h, cz],
+           [0, 0, 1, 1], [color[0], color[1], color[2], alpha]);
+  }
+  // Anneau planétaire incliné
+  function writeRing(w, cx, cy, cz, rIn, rOut, color, alpha) {
+    var seg = 24;
+    function pt(r, a) {
+      var ca = Math.cos(a), sa = Math.sin(a);
+      return [cx + ca * r, cy + sa * r * 0.30 + ca * r * 0.14, cz + sa * r * 0.88];
+    }
+    for (var i = 0; i < seg; i++) {
+      var a0 = Math.PI * 2 * i / seg, a1 = Math.PI * 2 * (i + 1) / seg;
+      var sh = 0.75 + 0.35 * Math.max(0, Math.sin(a0 + 0.6));
+      var c = [color[0] * sh, color[1] * sh, color[2] * sh, alpha];
+      w.quadC(pt(rIn, a0), pt(rOut, a0), pt(rOut, a1), pt(rIn, a1),
+              [0, 0, 0, 0], c, c, c, c);
+    }
+  }
+  // Surface de révolution facettée (coupe du trophée), reflet spéculaire cuit
+  function writeLathe(w, profile, seg, base, ambient) {
+    for (var k = 0; k < profile.length - 1; k++) {
+      var r0 = profile[k][0], y0 = profile[k][1];
+      var r1 = profile[k + 1][0], y1 = profile[k + 1][1];
+      var dr = r1 - r0, dy = y1 - y0;
+      var nl = Math.sqrt(dr * dr + dy * dy) || 1;
+      for (var i = 0; i < seg; i++) {
+        var a0 = Math.PI * 2 * i / seg, a1 = Math.PI * 2 * (i + 1) / seg;
+        function pt(r, y, a) {
+          var ca = Math.cos(a), sa = Math.sin(a);
+          var nx = ca * dy / nl, ny = -dr / nl, nz = sa * dy / nl;
+          var c = lambert(base, nx, ny, nz, ambient, 1);
+          var spec = Math.pow(Math.max(0, nx * LIGHT_DIR[0] + ny * LIGHT_DIR[1] +
+                                        nz * LIGHT_DIR[2]), 6) * 0.55;
+          c[0] = Math.min(1, c[0] + spec); c[1] = Math.min(1, c[1] + spec * 0.95);
+          c[2] = Math.min(1, c[2] + spec * 0.8);
+          return { p: [r * ca, y, r * sa], c: c };
+        }
+        var A = pt(r0, y0, a0), B = pt(r0, y0, a1), C = pt(r1, y1, a1), D = pt(r1, y1, a0);
+        w.quadC(A.p, B.p, C.p, D.p, [0, 0, 0, 0], A.c, B.c, C.c, D.c);
+      }
+    }
+  }
+  // Anse du trophée : arc de tore basse résolution dans le plan XY
+  function writeTorusArc(w, cx, cy, majorR, minorR, side, base, ambient) {
+    var segA = 9, segB = 6;
+    function pt(a, b) {
+      var ca = Math.cos(a), sa = Math.sin(a);
+      var cb = Math.cos(b), sb = Math.sin(b);
+      var ringX = cx + side * majorR * ca, ringY = cy + majorR * sa;
+      var nx = side * ca * cb, ny = sa * cb, nz = sb;
+      return { p: [ringX + minorR * nx, ringY + minorR * ny, minorR * nz],
+               c: lambert(base, nx, ny, nz, ambient, 1) };
+    }
+    for (var i = 0; i < segA; i++) {
+      var a0 = -1.25 + 2.5 * i / segA, a1 = -1.25 + 2.5 * (i + 1) / segA;
+      for (var j = 0; j < segB; j++) {
+        var b0 = Math.PI * 2 * j / segB, b1 = Math.PI * 2 * (j + 1) / segB;
+        var A = pt(a0, b0), B = pt(a1, b0), C = pt(a1, b1), D = pt(a0, b1);
+        w.quadC(A.p, B.p, C.p, D.p, [0, 0, 0, 0], A.c, B.c, C.c, D.c);
+      }
+    }
+  }
+  // Étoile extrudée (récompenses, emblème du trophée)
+  function writeStarSolid(w, cx, cy, cz, r, thick, base, ambient) {
+    var front = lambert(base, -0.25, 0.35, 0.9, ambient, 1);
+    front[0] = Math.min(1, front[0] * 1.15); front[1] = Math.min(1, front[1] * 1.12);
+    var sideC = [base[0] * 0.62, base[1] * 0.62, base[2] * 0.62, 1];
+    var pts = [];
+    for (var i = 0; i < 10; i++) {
+      var a = Math.PI / 2 + i * Math.PI / 5, rad = i % 2 ? r * 0.48 : r;
+      pts.push([cx + Math.cos(a) * rad, cy + Math.sin(a) * rad]);
+    }
+    var zF = cz + thick / 2, zB = cz - thick / 2;
+    for (i = 0; i < 10; i++) {
+      var j = (i + 1) % 10;
+      w.triC([cx, cy, zF + r * 0.10], [pts[i][0], pts[i][1], zF],
+             [pts[j][0], pts[j][1], zF], front, front, front);
+      w.triC([cx, cy, zB], [pts[j][0], pts[j][1], zB],
+             [pts[i][0], pts[i][1], zB], sideC, sideC, sideC);
+      w.quad([pts[i][0], pts[i][1], zB], [pts[j][0], pts[j][1], zB],
+             [pts[j][0], pts[j][1], zF], [pts[i][0], pts[i][1], zF],
+             [0, 0, 0, 0], sideC);
+    }
+  }
+
+  /* ================================================================
+     Fond statique : eau dégradée de l'océan, ciel dégradé du
+     désert, champ d'étoiles et planètes 3D de l'espace (dont une
+     à anneau). Dessiné sans brume.
+     ================================================================ */
+  function buildBackground() {
+    var w = new QuadWriter(bgVerts);
+    // Eau de l'océan ouvert : bleu profond à l'horizon (couleur de
+    // brume du niveau, la nappe de sable s'y fond) vers la lumière
+    // cyan de la surface en haut. Bas tronqué à -3 comme le ciel du
+    // désert : pas d'overdraw sous le sable.
+    var seaStart = 0;
+    var seaBands = [
+      [-3, 2, "#0e6396", "#1789bd"], [2, 10, "#1789bd", "#2aa5d4"],
+      [10, 20, "#2aa5d4", "#63c8e8"], [20, 34, "#63c8e8", "#a5e9f7"]
+    ];
+    seaBands.forEach(function (b) {
+      var cb = hexRgb(b[2]).concat([1]), ct = hexRgb(b[3]).concat([1]);
+      w.quad([-60, b[0], -52], [60, b[0], -52], [60, b[1], -52], [-60, b[1], -52],
+             [0, 0, 0, 0], cb, ct);
+    });
+    var seaCount = w.n - seaStart;
+    // Ciel du désert : bandes dégradées crème -> bleu, horizon lointain.
+    // Bas du ciel à -3 (juste sous la ligne d'horizon du sable et ses
+    // coins latéraux) plutôt que -6 : même dégradé visible, moins de
+    // pixels rasterisés sous le sable (overdraw sur la Dell).
+    var skyStart = w.n;
+    var bands = [
+      [-3, 2, "#f0efda", "#d8f2f7"], [2, 10, "#d8f2f7", "#9fdcff"],
+      [10, 20, "#9fdcff", "#5db9f7"], [20, 34, "#5db9f7", "#2f8fe8"]
+    ];
+    bands.forEach(function (b) {
+      var cb = hexRgb(b[2]).concat([1]), ct = hexRgb(b[3]).concat([1]);
+      w.quad([-60, b[0], -52], [60, b[0], -52], [60, b[1], -52], [-60, b[1], -52],
+             [0, 0, 0, 0], cb, ct);
+    });
+    var skyCount = w.n - skyStart;
+    // Étoiles : petits quads lointains, teintes variées
+    var starStart = w.n;
+    var r = rng(99);
+    var starCols = [[1, 1, 1], [0.72, 0.9, 1], [1, 0.92, 0.75]];
+    for (var i = 0; i < 200; i++) {
+      var sx = (r() * 2 - 1) * 46, sy = -16 + r() * 44, sz = -48 + r() * 6;
+      var ss = 0.05 + r() * 0.14, sc = starCols[i % 3];
+      var sa = 0.45 + r() * 0.55;
+      w.quad([sx - ss, sy - ss, sz], [sx + ss, sy - ss, sz],
+             [sx + ss, sy + ss, sz], [sx - ss, sy + ss, sz],
+             [0, 0, 0, 0], [sc[0], sc[1], sc[2], sa]);
+    }
+    var starCount = w.n - starStart;
+    // Planètes sphériques à bandes, une à anneau
+    var planetStart = w.n;
+    ellipsoid(w, -12.5, 5.2, -38, 2.8, 2.8, 2.8, 12, 8,
+              hexRgb("#d98a4a"), 0.42, 1, hexRgb("#f2c078"));
+    ellipsoid(w, 12.5, -3.2, -34, 1.9, 1.9, 1.9, 10, 7,
+              hexRgb("#2a7fc4"), 0.42, 1, hexRgb("#6be3ff"));
+    ellipsoid(w, -9.5, -4.8, -40, 1.3, 1.3, 1.3, 9, 6,
+              hexRgb("#c44a8a"), 0.42, 1, hexRgb("#ff9ec7"));
+    var planetCount = w.n - planetStart;
+    var ringStart = w.n;
+    writeRing(w, -12.5, 5.2, -38, 3.4, 4.9, [0.98, 0.85, 0.6], 0.85);
+    bgRanges = {
+      sea: [seaStart, seaCount],
+      sky: [skyStart, skyCount], stars: [starStart, starCount],
+      planets: [planetStart, planetCount], ring: [ringStart, w.n - ringStart],
+      total: w.n
+    };
+  }
+
+  /* ================================================================
+     Trophée et étoiles de récompense en low-poly 3D : coupe lathe
+     facettée, anses en tore, pied, étoile extrudée sur la coupe ;
+     étoiles dorées brillantes ou grises mates selon le score.
+     ================================================================ */
+  function buildTrophyGeometry() {
+    var w = new QuadWriter(trophyVerts);
+    var gold = [0.96, 0.72, 0.16], goldDark = [0.82, 0.58, 0.12];
+    writeLathe(w, [
+      [0.02, -0.75], [0.42, -0.75], [0.46, -0.62], [0.30, -0.52],
+      [0.16, -0.47], [0.14, -0.28], [0.30, -0.17], [0.48, 0.06],
+      [0.56, 0.38], [0.58, 0.62], [0.63, 0.68], [0.63, 0.76],
+      [0.52, 0.76], [0.50, 0.60]
+    ], 11, gold, 0.45);
+    writeTorusArc(w, 0.52, 0.30, 0.30, 0.065, 1, goldDark, 0.45);
+    writeTorusArc(w, -0.52, 0.30, 0.30, 0.065, -1, goldDark, 0.45);
+    writeStarSolid(w, 0, 0.26, 0.50, 0.21, 0.10, [1, 0.86, 0.30], 0.65);
+    var trophyCount = w.n;
+    writeStarSolid(w, 0, 0, 0, 1, 0.38, [1, 0.80, 0.18], 0.55);
+    var starGoldCount = w.n - trophyCount;
+    writeStarSolid(w, 0, 0, 0, 1, 0.38, [0.52, 0.55, 0.62], 0.5);
+    trophyRanges = {
+      trophy: [0, trophyCount],
+      starGold: [trophyCount, starGoldCount],
+      starGray: [trophyCount + starGoldCount, w.n - trophyCount - starGoldCount],
+      total: w.n
+    };
+  }
+  // Récompenses projetées aux emplacements HUD historiques (coordonnées
+  // logiques 960x600 converties à profondeur fixe), rotation lente.
+  function drawRewards() {
+    if (!trophyRanges) return;
+    if (state !== "leveldone" && state !== "victory") return;
+    var D = 3.4, px = (D / 1.73205) / 300; // unités monde par pixel logique
+    gl.bindBuffer(gl.ARRAY_BUFFER, trophyBuf);
+    bindAttribs();
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
+    function place(hx, hy, rotZ, rotY, scale, bob) {
+      gl.uniformMatrix4fv(uni.uModel, false, composeModel(
+        (hx / 480 - 1) * D / 1.08253,
+        (1 - hy / 300) * D / 1.73205 + (bob || 0),
+        -D, rotZ, rotY, scale, scale, scale));
+    }
+    var earned = state === "victory" ? victoryStars : levelStars();
+    var cy = state === "victory" ? 158 : 240;
+    var r = state === "victory" ? 32 : 34;
+    for (var i = 0; i < 3; i++) {
+      var lift = i === 1 ? -r * 0.35 : 0;
+      var scale = r * px * (i === 1 ? 1.18 : 1);
+      place(480 + (i - 1) * r * 2.35, cy + lift,
+            Math.sin(elapsed * 1.3 + i * 1.1) * 0.08,
+            Math.sin(elapsed * 1.7 + i * 1.1) * 0.55,
+            scale, Math.sin(elapsed * 2.4 + i * 1.3) * 0.028);
+      var range = i < earned ? trophyRanges.starGold : trophyRanges.starGray;
+      drawRange(whiteTex, range[0], range[1], 0, 0);
+    }
+    if (state === "victory") {
+      place(315, 302, 0, elapsed * 0.8, 0.78, Math.sin(elapsed * 2.2) * 0.03);
+      drawRange(whiteTex, trophyRanges.trophy[0], trophyRanges.trophy[1], 0, 0);
+    }
+    gl.uniformMatrix4fv(uni.uModel, false, IDENTITY_MAT);
+  }
+
+  /* ================================================================
+     Décor dynamique unifié : items collectés, triés loin -> près,
+     écrits dans le buffer préalloué en passes (ombres, solides,
+     faces spirale des sucettes, halos/tunnel additifs après le mur).
+     ================================================================ */
+  var decorItems = [];
+  for (var di = 0; di < 40; di++) {
+    decorItems.push({ d: 0, x: 0, type: 0, scale: 1, y: 0, alpha: 0, seed: 0 });
+  }
+  var decorOrder = [];
+  for (var dj = 0; dj < 40; dj++) decorOrder.push(dj);
+  function makeRangePool() {
+    var items = [];
+    for (var i = 0; i < 10; i++) items.push({ tex: null, start: 0, count: 0, blend: 0 });
+    return { n: 0, items: items };
+  }
+  var decorPre = makeRangePool(), decorPost = makeRangePool();
+  function pushRange(pool, tex, start, count, blend) {
+    if (count <= 0 || pool.n >= pool.items.length) return;
+    var r = pool.items[pool.n++];
+    r.tex = tex; r.start = start; r.count = count; r.blend = blend;
+  }
+  function drawDecorRanges(pool) {
+    if (pool.n === 0) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER, decorBuf);
+    bindAttribs();
+    for (var i = 0; i < pool.n; i++) {
+      var r = pool.items[i];
+      gl.enable(gl.BLEND);
+      if (r.blend === 2) gl.blendFunc(gl.SRC_ALPHA, gl.ONE); // additif
+      else gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(r.blend === 0);
+      drawRange(r.tex, r.start, r.count, 0, 0);
+    }
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+  }
+
+  var OCEAN_GREEN = hexRgb("#27c48d"), OCEAN_GREEN2 = hexRgb("#178a63");
+  var CORAL_PINK = hexRgb("#ff7b9c"), CORAL_ORANGE = hexRgb("#ffa26b");
+  var CACTUS_GREEN = hexRgb("#35b558"), CACTUS_GREEN2 = hexRgb("#2a9e4c");
+  var FLOWER_PINK = hexRgb("#ff7ba9"), ROCK_SAND = hexRgb("#c98a5a");
+  var TUFT_DRY = hexRgb("#d9a441"), ASTEROID_COL = hexRgb("#8a7a68");
+  var METAL_DARK = hexRgb("#2c3242"), LANTERN_CORE = [1, 0.72, 0.32];
+  var SHROOM_CAP = hexRgb("#2ee6c8"), SHROOM_STEM = hexRgb("#e8f4f0");
+
+  // Poissons : [corps, nageoires, bandes claires]
+  var FISH_PALETTES = [
+    [hexRgb("#ff8c42"), hexRgb("#ffd21f"), hexRgb("#ffc07a")],
+    [hexRgb("#2a9be0"), hexRgb("#6be3ff"), hexRgb("#8fd8ff")],
+    [hexRgb("#ff5da2"), hexRgb("#c77dff"), hexRgb("#ffb3d1")],
+    [hexRgb("#17b8a6"), hexRgb("#7fe8c8"), hexRgb("#a8f0d8")]
+  ];
+  function writeOceanItem(w, it) {
+    var z = -it.d, s = it.scale, a = it.alpha;
+    if (it.type === 0) { // algues : 3 lames courbées
+      writeBlade(w, it.x - 0.13, z, 0.92 * s, 0.085, 0.10, it.seed, OCEAN_GREEN2, a);
+      writeBlade(w, it.x, z - 0.05, 1.08 * s, 0.10, -0.06, it.seed + 2, OCEAN_GREEN, a);
+      writeBlade(w, it.x + 0.14, z, 0.80 * s, 0.08, 0.14, it.seed + 4, OCEAN_GREEN2, a);
+    } else if (it.type === 1) { // étoile de mer extrudée (segments réduits)
+      writeStarPrism(w, it.x, z, 0.36 * s, 0.10, it.seed, hexRgb("#ff8c42"), a);
+      ellipsoid(w, it.x, FLOOR_Y + 0.12, z, 0.10 * s, 0.06, 0.10 * s, 6, 3,
+                hexRgb("#ffb26b"), 0.55, a);
+    } else if (it.type === 2) { // coquillage bombé + perle (segments réduits)
+      ellipsoid(w, it.x, FLOOR_Y + 0.04, z, 0.32 * s, 0.20 * s, 0.26 * s, 8, 4,
+                hexRgb("#ffb3c7"), 0.5, a, hexRgb("#ffe0ea"));
+      ellipsoid(w, it.x + 0.16 * s, FLOOR_Y + 0.09, z + 0.20,
+                0.09, 0.09, 0.09, 5, 3, [0.97, 0.98, 1], 0.8, a);
+    } else if (it.type === 3) { // corail : branches coniques à pointes claires
+      // 4 branches et segments réduits (~300 -> ~150 triangles) :
+      // l'océan ouvert a la même nappe plein écran que le désert.
+      ellipsoid(w, it.x, FLOOR_Y + 0.02, z, 0.30 * s, 0.16 * s, 0.26 * s, 6, 3,
+                hexRgb("#7a6a8a"), 0.45, a, null, 0.5, it.seed);
+      var branches = [[0, 0.78, 0.05], [-0.22, 0.58, -0.08], [0.24, 0.64, 0.10],
+                      [-0.10, 0.46, 0.16]];
+      for (var i = 0; i < branches.length; i++) {
+        var b = branches[i];
+        var col = (i + Math.floor(it.seed)) % 2 ? CORAL_PINK : CORAL_ORANGE;
+        var tip = [it.x + b[0] * s * 1.6, FLOOR_Y + b[1] * s, z + b[2]];
+        writeTube(w, [it.x + b[0] * s * 0.4, FLOOR_Y + 0.08, z + b[2] * 0.4],
+                  tip, 0.075 * s, 0.038 * s, 5, col, a, 0.5);
+        ellipsoid(w, tip[0], tip[1], tip[2], 0.065 * s, 0.065 * s, 0.065 * s,
+                  5, 2, [1, 0.92, 0.85], 0.85, a);
+      }
+    } else if (it.type === 4) { // poisson qui nage sur le côté
+      writeFish(w, it);
+    }
+    // type 5 (bulles) : passe transparente après le mur, voir buildDecor
+  }
+  // Poisson low-poly de profil, tête vers le centre, queue qui
+  // ondule. Trajectoire douce bornée sur le côté : le centre reste
+  // à |x| >= 2,8, la tête ne traverse jamais l'ouverture du mur.
+  function writeFish(w, it) {
+    var s = it.scale, a = it.alpha;
+    var side = it.x < 0 ? -1 : 1;
+    var x = it.x + Math.sin(elapsed * 0.55 + it.seed * 1.7) * 0.28;
+    if (Math.abs(x) < 2.8) x = side * 2.8;
+    var y = it.y + Math.sin(elapsed * 1.25 + it.seed * 2.3) * 0.09;
+    var z = -it.d + Math.sin(elapsed * 0.4 + it.seed) * 0.18;
+    var pal = FISH_PALETTES[Math.abs(Math.floor(it.seed * 3)) % 4];
+    // Corps ellipsoïde facetté à bandes claires (56 triangles)
+    ellipsoid(w, x, y, z, 0.44 * s, 0.21 * s, 0.115 * s, 7, 4,
+              pal[0], 0.55, a, pal[2]);
+    var fin = [pal[1][0], pal[1][1], pal[1][2], a];
+    var finDark = [pal[1][0] * 0.8, pal[1][1] * 0.8, pal[1][2] * 0.8, a];
+    // Queue fourchue à l'extérieur, battement latéral (axe Y)
+    var rearX = x + side * 0.40 * s;
+    var wag = Math.sin(elapsed * 6 + it.seed * 3) * 0.17 * s;
+    var tipX = rearX + side * 0.32 * s, tipZ = z + wag;
+    var midX = rearX + side * 0.20 * s, midZ = z + wag * 0.8;
+    w.triC([rearX, y, z], [tipX, y + 0.25 * s, tipZ], [midX, y, midZ], fin, fin, fin);
+    w.triC([rearX, y, z], [midX, y, midZ], [tipX, y - 0.25 * s, tipZ], fin, fin, fin);
+    // Nageoire dorsale
+    w.triC([x + side * 0.02 * s, y + 0.17 * s, z],
+           [x + side * 0.28 * s, y + 0.19 * s, z],
+           [x + side * 0.15 * s, y + 0.37 * s, z], finDark, finDark, finDark);
+    // Nageoire pectorale, côté caméra, petit battement
+    var flap = Math.sin(elapsed * 6 + it.seed * 3 + 1.2) * 0.05 * s;
+    w.triC([x - side * 0.12 * s, y - 0.04 * s, z + 0.10 * s],
+           [x + side * 0.10 * s, y - 0.10 * s, z + 0.10 * s],
+           [x + side * 0.02 * s, y - 0.24 * s, z + (0.16 + flap) * s],
+           fin, fin, fin);
+    // Œil côté caméra, près de la tête
+    var eyeX = x - side * 0.27 * s, eyeY = y + 0.05 * s, eyeZ = z + 0.095 * s;
+    var eye = [0.05, 0.08, 0.14, a], glint = [1, 1, 1, a];
+    var er = 0.045 * s;
+    w.quad([eyeX - er, eyeY - er, eyeZ], [eyeX + er, eyeY - er, eyeZ],
+           [eyeX + er, eyeY + er, eyeZ], [eyeX - er, eyeY + er, eyeZ],
+           [0, 0, 0, 0], eye);
+    var gr = 0.016 * s;
+    w.quad([eyeX - er * 0.5, eyeY + er * 0.1, eyeZ + 0.004],
+           [eyeX - er * 0.5 + gr * 2, eyeY + er * 0.1, eyeZ + 0.004],
+           [eyeX - er * 0.5 + gr * 2, eyeY + er * 0.1 + gr * 2, eyeZ + 0.004],
+           [eyeX - er * 0.5, eyeY + er * 0.1 + gr * 2, eyeZ + 0.004],
+           [0, 0, 0, 0], glint);
+  }
+  // Bulles low-poly translucides qui montent en grappe sur le côté :
+  // 5 sphères basse résolution, petites et peu nombreuses pour
+  // limiter l'overdraw transparent sur la Dell.
+  function writeBubbles(w, it) {
+    var s = it.scale;
+    for (var i = 0; i < 5; i++) {
+      var phase = it.seed * 0.37 + i * 0.21 + elapsed * 0.055 * (0.8 + 0.1 * i);
+      phase = phase - Math.floor(phase);
+      var y = FLOOR_Y + 0.35 + phase * 2.9;
+      var x = it.x + Math.sin(elapsed * 1.6 + i * 2.1 + it.seed) * 0.07 +
+              (i % 3 - 1) * 0.13;
+      var z = -it.d + (i % 2) * 0.15 - 0.07;
+      var r = (0.05 + 0.018 * ((i * 7) % 3)) * s * (0.7 + 0.5 * phase);
+      var alpha = it.alpha * 0.34 *
+                  Math.min(1, phase * 6) * Math.min(1, (1 - phase) * 4 + 0.2);
+      if (alpha <= 0.01) continue;
+      ellipsoid(w, x, y, z, r, r * 1.08, r, 4, 3, [0.65, 0.88, 1], 0.9, alpha);
+    }
+  }
+  function writeDesertItem(w, it) {
+    var z = -it.d, s = it.scale, a = it.alpha;
+    if (it.type === 0) { // cactus arrondi à bras et fleurs roses
+      // Segments réduits (402 -> 254 triangles/cactus) : la géométrie
+      // du décor est régénérée en JS chaque image, et le désert est le
+      // monde qui en a le plus ; silhouette et fleurs inchangées.
+      var green = Math.floor(it.seed) % 2 ? CACTUS_GREEN : CACTUS_GREEN2;
+      ellipsoid(w, it.x, FLOOR_Y + 0.80 * s, z, 0.25 * s, 0.84 * s, 0.25 * s,
+                7, 5, green, 0.5, a);
+      [-1, 1].forEach(function (side, k) {
+        var armY = FLOOR_Y + (k ? 0.98 : 0.80) * s;
+        ellipsoid(w, it.x + side * 0.30 * s, armY - 0.24 * s, z,
+                  0.25 * s, 0.12 * s, 0.12 * s, 5, 3, green, 0.5, a);
+        ellipsoid(w, it.x + side * 0.46 * s, armY, z,
+                  0.14 * s, 0.40 * s, 0.14 * s, 5, 3, green, 0.5, a);
+        ellipsoid(w, it.x + side * 0.46 * s, armY + 0.42 * s, z,
+                  0.09 * s, 0.055 * s, 0.09 * s, 5, 2, FLOWER_PINK, 0.65, a);
+      });
+      ellipsoid(w, it.x, FLOOR_Y + 1.66 * s, z, 0.12 * s, 0.07 * s, 0.12 * s,
+                6, 2, FLOWER_PINK, 0.65, a);
+    } else if (it.type === 1) { // rocher low-poly irrégulier (118 -> 78 triangles)
+      ellipsoid(w, it.x, FLOOR_Y + 0.10 * s, z, 0.44 * s, 0.27 * s, 0.35 * s,
+                6, 4, ROCK_SAND, 0.48, a, null, 0.65, it.seed);
+      ellipsoid(w, it.x + 0.38 * s, FLOOR_Y + 0.05 * s, z + 0.12,
+                0.20 * s, 0.13 * s, 0.17 * s, 5, 3, ROCK_SAND, 0.48, a, null, 0.6, it.seed + 3);
+    } else { // touffe d'herbe sèche
+      for (var i = 0; i < 5; i++) {
+        writeBlade(w, it.x + (i - 2) * 0.07, z + (i % 2) * 0.06,
+                   (0.42 + (i % 3) * 0.10) * s, 0.035,
+                   (i - 2) * 0.09, it.seed + i * 1.7, TUFT_DRY, a);
+      }
+    }
+  }
+  function writeCastleItem(w, it) {
+    var z = -it.d, s = it.scale, a = it.alpha;
+    if (it.type === 0) { // lanterne accrochée au mur, cœur chaud
+      var side = it.x < 0 ? -1 : 1;
+      var topY = FLOOR_Y + 2.18 * s, coreY = FLOOR_Y + 1.72 * s;
+      writeTube(w, [side * HALF_W, topY, z], [it.x, topY - 0.06, z],
+                0.035, 0.035, 5, METAL_DARK, a, 0.45);
+      writeTube(w, [it.x, topY - 0.06, z], [it.x, coreY + 0.30 * s, z],
+                0.022, 0.022, 5, METAL_DARK, a, 0.45);
+      writeConeY(w, it.x, coreY + 0.20 * s, coreY + 0.38 * s, z,
+                 0.24 * s, 6, METAL_DARK, a, 0.45);
+      writeBox(w, it.x, coreY, z, 0.26 * s, 0.38 * s, 0.26 * s, LANTERN_CORE, a, true);
+      [-1, 1].forEach(function (sx) {
+        [-1, 1].forEach(function (sz) {
+          writeBox(w, it.x + sx * 0.145 * s, coreY, z + sz * 0.145 * s,
+                   0.045, 0.44 * s, 0.045, METAL_DARK, a, false);
+        });
+      });
+      writeBox(w, it.x, coreY - 0.24 * s, z, 0.36 * s, 0.07, 0.36 * s, METAL_DARK, a, false);
+    } else { // champignons luminescents en grappe (segments réduits :
+      // ~408 -> ~250 triangles par grappe, géométrie régénérée par image)
+      var shrooms = [[0, 0, 1], [0.30, 0.14, 0.68], [-0.26, 0.18, 0.5]];
+      for (var i = 0; i < shrooms.length; i++) {
+        var m = shrooms[i], ms = s * m[2];
+        var mx = it.x + m[0] * s, mz = z + m[1];
+        var stemTop = FLOOR_Y + 0.36 * ms;
+        writeTube(w, [mx, FLOOR_Y, mz], [mx, stemTop, mz],
+                  0.085 * ms, 0.06 * ms, 5, SHROOM_STEM, a, 0.6);
+        ellipsoid(w, mx, stemTop + 0.05 * ms, mz,
+                  0.26 * ms, 0.15 * ms, 0.26 * ms, 7, 3, SHROOM_CAP, 0.85, a);
+        ellipsoid(w, mx - 0.10 * ms, stemTop + 0.16 * ms, mz + 0.06,
+                  0.05 * ms, 0.025 * ms, 0.05 * ms, 4, 2, [0.95, 1, 0.98], 0.9, a);
+        ellipsoid(w, mx + 0.12 * ms, stemTop + 0.13 * ms, mz - 0.04,
+                  0.04 * ms, 0.02 * ms, 0.04 * ms, 4, 2, [0.95, 1, 0.98], 0.9, a);
+      }
+    }
+  }
+  function writeItemSolid(w, it) {
+    var z = -it.d;
+    if (level === 1) {
+      if (it.type < 3) {
+        writeLollipopSolid(w, it.x, z, it.type, it.alpha);
+      } else {
+        var stack = SMARTIE_STACKS[it.type - 3];
+        for (var k = 0; k < 6; k++) {
+          writeSmartie(w, it.x + SMARTIE_OFF_X[k], FLOOR_Y + 0.075 + k * 0.105,
+                       z + SMARTIE_OFF_Z[k], 0.32 - k * 0.008, 0.075,
+                       SMARTIE_RGB[stack.colors[k]], k * 0.7 + it.type,
+                       SMARTIE_TILT[k], it.alpha);
+        }
+        writeSmartie(w, it.x - (it.x < 0 ? -0.45 : 0.45), FLOOR_Y + 0.05, z + 0.20,
+                     0.18, 0.05, SMARTIE_RGB[stack.loose], it.type * 1.3, 0.08, it.alpha);
+      }
+    } else if (level === 2) {
+      writeOceanItem(w, it);
+    } else if (level === 3) {
+      writeDesertItem(w, it);
+    } else if (level === 4) { // astéroïde flottant irrégulier
+      var s = it.scale * (it.type ? 0.55 : 1);
+      var bob = Math.sin(elapsed * 0.7 + it.seed * 2.1) * 0.09;
+      ellipsoid(w, it.x, it.y + bob, z,
+                0.58 * s, 0.46 * s, 0.50 * s, 7, 5, ASTEROID_COL, 0.38,
+                it.alpha, null, 0.75, it.seed);
+    } else {
+      writeCastleItem(w, it);
+    }
+  }
+  function shadowSize(it) {
+    if (level === 1) return it.type < 3 ? [0.34, 0.17] : [0.42, 0.24];
+    if (level === 2) {
+      if (it.type >= 4 || it.d > 18) return null; // poissons/bulles, ombre lointaine
+      return [0.40 * it.scale, 0.22];
+    }
+    if (level === 3) {
+      if (it.d > 18) return null; // ombre lointaine : invisible dans la brume
+      if (it.type === 0) return [0.62 * it.scale, 0.30 * it.scale];
+      if (it.type === 1) return [0.52 * it.scale, 0.28];
+      return [0.30, 0.16];
+    }
+    if (level === 5) {
+      if (it.d > 18) return null; // ombre lointaine invisible dans le sombre
+      return it.type === 0 ? [0.30, 0.18] : [0.44 * it.scale, 0.24];
+    }
+    return null;
+  }
+  // Tunnel hologramme : suite de rectangles cyan semi-transparents
+  // qui défilent, coins renforcés, aucun panneau plein.
+  function writeTunnel(w) {
+    var spacing = 3.5, count = 10, span = spacing * count;
+    var hw = 2.35, yBot = -1.75, yTop = 1.75, thick = 0.065;
+    for (var i = 0; i < count; i++) {
+      var rel = (i * spacing - camDist) % span;
+      if (rel < 0) rel += span;
+      var d = 2.2 + rel, z = -d;
+      var alpha = 0.52 * Math.max(0, Math.min(1, (d - 2.6) / 1.6)) *
+                  Math.max(0, Math.min(1, (34 - d) / 6));
+      alpha *= 0.9 + 0.18 * Math.sin(elapsed * 2.2 - d * 0.55);
+      if (alpha <= 0.015) continue;
+      var c = [0.35, 0.9, 1, alpha];
+      var cCorner = [0.55, 0.97, 1, Math.min(0.9, alpha * 1.7)];
+      function bar(x0, y0, x1, y1, col) {
+        w.quad([x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z], [0, 0, 0, 0], col);
+      }
+      bar(-hw, yTop - thick, hw, yTop, c);
+      bar(-hw, yBot, hw, yBot + thick, c);
+      bar(-hw, yBot, -hw + thick, yTop, c);
+      bar(hw - thick, yBot, hw, yTop, c);
+      var cs = 0.17;
+      bar(-hw, yTop - cs, -hw + cs, yTop, cCorner);
+      bar(hw - cs, yTop - cs, hw, yTop, cCorner);
+      bar(-hw, yBot, -hw + cs, yBot + cs, cCorner);
+      bar(hw - cs, yBot, hw, yBot + cs, cCorner);
+    }
+  }
+
+  // Désert et Océan ouverts à 30 : au-delà, le décor est petit et
+  // déjà fondu dans la brume. Château à 26 (40-50 FPS mesurés sur
+  // la Dell) : dans le sombre, lanternes et champignons lointains
+  // ne se lisent plus, ça retire ~2 items/frame de géométrie
+  // régénérée en JS et leurs halos additifs.
+  var DECOR_FAR = [26.5, 30, 30, 34, 26];
+  function buildDecor(theme) {
+    var layout = DECOR_LAYOUTS[level - 1];
+    var farCut = DECOR_FAR[level - 1];
+    var i, k, count = 0;
+    for (i = 0; i < layout.length && count < decorItems.length; i++) {
+      var it = layout[i];
+      var rel = (it[0] - camDist) % DECOR_SPAN;
+      if (rel < 0) rel += DECOR_SPAN;
+      var d = 1.6 + rel;
+      if (d > farCut) continue;
+      var alpha = Math.max(0, Math.min(1, (d - 3.1) / 1.2));
+      if (d > farCut - 4.5) alpha *= (farCut - d) / 4.5;
+      if (alpha <= 0.02) continue;
+      var item = decorItems[count++];
+      item.d = d; item.x = it[1]; item.type = it[2];
+      item.scale = it[3]; item.y = it[4]; item.alpha = alpha;
+      item.seed = i * 1.37 + level * 2.3;
+    }
+    for (i = 0; i < count; i++) decorOrder[i] = i;
+    for (i = 1; i < count; i++) { // tri loin -> près (insertion)
+      var idx = decorOrder[i];
+      k = i - 1;
+      while (k >= 0 && decorItems[decorOrder[k]].d < decorItems[idx].d) {
+        decorOrder[k + 1] = decorOrder[k];
+        k--;
+      }
+      decorOrder[k + 1] = idx;
+    }
+    var w = decorWriter;
+    w.reset();
+    decorPre.n = 0;
+    decorPost.n = 0;
+    // Ombres au sol (pas dans l'espace)
+    if (level !== 4) {
+      var shadowStart = w.n;
+      for (i = 0; i < count; i++) {
+        var sh = decorItems[decorOrder[i]];
+        var sz = shadowSize(sh);
+        if (sz) writeShadowQuad(w, sh.x, -sh.d, sz[0], sz[1], sh.alpha * 0.95);
+      }
+      pushRange(decorPre, shadowTex, shadowStart, w.n - shadowStart, 1);
+    }
+    // Corps solides low-poly (bulles exclues : passe transparente)
+    var solidStart = w.n;
+    for (i = 0; i < count; i++) {
+      var si = decorItems[decorOrder[i]];
+      if (level === 2 && si.type === 5) continue;
+      writeItemSolid(w, si);
+    }
+    pushRange(decorPre, whiteTex, solidStart, w.n - solidStart, 0);
+    // Faces spirale des sucettes, groupées par couleur
+    if (level === 1) {
+      for (var v = 0; v < 3; v++) {
+        var fStart = w.n;
+        for (i = 0; i < count; i++) {
+          var fi = decorItems[decorOrder[i]];
+          if (fi.type === v) writeLollipopFace(w, fi.x, -fi.d, v, fi.alpha);
+        }
+        pushRange(decorPre, theme.spirals[v], fStart, w.n - fStart, 0);
+      }
+    }
+    // Bulles, halos et tunnel : après le mur, test de profondeur actif
+    if (level === 2) {
+      var bubbleStart = w.n;
+      for (i = 0; i < count; i++) {
+        var bi = decorItems[decorOrder[i]];
+        if (bi.type === 5) writeBubbles(w, bi);
+      }
+      pushRange(decorPost, whiteTex, bubbleStart, w.n - bubbleStart, 1);
+    } else if (level === 5) {
+      // Halos additifs réduits (lanterne 1,55 -> 0,95, champignon
+      // 0,95 -> 0,62, alpha baissé, fondu au loin) : l'overdraw
+      // transparent plein écran est le suspect n°1 des 40-50 FPS
+      // du Château sur Bay Trail. Surface ~2,7x moindre par halo.
+      var glowStart = w.n;
+      for (i = 0; i < count; i++) {
+        var gi = decorItems[decorOrder[i]];
+        var gf = gi.d > 16 ? Math.max(0.3, (26 - gi.d) / 10) : 1;
+        if (gi.type === 0) {
+          writeGlowQuad(w, gi.x, FLOOR_Y + 1.72 * gi.scale, -gi.d,
+                        0.95 * gi.scale, [1, 0.62, 0.25], 0.34 * gi.alpha * gf);
+        } else {
+          writeGlowQuad(w, gi.x, FLOOR_Y + 0.42 * gi.scale, -gi.d,
+                        0.62 * gi.scale, [0.2, 0.95, 0.85], 0.15 * gi.alpha * gf);
+        }
+      }
+      pushRange(decorPost, glowTex, glowStart, w.n - glowStart, 2);
+    } else if (level === 4) {
+      var tunnelStart = w.n;
+      writeTunnel(w);
+      pushRange(decorPost, whiteTex, tunnelStart, w.n - tunnelStart, 2);
+    }
+    if (w.n === 0) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER, decorBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, decorVerts.subarray(0, w.n * 9));
+  }
+
+  // Mur de blocs : grille 6×5  // Mur de blocs : grille 6×5, moitié gauche OU droite absente, ou bas
+  // libre. Bascule : les blocs glissent d'un côté à l'autre. Feinte :
+  // ils penchent vers l'ouverture puis reviennent.
+  function buildWall(theme) {
+    if (state !== "wall" || !wall) return;
+    var w = blockWriter;
+    w.reset();
+    var z = -wall.d, zBack = z - 0.55;
+    var cols = 6, rows = 5;
+    var bw = (HALF_W * 2) / cols, bh = (CEIL_Y - FLOOR_Y) / rows;
+    var gap = 0.028;
+    // Décalage horizontal du groupe de blocs (bascule / feinte)
+    var slideX = 0;
+    if (wall.event === "swap" && wall.eventT >= 0) {
+      var st = Math.min(1, wall.eventT / 0.38);
+      var ease = st < 0.5 ? 2 * st * st : 1 - Math.pow(-2 * st + 2, 2) / 2;
+      // Le groupe est décrit par la NOUVELLE ouverture (wall.zone) ; le
+      // décalage le ramène à son ancienne position au début du glissement.
+      // Ouverture gauche->droite : blocs droite->gauche, départ décalé +HALF_W.
+      slideX = (wall.fromZone === "left" ? HALF_W : -HALF_W) * (1 - ease);
+    } else if (wall.event === "feint" && wall.eventT >= 0) {
+      var ft = Math.min(1, wall.eventT / 0.55);
+      var dir = wall.zone === "left" ? -1 : 1; // penche vers l'ouverture
+      slideX = Math.sin(ft * Math.PI) * dir * 0.38;
+    }
+    var minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+    var blockStart = 0;
+    for (var row = 0; row < rows; row++) {
+      for (var col = 0; col < cols; col++) {
+        var blocked;
+        if (wall.zone === "left") blocked = col >= 3;
+        else if (wall.zone === "right") blocked = col < 3;
+        else blocked = row < 3; // down : les 3 rangées du haut, bas libre
+        if (!blocked) continue;
+        var x0 = -HALF_W + col * bw + gap + slideX;
+        var x1 = -HALF_W + (col + 1) * bw - gap + slideX;
+        var y1 = CEIL_Y - row * bh - gap;
+        var y0 = CEIL_Y - (row + 1) * bh + gap;
+        if (x0 < minX) minX = x0;
+        if (x1 > maxX) maxX = x1;
+        if (y0 < minY) minY = y0;
+        if (y1 > maxY) maxY = y1;
+        var tint = theme.blockTints[(row * 2 + col) % 3];
+        var front = [tint[0], tint[1], tint[2], 1];
+        var side = [tint[0] * 0.55, tint[1] * 0.55, tint[2] * 0.55, 1];
+        var top = [tint[0] * 0.8, tint[1] * 0.8, tint[2] * 0.8, 1];
+        // Face avant
+        w.quad([x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z], [0, 0, 1, 1], front);
+        // Côtés (profondeur du bloc)
+        w.quad([x0, y0, zBack], [x0, y0, z], [x0, y1, z], [x0, y1, zBack], [0, 0, 0.12, 1], side);
+        w.quad([x1, y0, z], [x1, y0, zBack], [x1, y1, zBack], [x1, y1, z], [0, 0, 0.12, 1], side);
+        w.quad([x0, y1, z], [x1, y1, z], [x1, y1, zBack], [x0, y1, zBack], [0, 0.88, 1, 1], top);
+        w.quad([x0, y0, zBack], [x1, y0, zBack], [x1, y0, z], [x0, y0, z], [0, 0, 1, 0.12], side);
+      }
+    }
+    var blockCount = w.n - blockStart;
+    // Arête jaune épaisse sur l'ouverture + cadre du groupe de blocs
+    var frameStart = w.n;
+    var yellow = [1, 0.85, 0.1, 1];
+    var fz = z + 0.03, thick = 0.07, edgeThick = 0.14;
+    var fx0 = minX - gap, fx1 = maxX + gap, fy0 = minY - gap, fy1 = maxY + gap;
+    function bar(x0, y0, x1, y1) {
+      w.quad([x0, y0, fz], [x1, y0, fz], [x1, y1, fz], [x0, y1, fz], [0, 0, 1, 1], yellow);
+    }
+    if (wall.zone === "down") {
+      bar(fx0, fy0 - edgeThick / 2, fx1, fy0 + edgeThick / 2); // arête du bas, épaisse
+      bar(fx0, fy1 - thick, fx1, fy1);
+      bar(fx0, fy0, fx0 + thick, fy1);
+      bar(fx1 - thick, fy0, fx1, fy1);
+    } else if (wall.zone === "left") {
+      bar(fx0 - edgeThick / 2, fy0, fx0 + edgeThick / 2, fy1); // arête côté ouverture
+      bar(fx1 - thick, fy0, fx1, fy1);
+      bar(fx0, fy1 - thick, fx1, fy1);
+      bar(fx0, fy0, fx1, fy0 + thick);
+    } else {
+      bar(fx1 - edgeThick / 2, fy0, fx1 + edgeThick / 2, fy1);
+      bar(fx0, fy0, fx0 + thick, fy1);
+      bar(fx0, fy1 - thick, fx1, fy1);
+      bar(fx0, fy0, fx1, fy0 + thick);
+    }
+    var frameCount = w.n - frameStart;
+    gl.bindBuffer(gl.ARRAY_BUFFER, blockBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, blockVerts.subarray(0, w.n * 9));
+    bindAttribs();
+    drawRange(theme.block, blockStart, blockCount, 0, 0);
+    drawRange(whiteTex, frameStart, frameCount, 0, 0);
+  }
+
+  /* ================================================================
+     HUD 2D par-dessus le WebGL : instruction, flèche,
+     BRAVO/BOUM, écrans de fin, confettis. Coordonnées logiques 960×600.
+     ================================================================ */
+  var FONT_STACK = "'Segoe UI Variable Display','Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif";
+  function bigText(text, x, y, size, color, weight) {
+    var g = hctx;
+    g.font = (weight || 800) + " " + size + "px " + FONT_STACK;
+    try { g.letterSpacing = Math.max(0.5, size * 0.012).toFixed(1) + "px"; } catch (e) {}
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.lineJoin = "round";
+    g.lineWidth = Math.max(6, size / 7);
+    g.strokeStyle = "rgba(20,10,40,0.85)";
+    g.strokeText(text, x, y);
+    g.fillStyle = color;
+    g.fillText(text, x, y);
+  }
+  function drawArrow(kind, x, y, s, color) {
+    var g = hctx;
+    g.save();
+    g.translate(x, y);
+    if (kind === "left") g.rotate(Math.PI);
+    else if (kind === "down") g.rotate(Math.PI / 2);
+    g.fillStyle = color;
+    g.strokeStyle = "rgba(20,10,40,0.85)";
+    g.lineWidth = 6; g.lineJoin = "round";
+    g.beginPath();
+    g.moveTo(s, 0); g.lineTo(s * 0.15, -s * 0.62); g.lineTo(s * 0.15, -s * 0.26);
+    g.lineTo(-s, -s * 0.26); g.lineTo(-s, s * 0.26); g.lineTo(s * 0.15, s * 0.26);
+    g.lineTo(s * 0.15, s * 0.62);
+    g.closePath(); g.fill(); g.stroke();
+    g.restore();
+  }
+  // Trophée et étoiles : low-poly 3D (drawRewards), plus de dessin 2D.
+  function drawParticles() {
+    var g = hctx;
+    for (var i = 0; i < particles.length; i++) {
+      var pt = particles[i];
+      g.save();
+      g.translate(pt.x, pt.y);
+      g.rotate(pt.rot);
+      g.globalAlpha = Math.min(1, pt.life * 1.6);
+      g.fillStyle = pt.color;
+      g.fillRect(-pt.w / 2, -pt.h / 2, pt.w, pt.h);
+      g.restore();
+    }
+    g.globalAlpha = 1;
+  }
+  // Point du visage détecté en direct (coordonnées caméra normalisées,
+  // cx déjà en miroir) + boîte du visage. Renvoie true si frais.
+  function drawFaceDot() {
+    var g = hctx, now = performance.now();
+    var s = faceSamples.length ? faceSamples[faceSamples.length - 1] : null;
+    if (!s || !s.found || now - s.at > 500) return false;
+    var x = s.cx * W, y = s.cy * H;
+    g.strokeStyle = "rgba(255,255,255,0.35)";
+    g.lineWidth = 3;
+    rr(g, x - s.w * W / 2, y - s.h * H / 2, s.w * W, s.h * H, 26);
+    g.stroke();
+    g.fillStyle = "#35e065";
+    g.strokeStyle = "#ffffff";
+    g.lineWidth = 4;
+    g.beginPath(); g.arc(x, y, 15, 0, 7); g.fill(); g.stroke();
+    return true;
+  }
+  function drawCalibration() {
+    var g = hctx, now = performance.now();
+    g.fillStyle = "rgba(10,6,26,0.52)";
+    g.fillRect(0, 0, W, H);
+    bigText("Mets ta tête dans l'ovale", 480, 54, 46, "#ffd93b");
+    bigText("et ne bouge plus !", 480, 104, 40, "#ffffff");
+    // Ovale cible + anneau de progression de la collecte (~1,5 s)
+    g.strokeStyle = "rgba(255,255,255,0.9)";
+    g.lineWidth = 6;
+    g.beginPath(); g.ellipse(480, 295, 150, 165, 0, 0, 7); g.stroke();
+    var progress = 0;
+    if (calib.collect.length) {
+      progress = Math.min(1, (now - calib.collect[0].at) / 1500);
+    }
+    if (progress > 0) {
+      g.strokeStyle = "#35e065";
+      g.lineWidth = 12;
+      g.lineCap = "round";
+      g.beginPath();
+      g.ellipse(480, 295, 167, 182, 0, -Math.PI / 2,
+                -Math.PI / 2 + progress * Math.PI * 2);
+      g.stroke();
+      g.lineCap = "butt";
+    }
+    var seen = drawFaceDot();
+    if (calib.msg) bigText(calib.msg, 480, 508, 33, "#ffd93b");
+    else if (!seen) {
+      bigText(faceStatus === "starting" || !faceSamples.length ?
+        "Je prépare la caméra…" : "Je ne te vois pas encore…",
+        480, 508, 33, "#ffffff");
+    } else bigText("Je te vois ! Ne bouge plus…", 480, 508, 33, "#7dffb0");
+  }
+  function drawFaceCheck() {
+    var g = hctx;
+    var step = FACE_CHECK_STEPS[Math.min(faceCheck.step, FACE_CHECK_STEPS.length - 1)];
+    g.fillStyle = "rgba(10,6,26,0.38)";
+    g.fillRect(0, 0, W, H);
+    bigText(step.label, 480, 92, 58, "#ffd93b");
+    var bounce = Math.abs(Math.sin(elapsed * 6)) * 12;
+    var ax = step.zone === "left" ? 200 + bounce : step.zone === "right" ? 760 - bounce : 480;
+    var ay = step.zone === "down" ? 210 + bounce : 210;
+    drawArrow(step.arrow, ax, ay, 52, "#ffd93b");
+    drawFaceDot();
+    // Barre de tenue (~0,6 s dans la zone)
+    var hold = Math.min(1, faceCheck.holdMs / 600);
+    g.fillStyle = "rgba(255,255,255,0.25)";
+    rr(g, 330, 448, 300, 20, 10); g.fill();
+    if (hold > 0) {
+      g.fillStyle = "#35e065";
+      rr(g, 330, 448, 300 * hold, 20, 10); g.fill();
+    }
+    bigText("Tiens la pose un petit instant !", 480, 492, 30, "#ffffff", 700);
+  }
+  function drawFaceLost() {
+    var g = hctx;
+    g.fillStyle = "rgba(10,6,26,0.58)";
+    g.fillRect(0, 0, W, H);
+    bigText("Je ne te vois plus !", 480, 210, 64, "#ffd93b");
+    bigText("Remets ta tête devant Patate", 480, 282, 36, "#ffffff");
+    bigText("Le mur t'attend, promis.", 480, 330, 32, "#ffffff", 700);
+    drawFaceDot();
+  }
+  function drawHUD() {
+    var g = hctx;
+    var scale = resW / W;
+    g.setTransform(scale, 0, 0, scale, 0, 0);
+    g.clearRect(0, 0, W, H);
+    if (!glOK) return;
+    if (state === "calibrating") {
+      drawCalibration();
+    } else if (state === "facecheck") {
+      drawFaceCheck();
+    } else if (state === "wall" && wall) {
+      // Voile vert léger sur le côté libre
+      g.fillStyle = "rgba(53,224,101,0.09)";
+      if (wall.zone === "left") g.fillRect(0, 0, W / 2, H);
+      else if (wall.zone === "right") g.fillRect(W / 2, 0, W / 2, H);
+      else g.fillRect(0, H * DOWN_EDGE, W, H * (1 - DOWN_EDGE));
+      var z = ZONES[wall.zone];
+      var bounce = Math.abs(Math.sin(elapsed * 6)) * 10;
+      drawArrow(z.arrow, z.labelX, 66 - bounce * 0.4, 40, "#ffd93b");
+      bigText(z.label, z.labelX, 132, 54, "#ffffff");
+      if (wall.event === "swap" && wall.eventT >= 0 && wall.eventT < 0.65) {
+        bigText("ÇA BASCULE !", 480, 52, 36, "#ffd93b");
+      }
+    } else if (state === "verdict" && verdict) {
+      g.globalAlpha = Math.min(0.85, verdict.timer);
+      g.strokeStyle = verdict.ok ? "#35e065" : "#ff4757";
+      g.lineWidth = 12;
+      g.beginPath();
+      if (verdict.zone === "down") { g.moveTo(0, H * DOWN_EDGE); g.lineTo(W, H * DOWN_EDGE); }
+      else { g.moveTo(W / 2, 0); g.lineTo(W / 2, H); }
+      g.stroke();
+      g.globalAlpha = 1;
+      var pop = 1 + Math.max(0, verdict.timer - 0.85) * 0.9;
+      if (verdict.ok) bigText("BRAVO !", 480, 150, Math.round(86 * pop), "#7dffb0");
+      else bigText("BOUM !", 480, 150, Math.round(86 * pop), "#ff8fa3");
+    } else if (state === "banner") {
+      bigText(bannerText, 480, 205, 76, "#ffd93b");
+      if (bannerSub) bigText(bannerSub, 480, 285, 36, "#ffffff");
+    } else if (state === "leveldone") {
+      bigText("NIVEAU " + level + " TERMINÉ !", 480, 104, 62, "#ffd93b");
+      bigText(LEVELS[level - 1].name + " réussi !", 480, 168, 36, "#ffffff", 700);
+      if (lives < 3) bigText("+1 cœur pour le niveau suivant !", 480, 492, 32, "#ff8fa3", 700);
+      else bigText("Prête pour la suite ?", 480, 492, 32, "#ffffff", 700);
+    } else if (state === "victory") {
+      bigText("TU AS GAGNÉ !", 480, 86, 74, "#ffd93b");
+      bigText("Score final : " + score + " · Murs esquivés : " + totalCleared + "/" + totalAttempted,
+              480, 492, 33, "#ffffff", 700);
+    } else if (state === "idle") {
+      bigText("ESQUIVE", 480, 118, 82, "#ffd93b");
+      bigText("LES MURS !", 480, 198, 82, "#ffffff");
+      if (faceMsg && performance.now() < faceMsgUntil) {
+        bigText(faceMsg, 480, 428, 31, "#ffd93b");
+      }
+      bigText("Mets ta tête du côté libre du mur", 480, 492, 34, "#ffffff");
+      bigText("avant qu'il arrive !", 480, 536, 34, "#ffffff");
+    } else if (state === "gameover") {
+      bigText("PARTIE TERMINÉE", 480, 170, 64, "#ff8fa3");
+      bigText("Score : " + score, 480, 252, 48, "#ffd93b");
+      bigText("Touche Commencer pour rejouer !", 480, 500, 34, "#ffffff");
+    }
+    if (faceMode && faceLost && (state === "wall" || state === "banner")) {
+      drawFaceLost();
+    } else if (faceMsg && performance.now() < faceMsgUntil &&
+               state !== "idle" && state !== "calibrating" && state !== "facecheck") {
+      g.fillStyle = "rgba(10,6,26,0.72)";
+      rr(g, 480 - 430, 14, 860, 54, 27); g.fill();
+      bigText(faceMsg, 480, 42, 29, "#ffd93b");
+    }
+    drawParticles();
+    if (paused && state !== "idle" && state !== "gameover" &&
+        state !== "leveldone" && state !== "victory") {
+      g.fillStyle = "rgba(10,6,26,0.55)";
+      g.fillRect(0, 0, W, H);
+      bigText("PAUSE", 480, 280, 72, "#ffffff");
+      bigText(faceMode ? "Reprendre, Recalibrer ou Continuer au doigt" :
+        "Touche Reprendre pour continuer", 480, 360, 32, "#ffffff", 700);
+    }
+  }
+
+  /* ---------------- Boucle + compteur FPS ---------------- */
+  var lastT = performance.now();
+  var fpsEma = 60, msEma = 16.7;
+  var worstMs = 0, worstResetAt = lastT + 1000, hudAt = 0, statsAt = 0;
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    var rawDtMs = now - lastT;
+    lastT = now;
+    teleFrame(rawDtMs, now);
+    var dtMs = rawDtMs;
+    if (dtMs > 250) dtMs = 250;
+    if (dtMs > 0) {
+      msEma += (dtMs - msEma) * 0.06;
+      fpsEma = 1000 / msEma;
+      if (dtMs > worstMs) worstMs = dtMs;
+    }
+    if (now >= worstResetAt) { worstMs = dtMs; worstResetAt = now + 1000; }
+    if (now >= hudAt) {
+      hudAt = now + 250;
+      // FPS dérivé du même temps d'image moyen : les deux valeurs concordent.
+      var fpsShown = msEma > 0 ? Math.round(1000 / msEma) : 0;
+      elFps.textContent = fpsShown + " FPS · " + fmt(msEma.toFixed(1)) +
+        " ms · pire " + fmt(Math.round(worstMs)) + " ms";
+      elFps.classList.toggle("slow", fpsShown < 24);
+    }
+    update(Math.min(dtMs, 50) / 1000 * vitesse);
+    renderGL();
+    drawHUD();
+    if (now >= statsAt) { statsAt = now + 2000; updateStats(); }
+  }
+
+  /* ---------------- Résolution interne ---------------- */
+  function setResolution(w, h) {
+    resW = w; resH = h;
+    glCanvas.width = w; glCanvas.height = h;
+    hudCanvas.width = w; hudCanvas.height = h;
+    resBtns.forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-res") === w + "x" + h);
+    });
+    updateStats();
+  }
+  resBtns.forEach(function (b) {
+    b.addEventListener("click", function () {
+      var parts = b.getAttribute("data-res").split("x");
+      setResolution(parseInt(parts[0], 10), parseInt(parts[1], 10));
+    });
+  });
+
+  /* ---------------- Contrôles tactiles ---------------- */
+  function canvasPos(ev) {
+    var rect = hudCanvas.getBoundingClientRect();
+    return {
+      x: (ev.clientX - rect.left) / rect.width * W,
+      y: (ev.clientY - rect.top) / rect.height * H
+    };
+  }
+  var dragging = false;
+  hudCanvas.addEventListener("pointerdown", function (ev) {
+    initAudio();
+    if (faceMode && !demo) return; // en mode caméra, c'est la vraie tête qui joue
+    dragging = true;
+    try { hudCanvas.setPointerCapture(ev.pointerId); } catch (e) {}
+    var p = canvasPos(ev);
+    head.tx = Math.max(70, Math.min(W - 70, p.x));
+    head.ty = Math.max(80, Math.min(H - 70, p.y));
+    ev.preventDefault();
+  });
+  hudCanvas.addEventListener("pointermove", function (ev) {
+    if (!dragging) return;
+    var p = canvasPos(ev);
+    head.tx = Math.max(70, Math.min(W - 70, p.x));
+    head.ty = Math.max(80, Math.min(H - 70, p.y));
+  });
+  ["pointerup", "pointercancel"].forEach(function (name) {
+    hudCanvas.addEventListener(name, function () { dragging = false; });
+  });
+
+  function moveHead(zoneKey) {
+    if (faceMode && !demo) return;
+    initAudio();
+    var z = ZONES[zoneKey];
+    head.tx = z.cx; head.ty = z.cy;
+    tone(660, 0.08, "triangle", 0.06);
+  }
+  document.getElementById("btnLeft").addEventListener("click", function () { moveHead("left"); });
+  document.getElementById("btnDown").addEventListener("click", function () { moveHead("down"); });
+  document.getElementById("btnRight").addEventListener("click", function () { moveHead("right"); });
+
+  function toggleStart() {
+    initAudio();
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+    if (state === "calibrating" || state === "facecheck") return;
+    if (state === "idle" || state === "gameover") {
+      if (faceMode) exitFaceMode(); // Commencer = entrée tactile
+      startGame();
+    }
+    else if (state === "leveldone") nextLevel();
+    else if (state === "victory") startGame(true);
+    else paused = !paused;
+    updateHud();
+  }
+  btnStart.addEventListener("click", toggleStart);
+  btnFace.addEventListener("click", function () {
+    initAudio();
+    if (state === "calibrating" || state === "facecheck") return;
+    if (faceMode && (state === "wall" || state === "banner" || state === "verdict")) {
+      beginCalibration("resume"); // recalibrer en pleine partie
+    } else {
+      beginFaceMode();
+    }
+  });
+  btnFaceSkip.addEventListener("click", function () {
+    initAudio();
+    if (state === "facecheck") finishFaceCheck();
+  });
+  btnFaceCancel.addEventListener("click", function () {
+    initAudio();
+    if (state === "calibrating" || state === "facecheck") cancelCalibration();
+  });
+  btnFaceRecalib.addEventListener("click", function () {
+    initAudio();
+    if (faceMode && (state === "wall" || state === "banner" || state === "verdict")) {
+      beginCalibration("resume");
+    }
+  });
+  btnFaceTouch.addEventListener("click", function () {
+    initAudio();
+    if (!faceMode) return;
+    var wasPaused = paused;
+    exitFaceMode("D'accord, on continue au doigt !");
+    if (wasPaused) paused = false; // reprise immédiate au tactile
+    updateHud();
+  });
+  btnNext.addEventListener("click", function () { initAudio(); nextLevel(); });
+  btnReplay.addEventListener("click", function () { initAudio(); startGame(true); });
+  btnEndless.addEventListener("click", function () { initAudio(); startEndless(); });
+
+  function toggleDemo() {
+    initAudio();
+    if (!demo && faceMode) exitFaceMode(); // démo et caméra ne cohabitent pas
+    if (state === "calibrating" || state === "facecheck") state = "idle";
+    demo = !demo;
+    if (demo && (state === "idle" || state === "gameover")) startGame();
+    else if (demo) {
+      tele.lastLogAt = performance.now();
+      teleResetWindow();
+      teleEvent("start", {});
+    }
+    if (demo) paused = false;
+    updateHud();
+  }
+  btnDemo.addEventListener("click", toggleDemo);
+
+  var btnSound = document.getElementById("btnSound");
+  btnSound.addEventListener("click", function () {
+    soundOn = !soundOn;
+    btnSound.textContent = soundOn ? "🔊 Son" : "🔇 Muet";
+    if (soundOn) { initAudio(); tone(880, 0.12, "triangle", 0.1); }
+  });
+
+  levelBtns.forEach(function (b) {
+    b.addEventListener("click", function () {
+      initAudio();
+      setLevel(parseInt(b.getAttribute("data-level"), 10));
+    });
+  });
+
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "ArrowLeft") moveHead("left");
+    else if (ev.key === "ArrowRight") moveHead("right");
+    else if (ev.key === "ArrowDown") moveHead("down");
+    else if (ev.key === " ") { ev.preventDefault(); toggleStart(); }
+  });
+
+  /* ---------------- Pont Patate (défensif) ---------------- */
+  function gameState() {
+    var snap = teleSnapshot();
+    var out = {
+      state: state, paused: paused, demo: demo,
+      level: level, levelName: LEVELS[level - 1].name,
+      score: score, lives: lives, successes: successes,
+      wallsTotal: wallsForLevel(), endless: endless,
+      totalHits: totalHits, totalCleared: totalCleared, totalAttempted: totalAttempted,
+      stars: state === "victory" ? victoryStars : null,
+      zone: wall ? wall.zone : null,
+      wallEvent: wall ? wall.event : null,
+      wallEventT: wall ? wall.eventT : -1,
+      wallD: wall ? Math.round(wall.d * 100) / 100 : null,
+      fps: snap.fps,
+      face: {
+        mode: faceMode, tracking: faceTracking, status: faceStatus,
+        calibrated: !!faceCal, lost: faceLost, zone: faceZone,
+        checkStep: state === "facecheck" ? faceCheck.step : null,
+        thr: { left: faceThr.left, right: faceThr.right, down: faceThr.down },
+        cal: faceCal ? { cx0: faceCal.cx0, cy0: faceCal.cy0,
+                         w0: faceCal.w0, h0: faceCal.h0 } : null,
+        samples: faceSamples.length,
+        lastFoundAgoMs: faceLastFoundAt ?
+          Math.round(performance.now() - faceLastFoundAt) : null
+      },
+      webgl: glOK,
+      glVersion: glVersion,
+      gpu: rendererName
+    };
+    for (var k in snap) if (!(k in out)) out[k] = snap[k];
+    return out;
+  }
+  try {
+    if (window.patate) {
+      if (typeof window.patate.registerActions === "function") {
+        window.patate.registerActions({
+          start: function () {
+            if (state === "idle" || state === "gameover") startGame();
+            else if (state === "leveldone") nextLevel();
+            else if (state === "victory") startGame(true);
+            else paused = false;
+            updateHud();
+          },
+          demo: function () { if (!demo) toggleDemo(); },
+          face: function () { if (!faceMode) beginFaceMode(); },
+          pause: function () { paused = true; updateHud(); },
+          state: gameState
+        });
+      }
+      window.patate.onAction = function (action) {
+        if (action === "start") {
+          if (state === "idle" || state === "gameover") startGame();
+          else if (state === "leveldone") nextLevel();
+          else if (state === "victory") startGame(true);
+          else paused = false;
+        }
+        else if (action === "demo") { if (!demo) toggleDemo(); }
+        else if (action === "face") { if (!faceMode) beginFaceMode(); }
+        else if (action === "pause") paused = true;
+        else if (action === "left" || action === "right" || action === "down") moveHead(action);
+        updateHud();
+      };
+    }
+  } catch (e) {}
+  window.__esquiveState = gameState;
+
+  /* ---------------- Démarrage ---------------- */
+  if (params.niveau) level = Math.max(1, Math.min(5, parseInt(params.niveau, 10) || 1));
+  if (params.resolution) {
+    var rp = params.resolution.split("x");
+    if (rp.length === 2) setResolution(parseInt(rp[0], 10) || 800, parseInt(rp[1], 10) || 500);
+  }
+  initGL();
+  updateHud();
+  updateStats();
+  requestAnimationFrame(frame);
+  if (params.demo) toggleDemo();
+})();
+</script>
+</body>
+</html>
