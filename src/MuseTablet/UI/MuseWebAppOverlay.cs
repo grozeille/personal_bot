@@ -333,7 +333,7 @@ internal sealed class MuseWebAppOverlay : Panel
         if (_disposed || !_isOpen || sample is null) return;
         long gen = expectedGeneration ?? Volatile.Read(ref _faceStreamGen);
         if (Volatile.Read(ref _faceStreamGen) != gen) return;
-        if (_webView?.CoreWebView2 is null) return;
+        if (_webView is null) return;
 
         string script = MuseFaceTracker.BuildPushScript(sample);
 
