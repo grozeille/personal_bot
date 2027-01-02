@@ -27,7 +27,8 @@ Guide de reprise du projet **v2 compact** (inspiré du Google Nest Hub, avec Pan
 [Carte de distribution DAOKAI 2×6 positions (B0H329WWWT) — vissée au fond]
       │
       ├─── Rail +5 V / GND #1 ──► PCA9685 (+ condo 1000 µF) ──► MG996R Pan & Tilt
-      ├─── Rail +5 V / GND #2 ──► Cordon USB-A femelle PATIKIL (ou micro-USB dénudé) ──► Tablette Dell Venue 8 Pro
+      ├─── Rail +5 V / GND #2 ──► Fusible 3 A ──► Relais Gebildet 5 V (contact NC, GPIO Pi) ──► Tablette Dell Venue 8 Pro
+      │                                              (charge limitée ~65–80 %, cf. docs/spec-charge-tablette-80.md)
       ├─── Rail +5 V / GND #3 ──► Cordon USB-A femelle PATIKIL ──► Paire HP GELRHONR Ø40 mm (alim USB)
       └─── Rail +5 V / GND #4 ──► Cordon USB-A femelle PATIKIL ──► Mini UPS 5V/2A (1200 mAh)
                                                                        │ (sortie USB-C + adaptateur micro-USB)
@@ -60,6 +61,7 @@ Guide de reprise du projet **v2 compact** (inspiré du Google Nest Hub, avec Pan
 | **PATIKIL 5× câbles USB-A femelle fils nus** | [B0DRFGSMHF](https://www.amazon.ca/dp/B0DRFGSMHF) | `13,99 $` | 3 utilisés (Dell + HP + mini UPS), 22 AWG |
 | **Adaptateur USB-C femelle → micro-USB** | [B08888ST95](https://www.amazon.ca/dp/B08888ST95) | `7,59 $` | Sortie USB-C du mini UPS → alim Pi 1B *(optionnel si déjà en stock)* |
 | **Ressorts traction inox `0,6×6×30 mm` (lot de 10)** | [B0FKY7Z93B](https://www.amazon.ca/dp/B0FKY7Z93B) | `13,69 $` | Mode ressorts arrière v2.2 : 2 en série/côté (4 utilisés, 6 de rechange) |
+| **Module relais Gebildet 5 V 1 canal (lot de 4)** | — | à confirmer | Optocoupleur, déclenchement haut/bas, ~50 × 26 × 18,5 mm ; coupe le +5 V tablette pour limiter la charge à ~80 %, cf. `docs/spec-charge-tablette-80.md` ; décision 2027-01-02, commande à confirmer |
 | **Total estimé (hors taxes)** | | **`~73,04 $`** | *(ou **`~59,35 $`** sans les ressorts / **`~65,45 $`** si tu as déjà l’adaptateur USB-C → micro-USB)* |
 
 > **Note sur les câbles micro-USB coupés/dénudés :**
