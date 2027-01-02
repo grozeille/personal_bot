@@ -2653,18 +2653,30 @@
     while (key === lastZone && Math.random() < 0.75);
     lastZone = key;
     var event = null, eventAt = 0;
+    var dur = wallDuration();
     var chances = EVENT_CHANCES[level - 1];
     if (chances && key !== "down") {
       var roll = Math.random();
       if (roll < chances.swap) event = "swap";
       else if (roll < chances.swap + chances.feint) event = "feint";
-      if (event) {
-        var dur = wallDuration();
-        eventAt = Math.min((0.45 + Math.random() * 0.15) * dur, dur - 1.2);
+      if (event === "swap") {
+        // Bascule après ~1 s d'approche (le joueur a commencé à se
+        // placer) et temps de réaction
+        // garanti après le début du glissement : traverser
+        // physiquement + latence webcam. En caméra, au moins 2,0 s
+        // entre le début de la bascule et l'impact ; l'approche du
+        // mur est allongée si le niveau est trop rapide pour ça.
+        // (Avant : bascule à 45-60 %, ~0,8-1,4 s utiles, perdu
+        // presque à tous les coups en mode tête — retour 2027-01-02.)
+        eventAt = 0.95 + Math.random() * 0.35;
+        var minReact = (faceMode && !demo) ? 2.0 : 1.5;
+        if (dur - eventAt < minReact) dur = eventAt + minReact;
+      } else if (event === "feint") {
+        eventAt = (0.35 + Math.random() * 0.15) * dur;
       }
     }
     wall = {
-      zone: key, t: 0, d: D_FAR,
+      zone: key, t: 0, d: D_FAR, dur: dur,
       event: event, eventAt: eventAt, eventT: -1, fromZone: null,
       beepStep: 0, demoAt: elapsed + 0.38
     };
@@ -2705,7 +2717,7 @@
         faceBackSince = 0;
         faceLostPromptShown = false;
         wall.t = Math.max(0, wall.t - 0.8);
-        wall.d = D_FAR - ((D_FAR - D_NEAR) / wallDuration()) * wall.t;
+        wall.d = D_FAR - ((D_FAR - D_NEAR) / wall.dur) * wall.t;
         var vf = faceLogFields(performance.now());
         faceLog({ event: "verdict_deferred", level: level, wall: currentWall(),
                   need: faceZoneFr(wall.zone),
@@ -2942,7 +2954,7 @@
     // de la distance du mur (D_FAR -> D_NEAR) sur sa durée, donc textures,
     // décor et mur se rapprochent au même rythme.
     if (state === "wall" && wall) {
-      camDist += ((D_FAR - D_NEAR) / wallDuration()) * dt;
+      camDist += ((D_FAR - D_NEAR) / wall.dur) * dt;
     } else if (state === "banner" || state === "verdict" ||
                state === "leveldone" || state === "victory") {
       camDist += dt * 0.9;
@@ -2955,7 +2967,7 @@
       if (bannerTimer <= 0 && bannerNext) { var n = bannerNext; bannerNext = null; n(); }
     } else if (state === "wall" && wall) {
       wall.t += dt;
-      wall.d = D_FAR - ((D_FAR - D_NEAR) / wallDuration()) * wall.t;
+      wall.d = D_FAR - ((D_FAR - D_NEAR) / wall.dur) * wall.t;
       var p = Math.max(0, Math.min(1, (D_FAR - wall.d) / (D_FAR - D_NEAR)));
       var step = Math.floor(p * 4);
       if (step > wall.beepStep && step < 4) { wall.beepStep = step; sndBip(step); }
@@ -4313,11 +4325,9 @@
     } else if (state === "facecheck") {
       drawFaceCheck();
     } else if (state === "wall" && wall) {
-      // Voile vert léger sur le côté libre
-      g.fillStyle = "rgba(53,224,101,0.09)";
-      if (wall.zone === "left") g.fillRect(0, 0, W / 2, H);
-      else if (wall.zone === "right") g.fillRect(W / 2, 0, W / 2, H);
-      else g.fillRect(0, H * DOWN_EDGE, W, H * (1 - DOWN_EDGE));
+      // Pas de voile sur le côté libre : l'ouverture du mur, son arête
+      // jaune, la flèche et l'instruction suffisent (retour Mathias
+      // 2027-01-02).
       var z = ZONES[wall.zone];
       var bounce = Math.abs(Math.sin(elapsed * 6)) * 10;
       drawArrow(z.arrow, z.labelX, 92 - bounce * 0.4, 40, "#ffd93b");
